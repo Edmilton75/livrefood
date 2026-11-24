@@ -861,11 +861,15 @@ const server = http.createServer(async (req, res) => {
 
       broadcastEvent('TENANT_CREATED', { id: tenantId, slug, name: data.name, segment: data.segment });
 
+      const sessionToken = 'tok_' + crypto.randomBytes(16).toString('hex');
+      activeSessions.set(sessionToken, { slug, name: data.name.trim(), loggedAt: Date.now() });
+
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         success: true,
         slug,
         tenantId,
+        token: sessionToken,
         trialDays,
         redirect: `/loja/${slug}/kds`,
         message: 'Loja criada com sucesso! Seu cardápio e zonas de entrega já estão prontos.'
@@ -2077,69 +2081,81 @@ const server = http.createServer(async (req, res) => {
   // GET /api/:slug/tables (Listar mesas e comandas com status em tempo real)
   const getTablesMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables$/);
   if (getTablesMatch && method === 'GET') {
-    const slug = getTablesMatch[1];
-    let tables = db.prepare('SELECT * FROM dining_tables WHERE tenant_slug = ? ORDER BY table_number ASC').all(slug);
-    
-    // Auto-seed mesas se loja nova
-    if (!tables || tables.length === 0) {
-      const defaultTables = [
-        { id: 'tbl_1', table_number: 1, name: 'Mesa 01', capacity: 2 },
-        { id: 'tbl_2', table_number: 2, name: 'Mesa 02', capacity: 4 },
-        { id: 'tbl_3', table_number: 3, name: 'Mesa 03', capacity: 4 },
-        { id: 'tbl_4', table_number: 4, name: 'Mesa 04 (Salão Central)', capacity: 6 },
-        { id: 'tbl_5', table_number: 5, name: 'Mesa 05', capacity: 4 },
-        { id: 'tbl_6', table_number: 6, name: 'Mesa 06', capacity: 4 },
-        { id: 'tbl_7', table_number: 7, name: 'Mesa 07 (Varanda)', capacity: 2 },
-        { id: 'tbl_8', table_number: 8, name: 'Mesa 08 (Varanda)', capacity: 2 },
-        { id: 'tbl_9', table_number: 9, name: 'Mesa 09 (Família)', capacity: 6 },
-        { id: 'tbl_10', table_number: 10, name: 'Mesa 10 (Espaço VIP)', capacity: 8 }
-      ];
-      for (const t of defaultTables) {
-        db.prepare(`
-          INSERT INTO dining_tables (id, tenant_slug, table_number, name, capacity, status, people_count, total_amount)
-          VALUES (?, ?, ?, ?, ?, 'AVAILABLE', 2, 0.00)
-        `).run(t.id, slug, t.table_number, t.name, t.capacity);
+    try {
+      const slug = getTablesMatch[1];
+      let tables = db.prepare('SELECT * FROM dining_tables WHERE tenant_slug = ? ORDER BY table_number ASC').all(slug);
+      
+      // Auto-seed mesas se loja nova
+      if (!tables || tables.length === 0) {
+        const defaultTables = [
+          { table_number: 1, name: 'Mesa 01', capacity: 2 },
+          { table_number: 2, name: 'Mesa 02', capacity: 4 },
+          { table_number: 3, name: 'Mesa 03', capacity: 4 },
+          { table_number: 4, name: 'Mesa 04 (Salão Central)', capacity: 6 },
+          { table_number: 5, name: 'Mesa 05', capacity: 4 },
+          { table_number: 6, name: 'Mesa 06', capacity: 4 },
+          { table_number: 7, name: 'Mesa 07 (Varanda)', capacity: 2 },
+          { table_number: 8, name: 'Mesa 08 (Varanda)', capacity: 2 },
+          { table_number: 9, name: 'Mesa 09 (Família)', capacity: 6 },
+          { table_number: 10, name: 'Mesa 10 (Espaço VIP)', capacity: 8 }
+        ];
+        try {
+          for (const t of defaultTables) {
+            const tableId = 'tbl_' + slug + '_' + t.table_number;
+            db.prepare(`
+              INSERT OR IGNORE INTO dining_tables (id, tenant_slug, table_number, name, capacity, status, people_count, total_amount)
+              VALUES (?, ?, ?, ?, ?, 'AVAILABLE', 2, 0.00)
+            `).run(tableId, slug, t.table_number, t.name, t.capacity);
+          }
+        } catch (err) {
+          console.warn('Aviso ao semear mesas padrão:', err.message);
+        }
+        tables = db.prepare('SELECT * FROM dining_tables WHERE tenant_slug = ? ORDER BY table_number ASC').all(slug);
       }
-      tables = db.prepare('SELECT * FROM dining_tables WHERE tenant_slug = ? ORDER BY table_number ASC').all(slug);
-    }
 
-    // Para mesas ocupadas ou fechando conta, recalcular e anexar pedidos ativos
-    for (const t of tables) {
-      if (t.status !== 'AVAILABLE') {
-        const activeOrders = db.prepare(`
-          SELECT id, order_number, customer_name, items_json, subtotal, delivery_fee, total, payment_status, status, created_at
-          FROM orders 
-          WHERE tenant_slug = ? AND table_number = ? AND status != 'CANCELLED' AND payment_status != 'PAID'
-          ORDER BY created_at ASC
-        `).all(slug, t.table_number);
+      // Para mesas ocupadas ou fechando conta, recalcular e anexar pedidos ativos
+      for (const t of tables) {
+        if (t.status !== 'AVAILABLE') {
+          const activeOrders = db.prepare(`
+            SELECT id, order_number, customer_name, items_json, subtotal, delivery_fee, total, payment_status, status, created_at
+            FROM orders 
+            WHERE tenant_slug = ? AND table_number = ? AND status != 'CANCELLED' AND payment_status != 'PAID'
+            ORDER BY created_at ASC
+          `).all(slug, t.table_number);
 
-        t.orders = activeOrders.map(o => {
-          let parsedItems = [];
-          try { parsedItems = JSON.parse(o.items_json); } catch (e) {}
-          return { ...o, items: parsedItems };
-        });
+          t.orders = activeOrders.map(o => {
+            let parsedItems = [];
+            try { parsedItems = JSON.parse(o.items_json); } catch (e) {}
+            return { ...o, items: parsedItems };
+          });
 
-        // Recalcular total real somando todas as rodadas
-        const sumTotal = activeOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
-        t.total_amount = sumTotal;
-      } else {
-        t.orders = [];
-        t.total_amount = 0.00;
+          // Recalcular total real somando todas as rodadas
+          const sumTotal = activeOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+          t.total_amount = sumTotal;
+        } else {
+          t.orders = [];
+          t.total_amount = 0.00;
+        }
       }
+
+      // Estatísticas operacionais do Salão
+      const stats = {
+        total_tables: tables.length,
+        available_tables: tables.filter(t => t.status === 'AVAILABLE').length,
+        occupied_tables: tables.filter(t => t.status === 'OCCUPIED').length,
+        billing_tables: tables.filter(t => t.status === 'BILLING').length,
+        total_revenue_open: tables.reduce((acc, t) => acc + (t.total_amount || 0), 0)
+      };
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ tables, stats }));
+      return;
+    } catch (err) {
+      console.error('Erro ao listar mesas:', err);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ tables: [], stats: { total_tables: 0, available_tables: 0, occupied_tables: 0, billing_tables: 0, total_revenue_open: 0 } }));
+      return;
     }
-
-    // Estatísticas operacionais do Salão
-    const stats = {
-      total_tables: tables.length,
-      available_tables: tables.filter(t => t.status === 'AVAILABLE').length,
-      occupied_tables: tables.filter(t => t.status === 'OCCUPIED').length,
-      billing_tables: tables.filter(t => t.status === 'BILLING').length,
-      total_revenue_open: tables.reduce((acc, t) => acc + (t.total_amount || 0), 0)
-    };
-
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ tables, stats }));
-    return;
   }
 
   // POST /api/:slug/tables (Criar nova mesa ou comanda avulsa)

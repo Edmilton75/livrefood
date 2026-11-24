@@ -382,6 +382,15 @@
         if (res.ok) {
           subtitle.innerText = 'Pronto! Redirecionando para seu painel KDS...';
           localStorage.setItem('delivery_last_tenant', data.slug);
+          if (data.token) {
+            try {
+              localStorage.setItem('kds_auth_' + data.slug, JSON.stringify({
+                token: data.token,
+                tenant: { slug: data.slug, name: name },
+                savedAt: Date.now()
+              }));
+            } catch (e) {}
+          }
           setTimeout(() => {
             window.location.href = data.redirect;
           }, 900);
