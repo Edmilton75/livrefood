@@ -4,10 +4,13 @@ node_modules/
 *.log
 
 # Bancos de dados locais (dados sensíveis/de teste não devem ir pro git)
-server/delivery.db*
+server/*.db*
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
 data/
 backups/
-delivery.db
 
 # Ambientes locais
 .env

@@ -20,7 +20,9 @@ services:
       - ASAAS_API_KEY=${ASAAS_API_KEY:-}
       - ASAAS_WALLET_ID=${ASAAS_WALLET_ID:-}
       - SUPERADMIN_EMAIL=${SUPERADMIN_EMAIL:-admin@delivery.com.br}
-      - SUPERADMIN_PASSWORD=${SUPERADMIN_PASSWORD:-123456}
+      - SUPERADMIN_PASSWORD=${SUPERADMIN_PASSWORD:-}
+      - ASAAS_WEBHOOK_TOKEN=${ASAAS_WEBHOOK_TOKEN:-}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
     volumes:
       # Volume persistente para o banco SQLite (WAL) e arquivos enviados
       - delivery_data:/app/data

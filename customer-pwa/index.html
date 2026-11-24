@@ -674,7 +674,9 @@
                   setCustomer(cust);
                   setIsAuthModalOpen(false);
                   // Carrega pedidos vinculados a este telefone
-                  fetch(`/api/${tenantSlug}/customer/orders?phone=${cust.phone}`)
+                  fetch(`/api/${tenantSlug}/customer/orders?phone=${cust.phone}`, {
+                    headers: cust.token ? { Authorization: `Bearer ${cust.token}` } : {}
+                  })
                     .then(r => r.json())
                     .then(data => {
                       if (Array.isArray(data) && data.length > 0) {
@@ -1529,6 +1531,9 @@
                 'Confirmar e Enviar Pedido'
               )}
             </motion.button>
+            <p className="text-[10px] text-gray-400 text-center mt-2.5 leading-relaxed">
+              🔒 Privacidade (LGPD): seus dados são usados apenas para entrega e acompanhamento deste pedido.
+            </p>
           </motion.div>
         </div>
       );
@@ -1815,6 +1820,47 @@
                   >
                     Sair
                   </button>
+                </div>
+                <div className="pt-2 border-t border-gray-100">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={async () => {
+                      if (!window.confirm('LGPD: Deseja anonimizar seu nome, telefone e endereço nos pedidos desta loja? Esta ação é irreversível.')) return;
+                      setLoading(true);
+                      setError('');
+                      try {
+                        const res = await fetch(`/api/${tenantSlug}/customer/anonymize`, {
+                          method: 'POST',
+                          headers: {
+                            'Content-Type': 'application/json',
+                            ...(customer?.token ? { 'Authorization': `Bearer ${customer.token}` } : {})
+                          },
+                          body: JSON.stringify({ phone: customer?.phone })
+                        });
+                        const data = await res.json().catch(() => ({}));
+                        if (!res.ok) {
+                          setError(data.error || 'Não foi possível anonimizar os dados.');
+                          return;
+                        }
+                        try {
+                          localStorage.removeItem('customer_auth');
+                          localStorage.removeItem(`orders_${tenantSlug}`);
+                        } catch (e) {}
+                        onLogout();
+                        onClose();
+                        alert(data.message || 'Dados pessoais anonimizados com sucesso (LGPD).');
+                      } catch (err) {
+                        setError('Erro de conexão ao solicitar anonimização.');
+                      } finally {
+                        setLoading(false);
+                      }
+                    }}
+                    className="w-full py-2 rounded-xl text-[11px] font-bold text-gray-500 hover:text-red-600 hover:bg-red-50 transition"
+                  >
+                    {loading ? 'Processando solicitação LGPD...' : '🛡️ Excluir / Anonimizar meus dados (LGPD)'}
+                  </button>
+                  {error && <p className="text-[11px] text-red-600 font-semibold mt-1">{error}</p>}
                 </div>
               </div>
             ) : step === 1 ? (
@@ -2120,7 +2166,12 @@
       useEffect(() => {
         if (!order || !order.id) return;
         const fetchTrack = () => {
-          fetch(`/api/${order.tenant_slug || 'bella-italia'}/orders/${order.id}/track`)
+          let authHeaders = {};
+          try {
+            const saved = JSON.parse(localStorage.getItem('customer_auth') || 'null');
+            if (saved && saved.token) authHeaders = { 'Authorization': `Bearer ${saved.token}` };
+          } catch (e) {}
+          fetch(`/api/${order.tenant_slug || 'bella-italia'}/orders/${order.id}/track`, { headers: authHeaders })
             .then(r => r.json())
             .then(data => {
               if (data && !data.error) setTracking(data);
@@ -2139,7 +2190,7 @@
         return () => clearInterval(interval);
       }, [order?.id, order?.status]);
 
-      const currentOrder = tracking || order;
+      const currentOrder = tracking ? { ...order, ...tracking, pin_code: tracking.pin_code || order.pin_code } : order;
       const status = currentOrder.status || 'NEW';
 
       // Cálculo de Estimativa iFood (30-45 min a partir do created_at)

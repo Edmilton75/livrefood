@@ -2,17 +2,38 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 
 function hashPassword(password) {
-  return crypto.createHash('sha256').update(String(password) + '_delivery_saas_salt').digest('hex');
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
 }
 
 function verifyPassword(password, storedHash) {
-  if (!storedHash) return String(password) === '123456';
-  return hashPassword(password) === storedHash;
+  if (!storedHash) {
+    // Em produção, nunca aceitar senha padrão sem hash gravado
+    return process.env.NODE_ENV !== 'production' && String(password) === '123456';
+  }
+  const str = String(storedHash);
+  if (str.startsWith('scrypt$')) {
+    const parts = str.split('$');
+    if (parts.length !== 3) return false;
+    const [, salt, expectedHex] = parts;
+    const derived = crypto.scryptSync(String(password), salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  }
+  // Retrocompatibilidade com hashes SHA-256 legados
+  const legacyHex = crypto.createHash('sha256').update(String(password) + '_delivery_saas_salt').digest('hex');
+  const a = Buffer.from(legacyHex, 'utf8');
+  const b = Buffer.from(str, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-// Map de sessões ativas
+// Map de sessões em memória (cache sincronizado com SQLite)
 const activeSessions = new Map();
 const customerOtpStore = new Map(); // phone -> { code, name, expiresAt }
+const rateLimitStore = new Map(); // key -> { count, resetAt }
+const geoCache = new Map(); // cacheKey -> { data, expiresAt }
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
@@ -20,6 +41,7 @@ const { DatabaseSync } = require('node:sqlite');
 const asaas = require('./asaas');
 const whatsapp = require('./whatsapp');
 
+const IS_PROD = process.env.NODE_ENV === 'production';
 const PORT = process.env.PORT || 3000;
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'delivery.db');
 
@@ -263,11 +285,135 @@ db.exec(`
     is_active INTEGER DEFAULT 1,
     FOREIGN KEY(tenant_slug) REFERENCES tenants(slug)
   );
+  CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    slug TEXT,
+    subject TEXT,
+    expires_at INTEGER NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  );
 `);
 
 // Migração: coluna is_open e cep para tenants
 try { db.exec('ALTER TABLE tenants ADD COLUMN is_open INTEGER DEFAULT 1;'); } catch (e) {}
 try { db.exec('ALTER TABLE tenants ADD COLUMN cep TEXT;'); } catch (e) {}
+try { db.exec('DELETE FROM sessions WHERE expires_at < ?').run(Date.now()); } catch (e) {}
+
+function getClientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (xff) return String(xff).split(',')[0].trim();
+  const xri = req.headers['x-real-ip'];
+  if (xri) return String(xri).trim();
+  return req.socket?.remoteAddress || 'local';
+}
+
+function checkRateLimit(bucket, ip, maxRequests, windowMs) {
+  const now = Date.now();
+  const key = `${bucket}:${ip}`;
+  const rec = rateLimitStore.get(key);
+  if (!rec || now > rec.resetAt) {
+    if (rateLimitStore.size > 5000) {
+      for (const [k, v] of rateLimitStore) {
+        if (now > v.resetAt) rateLimitStore.delete(k);
+      }
+    }
+    rateLimitStore.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  rec.count += 1;
+  return rec.count <= maxRequests;
+}
+
+function sendRateLimited(res) {
+  res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '60' });
+  res.end(JSON.stringify({ error: 'Muitas tentativas. Aguarde alguns instantes e tente novamente.' }));
+}
+
+function createSession({ type, slug = null, subject = null, ttlMs = 7 * 24 * 3600 * 1000 }) {
+  const prefix = type === 'SUPERADMIN' ? 'sa_' : type === 'CUSTOMER' ? 'cust_' : 'tok_';
+  const token = prefix + crypto.randomBytes(24).toString('hex');
+  const expiresAt = Date.now() + ttlMs;
+  db.prepare('INSERT INTO sessions (token, type, slug, subject, expires_at) VALUES (?, ?, ?, ?, ?)').run(
+    token, type, slug, subject, expiresAt
+  );
+  const sess = { token, type, slug, subject, expiresAt, loggedAt: Date.now() };
+  activeSessions.set(token, sess);
+  return sess;
+}
+
+function extractBearerToken(req) {
+  const auth = String(req.headers['authorization'] || '');
+  if (auth.toLowerCase().startsWith('bearer ')) return auth.slice(7).trim();
+  if (req.headers['x-auth-token']) return String(req.headers['x-auth-token']).trim();
+  return null;
+}
+
+function getSessionFromReq(req) {
+  const token = extractBearerToken(req);
+  if (!token) return null;
+  let sess = activeSessions.get(token);
+  if (!sess) {
+    const row = db.prepare('SELECT token, type, slug, subject, expires_at FROM sessions WHERE token = ?').get(token);
+    if (!row) return null;
+    sess = { token: row.token, type: row.type, slug: row.slug, subject: row.subject, expiresAt: row.expires_at };
+    activeSessions.set(token, sess);
+  }
+  if (Date.now() > sess.expiresAt) {
+    activeSessions.delete(token);
+    try { db.prepare('DELETE FROM sessions WHERE token = ?').run(token); } catch (e) {}
+    return null;
+  }
+  return sess;
+}
+
+function requireSuperAdmin(req, res) {
+  const sess = getSessionFromReq(req);
+  if (!sess || sess.type !== 'SUPERADMIN') {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Autenticação de SuperAdmin obrigatória.' }));
+    return null;
+  }
+  return sess;
+}
+
+function requireTenantAuth(req, res, targetSlug = null) {
+  const sess = getSessionFromReq(req);
+  if (!sess) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Sessão expirada ou não autenticada. Faça login novamente.' }));
+    return null;
+  }
+  if (sess.type === 'SUPERADMIN') return sess;
+  if (sess.type === 'TENANT' && (!targetSlug || sess.slug === targetSlug)) return sess;
+  res.writeHead(403, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: 'Acesso negado para esta loja.' }));
+  return null;
+}
+
+function sanitizeTenant(t, { includeEmail = false } = {}) {
+  if (!t) return null;
+  const {
+    password_hash, api_key, webhook_secret, asaas_api_key, asaas_wallet_id, email,
+    ...safe
+  } = t;
+  if (includeEmail && email) safe.email = email;
+  if (!safe.plan_tier) safe.plan_tier = 'PRO';
+  return safe;
+}
+
+function maskPhone(phone) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length <= 4) return '****';
+  return '*****-' + digits.slice(-4);
+}
+
+function safeCompareSecret(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (!bufA.length || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 function haversineKm(lat1, lng1, lat2, lng2) {
   const toRad = (deg) => (deg * Math.PI) / 180;
@@ -278,10 +424,18 @@ function haversineKm(lat1, lng1, lat2, lng2) {
   return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
 }
 
-// Geocodificação automática via ViaCEP + Nominatim (OpenStreetMap) com timeout de 3.5s
+// Geocodificação automática via ViaCEP + Nominatim (OpenStreetMap) com cache 24h e timeout de 3.5s
 async function geocodeAddressOrCep({ cep = '', address = '' }) {
   const cleanCep = String(cep || '').replace(/\D/g, '');
   let resolvedAddress = String(address || '').trim();
+  const cacheKey = cleanCep.length === 8 ? `cep:${cleanCep}` : `addr:${resolvedAddress.toLowerCase()}`;
+  if (cacheKey !== 'addr:') {
+    const cached = geoCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return { ...cached.data, address: resolvedAddress || cached.data.address };
+    }
+  }
+
   let queryForMap = resolvedAddress;
 
   if (cleanCep.length === 8) {
@@ -319,12 +473,19 @@ async function geocodeAddressOrCep({ cep = '', address = '' }) {
     } catch (e) {}
   }
 
-  return {
+  const out = {
     cep: cleanCep ? `${cleanCep.slice(0, 5)}-${cleanCep.slice(5)}` : '',
     address: resolvedAddress,
     lat,
     lng
   };
+
+  if (out.lat !== null && out.lng !== null && cacheKey !== 'addr:') {
+    if (geoCache.size > 1000) geoCache.clear();
+    geoCache.set(cacheKey, { data: out, expiresAt: Date.now() + 24 * 3600 * 1000 });
+  }
+
+  return out;
 }
 
 // Índices compostos de performance para eliminar SCAN e TEMP B-TREE nas consultas multi-tenant
@@ -534,25 +695,43 @@ function broadcastEvent(type, data, targetSlug = null) {
   }
 }
 
-function parseJsonBody(req) {
+function parseJsonBody(req, maxBytes = 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', chunk => body += chunk);
+    let total = 0;
+    const chunks = [];
+    let aborted = false;
+    req.on('data', chunk => {
+      if (aborted) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        aborted = true;
+        const err = new Error('Payload muito grande (máximo 1MB).');
+        err.statusCode = 413;
+        try { req.pause(); } catch (e) {}
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
     req.on('end', () => {
+      if (aborted) return;
       try {
-        resolve(body ? JSON.parse(body) : {});
+        const raw = Buffer.concat(chunks).toString('utf8');
+        resolve(raw ? JSON.parse(raw) : {});
       } catch (err) {
         reject(err);
       }
     });
+    req.on('error', reject);
   });
 }
 
 // 3. Servidor HTTP
 const server = http.createServer(async (req, res) => {
-  const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
+  const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = parsedUrl.pathname;
   const method = req.method;
+  const clientIp = getClientIp(req);
 
   if (pathname !== '/api/events') {
     const startNs = process.hrtime.bigint();
@@ -564,11 +743,27 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, access_token');
+  // Cabeçalhos de Segurança HTTP (OWASP)
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(), microphone=()');
 
-  // Compressão automática Brotli/Gzip para HTML, JSON, JS, CSS e SVG (>= 1KB), exceto SSE
+  // CORS configurável via ALLOWED_ORIGINS em produção
+  const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
+  const reqOrigin = req.headers.origin;
+  if (allowedOrigins.length > 0 && reqOrigin) {
+    if (allowedOrigins.includes(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+    }
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-auth-token, access_token');
+
+  // Compressão assíncrona Brotli/Gzip para HTML, JSON, JS, CSS e SVG (>= 1KB), exceto SSE
   if (pathname !== '/api/events') {
     const acceptEnc = String(req.headers['accept-encoding'] || '');
     const origWriteHead = res.writeHead.bind(res);
@@ -595,20 +790,32 @@ const server = http.createServer(async (req, res) => {
 
       if (isCompressible && buf.length >= 1024 && !capturedHeaders['Content-Encoding']) {
         if (/\bbr\b/.test(acceptEnc)) {
-          const compressed = zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
-          capturedHeaders['Content-Encoding'] = 'br';
-          capturedHeaders['Vary'] = 'Accept-Encoding';
-          capturedHeaders['Content-Length'] = compressed.length;
-          origWriteHead(capturedStatus, capturedHeaders);
-          return origEnd(compressed, cb);
+          zlib.brotliCompress(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } }, (err, compressed) => {
+            if (err || !compressed) {
+              origWriteHead(capturedStatus, capturedHeaders);
+              return origEnd(buf, cb);
+            }
+            capturedHeaders['Content-Encoding'] = 'br';
+            capturedHeaders['Vary'] = 'Accept-Encoding';
+            capturedHeaders['Content-Length'] = compressed.length;
+            origWriteHead(capturedStatus, capturedHeaders);
+            origEnd(compressed, cb);
+          });
+          return res;
         }
         if (/\bgzip\b/.test(acceptEnc)) {
-          const compressed = zlib.gzipSync(buf, { level: 6 });
-          capturedHeaders['Content-Encoding'] = 'gzip';
-          capturedHeaders['Vary'] = 'Accept-Encoding';
-          capturedHeaders['Content-Length'] = compressed.length;
-          origWriteHead(capturedStatus, capturedHeaders);
-          return origEnd(compressed, cb);
+          zlib.gzip(buf, { level: 6 }, (err, compressed) => {
+            if (err || !compressed) {
+              origWriteHead(capturedStatus, capturedHeaders);
+              return origEnd(buf, cb);
+            }
+            capturedHeaders['Content-Encoding'] = 'gzip';
+            capturedHeaders['Vary'] = 'Accept-Encoding';
+            capturedHeaders['Content-Length'] = compressed.length;
+            origWriteHead(capturedStatus, capturedHeaders);
+            origEnd(compressed, cb);
+          });
+          return res;
         }
       }
       origWriteHead(capturedStatus, capturedHeaders);
@@ -645,8 +852,7 @@ const server = http.createServer(async (req, res) => {
 
   // --- STREAM EM TEMPO REAL (SSE) ---
   if (pathname === '/api/events') {
-    const clientIp = req.socket?.remoteAddress || 'local';
-    // Limitar a 2 conexões SSE por IP para não esgotar o pool de 6 conexões HTTP/1.1 do navegador
+    // Limitar a 2 conexões SSE por IP real para não esgotar o pool de 6 conexões HTTP/1.1 do navegador
     const sameIpClients = Array.from(sseClients).filter(c => c.clientIp === clientIp);
     while (sameIpClients.length >= 2) {
       const oldest = sameIpClients.shift();
@@ -695,8 +901,45 @@ const server = http.createServer(async (req, res) => {
 
   
 
+  // POST /api/superadmin/login (Autenticação do Dono do SaaS)
+  if (pathname === '/api/superadmin/login' && method === 'POST') {
+    if (!checkRateLimit('sa_login', clientIp, 10, 15 * 60 * 1000)) {
+      return sendRateLimited(res);
+    }
+    try {
+      const data = await parseJsonBody(req);
+      const email = String(data.email || '').trim().toLowerCase();
+      const password = String(data.password || '');
+      const expectedEmail = String(process.env.SUPERADMIN_EMAIL || 'admin@delivery.com.br').trim().toLowerCase();
+      const expectedPass = process.env.SUPERADMIN_PASSWORD || (IS_PROD ? '' : '123456');
+
+      if (!expectedPass) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'SUPERADMIN_PASSWORD não configurada no ambiente de produção.' }));
+        return;
+      }
+
+      if (!safeCompareSecret(email, expectedEmail) || !safeCompareSecret(password, expectedPass)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Credenciais de SuperAdmin inválidas.' }));
+        return;
+      }
+
+      const sess = createSession({ type: 'SUPERADMIN', subject: expectedEmail });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, token: sess.token, email: expectedEmail }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
   // POST /api/auth/login (Autenticação do Lojista com Senha)
   if (pathname === '/api/auth/login' && method === 'POST') {
+    if (!checkRateLimit('login', clientIp, 10, 15 * 60 * 1000)) {
+      return sendRateLimited(res);
+    }
     try {
       const data = await parseJsonBody(req);
       const term = (data.emailOrSlug || '').trim().toLowerCase();
@@ -709,25 +952,25 @@ const server = http.createServer(async (req, res) => {
       }
 
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ? OR LOWER(email) = ?').get(term, term);
-      if (!tenant) {
+      if (!tenant || !verifyPassword(password, tenant.password_hash)) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Nenhum restaurante encontrado com este link ou e-mail.' }));
+        res.end(JSON.stringify({ error: 'Credenciais inválidas. Verifique seu link/e-mail e senha.' }));
         return;
       }
 
-      if (!verifyPassword(password, tenant.password_hash)) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Senha incorreta. Tente novamente.' }));
-        return;
+      // Migração transparente de hash SHA-256 legado para scrypt
+      if (!tenant.password_hash || !String(tenant.password_hash).startsWith('scrypt$')) {
+        try {
+          db.prepare('UPDATE tenants SET password_hash = ? WHERE id = ?').run(hashPassword(password), tenant.id);
+        } catch (e) {}
       }
 
-      const token = 'tok_' + crypto.randomBytes(16).toString('hex');
-      activeSessions.set(token, { slug: tenant.slug, name: tenant.name, loggedAt: Date.now() });
+      const sess = createSession({ type: 'TENANT', slug: tenant.slug, subject: tenant.name });
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         success: true,
-        token,
+        token: sess.token,
         redirect: `/loja/${tenant.slug}/kds`,
         tenant: {
           slug: tenant.slug,
@@ -737,7 +980,7 @@ const server = http.createServer(async (req, res) => {
         }
       }));
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Erro no login: ' + err.message }));
     }
     return;
@@ -746,11 +989,14 @@ const server = http.createServer(async (req, res) => {
 
 
   // =========================================================================
-  // AUTENTICAÇÃO DO CLIENTE FINAL VIA TELEFONE / WHATSAPP (CÓDIGO FAKE / OTP)
+  // AUTENTICAÇÃO DO CLIENTE FINAL VIA TELEFONE / WHATSAPP (OTP)
   // =========================================================================
 
   // POST /api/customer/send-otp
   if (pathname === '/api/customer/send-otp' && method === 'POST') {
+    if (!checkRateLimit('send_otp', clientIp, 10, 15 * 60 * 1000)) {
+      return sendRateLimited(res);
+    }
     try {
       const data = await parseJsonBody(req);
       const rawPhone = String(data.phone || '').replace(/\D/g, '');
@@ -762,25 +1008,32 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      // Código fake fixo '1234' para agilizar testes e homologação
-      const fakeCode = '1234';
+      const allowTestOtp = !IS_PROD || process.env.ALLOW_TEST_OTP === 'true';
+      const otpCode = allowTestOtp ? '1234' : String(crypto.randomInt(1000, 10000));
       customerOtpStore.set(rawPhone, {
-        code: fakeCode,
+        code: otpCode,
         name: name || 'Cliente',
         expiresAt: Date.now() + 15 * 60 * 1000 // 15 minutos
       });
 
-      console.log(`📲 [SMS/WhatsApp Fake] Para: ${rawPhone} | Código de Acesso: ${fakeCode}`);
+      if (!IS_PROD) {
+        console.log(`📲 [OTP] Para: ${maskPhone(rawPhone)} | Código: ${otpCode}`);
+      } else {
+        await whatsapp.sendWhatsAppMessage({
+          phone: rawPhone,
+          message: `🔐 Seu código de verificação LivreFood é: *${otpCode}*. Válido por 15 minutos.`
+        });
+      }
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         success: true,
         message: 'Código de verificação enviado por SMS/WhatsApp!',
-        testCode: fakeCode,
+        ...(allowTestOtp ? { testCode: otpCode } : {}),
         phone: rawPhone
       }));
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Erro ao gerar código: ' + err.message }));
     }
     return;
@@ -790,6 +1043,9 @@ const server = http.createServer(async (req, res) => {
 
   // POST /api/customer/verify-otp
   if (pathname === '/api/customer/verify-otp' && method === 'POST') {
+    if (!checkRateLimit('verify_otp', clientIp, 10, 15 * 60 * 1000)) {
+      return sendRateLimited(res);
+    }
     try {
       const data = await parseJsonBody(req);
       const rawPhone = String(data.phone || '').replace(/\D/g, '');
@@ -802,16 +1058,19 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      const allowTestOtp = !IS_PROD || process.env.ALLOW_TEST_OTP === 'true';
       const stored = customerOtpStore.get(rawPhone);
-      // Aceita tanto o código gravado quanto o curinga '1234' para testes rápidos
-      if (code !== '1234' && (!stored || stored.code !== code || Date.now() > stored.expiresAt)) {
+      const validStored = stored && Date.now() <= stored.expiresAt && safeCompareSecret(stored.code, code);
+      const validTest = allowTestOtp && code === '1234';
+      if (!validStored && !validTest) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Código inválido ou expirado. Use o código de teste 1234.' }));
+        res.end(JSON.stringify({ error: 'Código inválido ou expirado.' }));
         return;
       }
 
+      customerOtpStore.delete(rawPhone);
       const clientName = name || (stored && stored.name !== 'Cliente' ? stored.name : 'Cliente');
-      const token = 'cust_' + crypto.randomBytes(16).toString('hex');
+      const sess = createSession({ type: 'CUSTOMER', subject: rawPhone, ttlMs: 30 * 24 * 3600 * 1000 });
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
@@ -819,11 +1078,11 @@ const server = http.createServer(async (req, res) => {
         customer: {
           phone: rawPhone,
           name: clientName,
-          token
+          token: sess.token
         }
       }));
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Erro ao verificar código: ' + err.message }));
     }
     return;
@@ -831,15 +1090,30 @@ const server = http.createServer(async (req, res) => {
 
 
 
-  // GET /api/:slug/customer/orders (Listar histórico de pedidos pelo telefone)
+  // GET /api/:slug/customer/orders (Listar histórico de pedidos pelo telefone — requer autenticação do titular ou loja)
   const custOrdersMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/customer\/orders$/);
   if (custOrdersMatch && method === 'GET') {
     const slug = custOrdersMatch[1];
-    const rawPhone = String(parsedUrl.searchParams.get('phone') || '').replace(/\D/g, '');
+    const sess = getSessionFromReq(req);
+    if (!sess) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Faça login com seu telefone para consultar seu histórico.' }));
+      return;
+    }
 
+    const rawPhone = String(parsedUrl.searchParams.get('phone') || sess.subject || '').replace(/\D/g, '');
     if (!rawPhone) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Telefone é obrigatório.' }));
+      return;
+    }
+
+    const isAllowed = sess.type === 'SUPERADMIN'
+      || (sess.type === 'TENANT' && sess.slug === slug)
+      || (sess.type === 'CUSTOMER' && sess.subject === rawPhone);
+    if (!isAllowed) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Acesso negado ao histórico de outro cliente.' }));
       return;
     }
 
@@ -847,10 +1121,10 @@ const server = http.createServer(async (req, res) => {
       const rows = db.prepare(`
         SELECT * FROM orders 
         WHERE tenant_slug = ? 
-          AND (REPLACE(REPLACE(REPLACE(REPLACE(customer_phone, '(', ''), ')', ''), '-', ''), ' ', '') LIKE ?)
+          AND (REPLACE(REPLACE(REPLACE(REPLACE(customer_phone, '(', ''), ')', ''), '-', ''), ' ', '') = ?)
         ORDER BY created_at DESC
         LIMIT 25
-      `).all(slug, `%${rawPhone}%`);
+      `).all(slug, rawPhone);
 
       const parsed = rows.map(r => {
         let items = [];
@@ -871,9 +1145,55 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // POST /api/:slug/customer/anonymize (Direito do Titular LGPD — anonimizar dados pessoais)
+  const custAnonMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/customer\/anonymize$/);
+  if (custAnonMatch && method === 'POST') {
+    const slug = custAnonMatch[1];
+    const sess = getSessionFromReq(req);
+    if (!sess) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Autenticação obrigatória para solicitar exclusão/anonimização (LGPD).' }));
+      return;
+    }
+    try {
+      const data = await parseJsonBody(req);
+      const rawPhone = String(data.phone || sess.subject || '').replace(/\D/g, '');
+      const isAllowed = sess.type === 'SUPERADMIN'
+        || (sess.type === 'TENANT' && sess.slug === slug)
+        || (sess.type === 'CUSTOMER' && sess.subject === rawPhone);
+      if (!isAllowed || !rawPhone) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Não autorizado a anonimizar dados de outro titular.' }));
+        return;
+      }
+
+      const info = db.prepare(`
+        UPDATE orders
+        SET customer_name = 'Cliente Anonimizado',
+            customer_phone = 'ANONIMIZADO',
+            customer_address = 'Endereço removido (LGPD)',
+            lat = NULL,
+            lng = NULL
+        WHERE tenant_slug = ?
+          AND REPLACE(REPLACE(REPLACE(REPLACE(customer_phone, '(', ''), ')', ''), '-', ''), ' ', '') = ?
+      `).run(slug, rawPhone);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        anonymized_orders: info.changes || 0,
+        message: 'Seus dados pessoais identificáveis foram anonimizados conforme a LGPD.'
+      }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
 
 
-  // GET /api/:slug/orders/:id/track (Dados de rastreamento estilo iFood com estimativa)
+
+  // GET /api/:slug/orders/:id/track (Dados de rastreamento estilo iFood com proteção contra vazamento de PII)
   const trackOrderMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/orders\/([a-zA-Z0-9_-]+)\/track$/);
   if (trackOrderMatch && method === 'GET') {
     const slug = trackOrderMatch[1];
@@ -886,12 +1206,20 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      const sess = getSessionFromReq(req);
+      const orderDigits = String(order.customer_phone || '').replace(/\D/g, '');
+      const hasFullAccess = !!sess && (
+        sess.type === 'SUPERADMIN'
+        || (sess.type === 'TENANT' && sess.slug === slug)
+        || (sess.type === 'CUSTOMER' && sess.subject === orderDigits)
+      );
+
       let items = [];
       try { items = JSON.parse(order.items_json); } catch (e) {}
 
       let driver = null;
       if (order.driver_id) {
-        const dRow = db.prepare('SELECT id, name, vehicle, phone, lat, lng FROM drivers WHERE id = ?').get(order.driver_id);
+        const dRow = db.prepare('SELECT id, name, vehicle, lat, lng FROM drivers WHERE id = ?').get(order.driver_id);
         if (dRow) driver = dRow;
       }
 
@@ -910,9 +1238,29 @@ const server = http.createServer(async (req, res) => {
       const elapsedMinutes = Math.floor((Date.now() - createdAt) / 60000);
       const remainingMin = Math.max(5, maxPrepTime - elapsedMinutes);
 
+      const safeOrder = hasFullAccess ? order : {
+        id: order.id,
+        tenant_slug: order.tenant_slug,
+        order_number: order.order_number,
+        customer_name: String(order.customer_name || '').split(' ')[0],
+        customer_phone: maskPhone(order.customer_phone),
+        customer_address: order.neighborhood || 'Endereço protegido',
+        neighborhood: order.neighborhood,
+        subtotal: order.subtotal,
+        delivery_fee: order.delivery_fee,
+        discount: order.discount,
+        total: order.total,
+        delivery_mode: order.delivery_mode,
+        payment_method: order.payment_method,
+        payment_status: order.payment_status,
+        status: order.status,
+        driver_id: order.driver_id,
+        created_at: order.created_at
+      };
+
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
-        ...order,
+        ...safeOrder,
         items,
         driver,
         store,
@@ -931,6 +1279,9 @@ const server = http.createServer(async (req, res) => {
 
   // POST /api/auth/register-tenant (Criação automática de restaurante com Trial de 14 dias)
   if (pathname === '/api/auth/register-tenant' && method === 'POST') {
+    if (!checkRateLimit('register_tenant', clientIp, 10, 60 * 60 * 1000)) {
+      return sendRateLimited(res);
+    }
     try {
       const data = await parseJsonBody(req);
       if (!data.name || !data.slug || !data.phone) {
@@ -1014,21 +1365,20 @@ const server = http.createServer(async (req, res) => {
 
       broadcastEvent('TENANT_CREATED', { id: tenantId, slug, name: data.name, segment: data.segment });
 
-      const sessionToken = 'tok_' + crypto.randomBytes(16).toString('hex');
-      activeSessions.set(sessionToken, { slug, name: data.name.trim(), loggedAt: Date.now() });
+      const sess = createSession({ type: 'TENANT', slug, subject: data.name.trim() });
 
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         success: true,
         slug,
         tenantId,
-        token: sessionToken,
+        token: sess.token,
         trialDays,
         redirect: `/loja/${slug}/kds`,
         message: 'Loja criada com sucesso! Seu cardápio e zonas de entrega já estão prontos.'
       }));
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Erro ao cadastrar loja: ' + err.message }));
     }
     return;
@@ -1043,6 +1393,7 @@ const server = http.createServer(async (req, res) => {
   // GET /api/:slug/subscription-status
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/subscription-status$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     const tenant = db.prepare('SELECT id, slug, name, plan_price, subscription_status, subscription_id, subscription_cycle, subscription_billing_type, subscription_paid_at, trial_ends_at FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -1057,6 +1408,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/subscribe (Gerar Assinatura Mensal/Anual Asaas)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/subscribe$/) && method === 'POST') {
     const slug = pathname.split('/')[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
@@ -1129,6 +1481,12 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/simulate-subscription-payment (Aprovação Instantânea em Modo Teste)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/simulate-subscription-payment$/) && method === 'POST') {
     const slug = pathname.split('/')[2];
+    if (!requireTenantAuth(req, res, slug)) return;
+    if (IS_PROD && String(asaas.ASAAS_ENV || '').toLowerCase() === 'production') {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Simulação de assinatura desabilitada em produção.' }));
+      return;
+    }
     try {
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
@@ -1274,6 +1632,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/delivery-zones (Criar nova zona/bairro)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/delivery-zones$/) && method === 'POST') {
     const slug = pathname.split('/')[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
       const data = await parseJsonBody(req);
       if (!data.name) {
@@ -1318,6 +1677,7 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Zona não encontrada' }));
         return;
       }
+      if (!requireTenantAuth(req, res, zone.tenant_slug)) return;
       const data = await parseJsonBody(req);
       const newActive = data.is_active !== undefined ? (data.is_active ? 1 : 0) : (data.toggle ? (zone.is_active === 1 ? 0 : 1) : zone.is_active);
       const newFee = data.fee !== undefined ? parseFloat(data.fee) : zone.fee;
@@ -1350,10 +1710,14 @@ const server = http.createServer(async (req, res) => {
   if (pathname.startsWith('/api/delivery-zones/') && method === 'DELETE') {
     const zoneId = pathname.split('/')[3];
     const zone = db.prepare('SELECT * FROM delivery_zones WHERE id = ?').get(zoneId);
-    if (zone) {
-      db.prepare('DELETE FROM delivery_zones WHERE id = ?').run(zoneId);
-      broadcastEvent('ZONE_DELETED', { id: zoneId }, zone.tenant_slug);
+    if (!zone) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Zona não encontrada' }));
+      return;
     }
+    if (!requireTenantAuth(req, res, zone.tenant_slug)) return;
+    db.prepare('DELETE FROM delivery_zones WHERE id = ?').run(zoneId);
+    broadcastEvent('ZONE_DELETED', { id: zoneId }, zone.tenant_slug);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ success: true, id: zoneId }));
     return;
@@ -1366,6 +1730,7 @@ const server = http.createServer(async (req, res) => {
   // GET /api/:slug/coupons
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/coupons$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     const coupons = db.prepare('SELECT * FROM coupons WHERE tenant_slug = ? ORDER BY created_at DESC').all(slug);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(coupons));
@@ -1375,6 +1740,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/coupons (Criar cupom)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/coupons$/) && method === 'POST') {
     const slug = pathname.split('/')[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
       const data = await parseJsonBody(req);
       if (!data.code || !data.discount_value) {
@@ -1456,13 +1822,14 @@ const server = http.createServer(async (req, res) => {
   if (pathname.match(/^\/api\/coupons\/([a-z0-9_]+)$/) && method === 'PATCH') {
     const id = pathname.split('/')[3];
     try {
-      const data = await parseJsonBody(req);
       const coupon = db.prepare('SELECT * FROM coupons WHERE id = ?').get(id);
       if (!coupon) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Cupom não encontrado' }));
         return;
       }
+      if (!requireTenantAuth(req, res, coupon.tenant_slug)) return;
+      const data = await parseJsonBody(req);
       const newActive = data.is_active !== undefined ? (data.is_active ? 1 : 0) : coupon.is_active;
       db.prepare('UPDATE coupons SET is_active = ? WHERE id = ?').run(newActive, id);
       const updated = db.prepare('SELECT * FROM coupons WHERE id = ?').get(id);
@@ -1480,6 +1847,13 @@ const server = http.createServer(async (req, res) => {
   // DELETE /api/coupons/:id (Remover cupom)
   if (pathname.match(/^\/api\/coupons\/([a-z0-9_]+)$/) && method === 'DELETE') {
     const id = pathname.split('/')[3];
+    const coupon = db.prepare('SELECT * FROM coupons WHERE id = ?').get(id);
+    if (!coupon) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Cupom não encontrado' }));
+      return;
+    }
+    if (!requireTenantAuth(req, res, coupon.tenant_slug)) return;
     db.prepare('DELETE FROM coupons WHERE id = ?').run(id);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ success: true, id }));
@@ -1503,6 +1877,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/business-hours (Salvar horários - upsert completo)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/business-hours$/) && method === 'POST') {
     const slug = pathname.split('/')[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
       const data = await parseJsonBody(req);
       // data.hours = [{ day_of_week: 0-6, open_time: "09:00", close_time: "23:00", is_active: 1 }]
@@ -1530,6 +1905,7 @@ const server = http.createServer(async (req, res) => {
   // PATCH /api/:slug/toggle-open (Abrir/fechar loja manualmente)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/toggle-open$/) && method === 'PATCH') {
     const slug = pathname.split('/')[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -1577,6 +1953,7 @@ const server = http.createServer(async (req, res) => {
   // APIS DO SUPERADMIN
   // ==========================================
   if (pathname === '/api/tenants' && method === 'GET') {
+    if (!requireSuperAdmin(req, res)) return;
     const tenants = db.prepare(`
       SELECT id, slug, name, phone, segment, plan_price, subscription_status,
              logo_url, banner_url, address, created_at, lat, lng, trial_ends_at,
@@ -1662,6 +2039,7 @@ const server = http.createServer(async (req, res) => {
   
 
   if (pathname === '/api/tenants' && method === 'POST') {
+    if (!requireSuperAdmin(req, res)) return;
     try {
       const data = await parseJsonBody(req);
       if (!data.name || !data.slug) {
@@ -1672,10 +2050,11 @@ const server = http.createServer(async (req, res) => {
 
       const id = 't_' + Date.now();
       const slug = data.slug.toLowerCase().trim().replace(/[^a-z0-9-]/g, '-');
+      const passHash = data.password ? hashPassword(data.password) : (!IS_PROD ? hashPassword('123456') : hashPassword(crypto.randomBytes(16).toString('hex')));
 
       db.prepare(`
-        INSERT INTO tenants (id, slug, name, phone, segment, plan_price, subscription_status, logo_url, banner_url, address, lat, lng, asaas_api_key)
-        VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?)
+        INSERT INTO tenants (id, slug, name, phone, segment, plan_price, subscription_status, logo_url, banner_url, address, lat, lng, asaas_api_key, password_hash)
+        VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         slug,
@@ -1688,14 +2067,16 @@ const server = http.createServer(async (req, res) => {
         data.address || 'Endereço da Loja',
         data.lat || -23.55052,
         data.lng || -46.633308,
-        data.asaas_api_key || ''
+        data.asaas_api_key || '',
+        passHash
       );
 
       const created = db.prepare('SELECT * FROM tenants WHERE id = ?').get(id);
-      broadcastEvent('TENANT_CREATED', created);
+      const safeCreated = sanitizeTenant(created, { includeEmail: true });
+      broadcastEvent('TENANT_CREATED', sanitizeTenant(created));
 
       res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(created));
+      res.end(JSON.stringify(safeCreated));
     } catch (err) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
@@ -1708,6 +2089,7 @@ const server = http.createServer(async (req, res) => {
   
 
   if (pathname.startsWith('/api/tenants/') && pathname.endsWith('/toggle-status') && method === 'PATCH') {
+    if (!requireSuperAdmin(req, res)) return;
     const parts = pathname.split('/');
     const slug = parts[3];
     const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
@@ -1729,6 +2111,7 @@ const server = http.createServer(async (req, res) => {
   // PATCH /api/tenants/:slug (Editar dados da loja no SuperAdmin)
   const tenantSingleMatch = pathname.match(/^\/api\/tenants\/([a-z0-9-]+)$/);
   if (tenantSingleMatch && (method === 'PATCH' || method === 'PUT')) {
+    if (!requireSuperAdmin(req, res)) return;
     const slug = tenantSingleMatch[1];
     try {
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
@@ -1752,9 +2135,10 @@ const server = http.createServer(async (req, res) => {
       `).run(name, phone, segment, address, isNaN(planPrice) ? tenant.plan_price : planPrice, subStatus, slug);
 
       const updated = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
-      broadcastEvent('TENANT_UPDATED', updated, slug);
+      const safeUpdated = sanitizeTenant(updated, { includeEmail: true });
+      broadcastEvent('TENANT_UPDATED', sanitizeTenant(updated), slug);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, tenant: updated }));
+      res.end(JSON.stringify({ success: true, tenant: safeUpdated }));
     } catch (err) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
@@ -1764,6 +2148,7 @@ const server = http.createServer(async (req, res) => {
 
   // DELETE /api/tenants/:slug (Excluir loja e todos os seus dados no SuperAdmin)
   if (tenantSingleMatch && method === 'DELETE') {
+    if (!requireSuperAdmin(req, res)) return;
     const slug = tenantSingleMatch[1];
     try {
       const tenant = db.prepare('SELECT id, slug, name FROM tenants WHERE slug = ?').get(slug);
@@ -1784,8 +2169,13 @@ const server = http.createServer(async (req, res) => {
       db.prepare('DELETE FROM dining_tables WHERE tenant_slug = ?').run(slug);
       db.prepare('DELETE FROM store_users WHERE tenant_slug = ?').run(slug);
       db.prepare('DELETE FROM webhook_logs WHERE tenant_slug = ?').run(slug);
+      db.prepare('DELETE FROM sessions WHERE slug = ?').run(slug);
       db.prepare('DELETE FROM tenants WHERE slug = ?').run(slug);
       db.exec('COMMIT');
+
+      for (const [tok, s] of activeSessions.entries()) {
+        if (s.slug === slug) activeSessions.delete(tok);
+      }
 
       broadcastEvent('TENANT_DELETED', { slug });
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1813,9 +2203,8 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: 'Loja não encontrada' }));
       return;
     }
-    if (!tenant.plan_tier) tenant.plan_tier = 'PRO';
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(tenant));
+    res.end(JSON.stringify(sanitizeTenant(tenant)));
     return;
   }
 
@@ -1823,6 +2212,7 @@ const server = http.createServer(async (req, res) => {
   const profileMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/profile$/);
   if (profileMatch && (method === 'PATCH' || method === 'PUT')) {
     const slug = profileMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
@@ -1863,9 +2253,10 @@ const server = http.createServer(async (req, res) => {
       `).run(name, phone, segment, cep, address, lat, lng, logoUrl, bannerUrl, allowPickup, slug);
 
       const updated = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
-      broadcastEvent('TENANT_UPDATED', updated, slug);
+      const safeUpdated = sanitizeTenant(updated);
+      broadcastEvent('TENANT_UPDATED', safeUpdated, slug);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, tenant: updated }));
+      res.end(JSON.stringify({ success: true, tenant: safeUpdated }));
     } catch (err) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
@@ -1876,6 +2267,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/plan (Alterar Plano SaaS: START, PRO, ENTERPRISE)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/plan$/) && method === 'POST') {
     const slug = pathname.split('/')[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
       const data = await parseJsonBody(req);
       const tier = String(data.plan_tier || 'PRO').toUpperCase();
@@ -1888,10 +2280,15 @@ const server = http.createServer(async (req, res) => {
       const price = prices[tier];
       db.prepare('UPDATE tenants SET plan_tier = ?, plan_price = ? WHERE slug = ?').run(tier, price, slug);
       const updatedTenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
-      if (!updatedTenant.plan_tier) updatedTenant.plan_tier = tier;
+      if (!updatedTenant) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Loja não encontrada.' }));
+        return;
+      }
+      const safeTenant = sanitizeTenant(updatedTenant);
       broadcastEvent('PLAN_UPDATED', { slug, plan_tier: tier, plan_price: price }, slug);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, plan_tier: tier, plan_price: price, tenant: updatedTenant }));
+      res.end(JSON.stringify({ success: true, plan_tier: tier, plan_price: price, tenant: safeTenant }));
       return;
     } catch (e) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -1935,11 +2332,13 @@ const server = http.createServer(async (req, res) => {
       let slug = 'bella-italia';
       const match = pathname.match(/^\/api\/([a-z0-9-]+)\/products$/);
       if (match) slug = match[1];
+      if (!requireTenantAuth(req, res, slug)) return;
 
       const data = await parseJsonBody(req);
-      if (!data.name || !data.price) {
+      const parsedPrice = parseFloat(data.price);
+      if (!data.name || !Number.isFinite(parsedPrice) || parsedPrice <= 0) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Nome e preço são obrigatórios' }));
+        res.end(JSON.stringify({ error: 'Nome e preço válido (> 0) são obrigatórios' }));
         return;
       }
 
@@ -1956,14 +2355,19 @@ const server = http.createServer(async (req, res) => {
         `).run(
           data.name.trim(),
           data.description || '',
-          parseFloat(data.price),
+          parsedPrice,
           data.category || 'geral',
           data.image_url || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80',
           optionsJson,
           data.id,
           slug
         );
-        const updated = db.prepare('SELECT * FROM products WHERE id = ?').get(data.id);
+        const updated = db.prepare('SELECT * FROM products WHERE id = ? AND tenant_slug = ?').get(data.id, slug);
+        if (!updated) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Produto não encontrado para esta loja.' }));
+          return;
+        }
         broadcastEvent('PRODUCT_UPDATED', updated, slug);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(updated));
@@ -1979,7 +2383,7 @@ const server = http.createServer(async (req, res) => {
         slug,
         data.name.trim(),
         data.description || '',
-        parseFloat(data.price),
+        parsedPrice,
         data.category || 'geral',
         data.image_url || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80',
         optionsJson
@@ -2011,6 +2415,7 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: 'Produto não encontrado' }));
       return;
     }
+    if (!requireTenantAuth(req, res, product.tenant_slug)) return;
 
     const newPaused = product.is_paused === 1 ? 0 : 1;
     db.prepare('UPDATE products SET is_paused = ? WHERE id = ?').run(newPaused, prodId);
@@ -2028,10 +2433,14 @@ const server = http.createServer(async (req, res) => {
     const parts = pathname.split('/');
     const prodId = parts[3];
     const product = db.prepare('SELECT * FROM products WHERE id = ?').get(prodId);
-    if (product) {
-      db.prepare('DELETE FROM products WHERE id = ?').run(prodId);
-      broadcastEvent('PRODUCT_UPDATED', { deletedId: prodId }, product.tenant_slug);
+    if (!product) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Produto não encontrado' }));
+      return;
     }
+    if (!requireTenantAuth(req, res, product.tenant_slug)) return;
+    db.prepare('DELETE FROM products WHERE id = ?').run(prodId);
+    broadcastEvent('PRODUCT_UPDATED', { deletedId: prodId }, product.tenant_slug);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ success: true, id: prodId }));
     return;
@@ -2049,9 +2458,21 @@ const server = http.createServer(async (req, res) => {
     const match = pathname.match(/^\/api\/([a-z0-9-]+)\/drivers$/);
     if (match) slug = match[1];
 
+    const sess = getSessionFromReq(req);
+    const isAuth = !!sess && (sess.type === 'SUPERADMIN' || (sess.type === 'TENANT' && sess.slug === slug));
     const drivers = db.prepare('SELECT * FROM drivers WHERE tenant_slug = ? ORDER BY name').all(slug);
+    const result = isAuth ? drivers : drivers.map(d => ({
+      id: d.id,
+      tenant_slug: d.tenant_slug,
+      name: d.name,
+      vehicle: d.vehicle,
+      fee_per_delivery: d.fee_per_delivery,
+      status: d.status,
+      lat: d.lat,
+      lng: d.lng
+    }));
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(drivers));
+    res.end(JSON.stringify(result));
     return;
   }
 
@@ -2063,6 +2484,7 @@ const server = http.createServer(async (req, res) => {
       let slug = 'bella-italia';
       const match = pathname.match(/^\/api\/([a-z0-9-]+)\/drivers$/);
       if (match) slug = match[1];
+      if (!requireTenantAuth(req, res, slug)) return;
 
       const data = await parseJsonBody(req);
       if (!data.name) {
@@ -2111,10 +2533,14 @@ const server = http.createServer(async (req, res) => {
     const parts = pathname.split('/');
     const driverId = parts[3];
     const driver = db.prepare('SELECT * FROM drivers WHERE id = ?').get(driverId);
-    if (driver) {
-      db.prepare('DELETE FROM drivers WHERE id = ?').run(driverId);
-      broadcastEvent('DRIVERS_UPDATED', { action: 'DELETED', driverId }, driver.tenant_slug);
+    if (!driver) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Motoboy não encontrado' }));
+      return;
     }
+    if (!requireTenantAuth(req, res, driver.tenant_slug)) return;
+    db.prepare('DELETE FROM drivers WHERE id = ?').run(driverId);
+    broadcastEvent('DRIVERS_UPDATED', { action: 'DELETED', driverId }, driver.tenant_slug);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ success: true, driverId }));
     return;
@@ -2127,10 +2553,22 @@ const server = http.createServer(async (req, res) => {
     const parts = pathname.split('/');
     const driverId = parts[3];
     try {
-      const { lat, lng } = await parseJsonBody(req);
+      const body = await parseJsonBody(req);
+      const lat = Number(body.lat);
+      const lng = Number(body.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Coordenadas inválidas.' }));
+        return;
+      }
+      const driver = db.prepare('SELECT id, tenant_slug FROM drivers WHERE id = ?').get(driverId);
+      if (!driver) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Motoboy não encontrado.' }));
+        return;
+      }
       db.prepare('UPDATE drivers SET lat = ?, lng = ? WHERE id = ?').run(lat, lng, driverId);
-      const driver = db.prepare('SELECT * FROM drivers WHERE id = ?').get(driverId);
-      broadcastEvent('DRIVER_LOCATION_UPDATED', { driverId, lat, lng }, driver ? driver.tenant_slug : null);
+      broadcastEvent('DRIVER_LOCATION_UPDATED', { driverId, lat, lng }, driver.tenant_slug);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, driverId, lat, lng }));
     } catch (err) {
@@ -2147,6 +2585,7 @@ const server = http.createServer(async (req, res) => {
   // GET /api/:slug/settlement (Fechamento financeiro da noite por motoboy - sem N+1)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/settlement$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     const rows = db.prepare(`
       SELECT d.id, d.name, d.vehicle, d.phone, d.fee_per_delivery,
              COUNT(o.id) as deliveries_count
@@ -2183,7 +2622,7 @@ const server = http.createServer(async (req, res) => {
   // PEDIDOS & INTEGRAÇÃO PIX ASAAS
   // ==========================================
 
-  // GET /api/:slug/orders (com colunas explícitas e paginação por cursor)
+  // GET /api/:slug/orders (com colunas explícitas, paginação por cursor e visão limitada para motoboy)
   if (!pathname.startsWith('/api/v1/') && (pathname.endsWith('/orders') || pathname === '/api/orders') && method === 'GET') {
     let slug = 'bella-italia';
     const match = pathname.match(/^\/api\/([a-z0-9-]+)\/orders$/);
@@ -2191,11 +2630,36 @@ const server = http.createServer(async (req, res) => {
 
     // B-05: Verificar se tenant existe
     const tenantExists = db.prepare('SELECT id FROM tenants WHERE slug = ?').get(slug);
-    if (!tenantExists && slug !== 'bella-italia') {
+    if (!tenantExists) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Loja não encontrada.' }));
       return;
     }
+
+    const view = parsedUrl.searchParams.get('view');
+    if (view === 'driver') {
+      const activeOrders = db.prepare(`
+        SELECT id, tenant_slug, order_number, customer_name, customer_address, neighborhood,
+               total, payment_method, payment_status, status, driver_id, route_stop,
+               delivery_mode, lat, lng, created_at
+        FROM orders
+        WHERE tenant_slug = ? AND status IN ('IN_TRANSIT', 'READY_FOR_PICKUP')
+        ORDER BY route_stop ASC, created_at DESC
+        LIMIT 100
+      `).all(slug);
+      const deliveredToday = db.prepare(`
+        SELECT id, tenant_slug, order_number, status, driver_id, created_at
+        FROM orders
+        WHERE tenant_slug = ? AND status = 'DELIVERED' AND date(created_at) = date('now')
+        ORDER BY created_at DESC
+        LIMIT 200
+      `).all(slug);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([...activeOrders, ...deliveredToday]));
+      return;
+    }
+
+    if (!requireTenantAuth(req, res, slug)) return;
 
     const limitParam = parseInt(parsedUrl.searchParams.get('limit') || '100', 10);
     const limit = Math.min(Math.max(isNaN(limitParam) ? 100 : limitParam, 1), 200);
@@ -2230,10 +2694,10 @@ const server = http.createServer(async (req, res) => {
 
   
 
-  // GET /api/orders/:id/status (Consultar status individual de pedido/pagamento)
+  // GET /api/orders/:id/status (Consultar status individual de pedido/pagamento sem expor PIN)
   if (pathname.match(/^\/api\/orders\/([a-z0-9_-]+)\/status$/) && method === 'GET') {
     const orderId = pathname.split('/')[3];
-    const order = db.prepare('SELECT id, order_number, status, payment_status, pin_code, total FROM orders WHERE id = ?').get(orderId);
+    const order = db.prepare('SELECT id, order_number, status, payment_status, total FROM orders WHERE id = ?').get(orderId);
     if (!order) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Pedido não encontrado' }));
@@ -2246,20 +2710,28 @@ const server = http.createServer(async (req, res) => {
 
   
 
-  // POST /api/:slug/orders (Criar Pedido com PIX Asaas)
+  // POST /api/:slug/orders (Criar Pedido com PIX Asaas e validação de integridade de preço/tenant)
   if (!pathname.startsWith('/api/v1/') && (pathname.endsWith('/orders') || pathname === '/api/orders') && method === 'POST') {
+    if (!checkRateLimit('create_order', clientIp, 30, 60 * 1000)) {
+      return sendRateLimited(res);
+    }
     try {
       let slug = 'bella-italia';
       const match = pathname.match(/^\/api\/([a-z0-9-]+)\/orders$/);
       if (match) slug = match[1];
 
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
-      if (tenant && tenant.subscription_status === 'SUSPENDED') {
+      if (!tenant) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Loja não encontrada.' }));
+        return;
+      }
+      if (tenant.subscription_status === 'SUSPENDED') {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Esta loja está temporariamente indisponível para pedidos.' }));
         return;
       }
-      if (tenant && tenant.is_open === 0) {
+      if (tenant.is_open === 0) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Esta loja está fechada no momento e não está recebendo novos pedidos.' }));
         return;
@@ -2292,13 +2764,39 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      // Validação de preços e quantidades dos itens contra o catálogo da loja (previne adulteração de preço)
+      const catalogRows = db.prepare('SELECT id, price, is_paused FROM products WHERE tenant_slug = ?').all(slug);
+      const catalogMap = new Map(catalogRows.map(p => [p.id, p]));
+      for (const item of data.items) {
+        const qty = Number(item?.quantity ?? item?.qty ?? 1);
+        const unitPrice = Number(item?.price);
+        if (!Number.isFinite(qty) || qty < 1 || qty > 100 || !Number.isFinite(unitPrice) || unitPrice <= 0) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Item do pedido com preço ou quantidade inválida.' }));
+          return;
+        }
+        if (item.id && catalogMap.has(item.id)) {
+          const catalogItem = catalogMap.get(item.id);
+          if (catalogItem.is_paused === 1) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: `O item "${item.name || item.id}" está temporariamente pausado.` }));
+            return;
+          }
+          if (unitPrice + 0.01 < Number(catalogItem.price)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Divergência de preço detectada no pedido. Atualize o cardápio e tente novamente.' }));
+            return;
+          }
+        }
+      }
+
       const orderId = 'ord_' + Date.now();
       const pinCode = Math.floor(1000 + Math.random() * 9000).toString();
       
       const lastOrder = db.prepare('SELECT MAX(order_number) as max_num FROM orders WHERE tenant_slug = ?').get(slug);
       const nextNum = (lastOrder && lastOrder.max_num) ? lastOrder.max_num + 1 : 1001;
 
-      const subtotal = data.items.reduce((acc, item) => acc + (item.price * (item.quantity ?? item.qty ?? 1)), 0);
+      const subtotal = parseFloat(data.items.reduce((acc, item) => acc + (Number(item.price) * Number(item.quantity ?? item.qty ?? 1)), 0).toFixed(2));
       const deliveryMode = data.delivery_mode || 'DELIVERY'; // 'DELIVERY' ou 'PICKUP'
       let deliveryFee = 0.00;
 
@@ -2314,15 +2812,17 @@ const server = http.createServer(async (req, res) => {
             return;
           }
         } else {
-          deliveryFee = data.delivery_fee !== undefined ? parseFloat(data.delivery_fee) : 6.00;
+          const parsedFee = data.delivery_fee !== undefined ? parseFloat(data.delivery_fee) : 6.00;
+          deliveryFee = Number.isFinite(parsedFee) && parsedFee >= 0 ? parsedFee : 6.00;
         }
       } else {
         deliveryFee = 0.00;
       }
 
-      // Aplicação de Cupom de Desconto
+      // Aplicação de Cupom de Desconto (contabilizado em transação junto ao INSERT)
       let discount = 0.00;
       let couponCode = null;
+      let couponIdToIncrement = null;
       if (data.coupon_code) {
         const code = String(data.coupon_code).trim().toUpperCase();
         const cp = db.prepare('SELECT * FROM coupons WHERE tenant_slug = ? AND code = ? AND is_active = 1').get(slug, code);
@@ -2337,7 +2837,7 @@ const server = http.createServer(async (req, res) => {
             }
             discount = parseFloat(discount.toFixed(2));
             couponCode = cp.code;
-            db.prepare('UPDATE coupons SET times_used = times_used + 1 WHERE id = ?').run(cp.id);
+            couponIdToIncrement = cp.id;
           }
         }
       }
@@ -2345,12 +2845,12 @@ const server = http.createServer(async (req, res) => {
       const total = Math.max(0, parseFloat((subtotal - discount + deliveryFee).toFixed(2)));
 
       // Coordenadas reais do cliente (já calculadas no /delivery-quote, sem atrasar o POST)
-      const baseLat = tenant ? tenant.lat : -23.55052;
-      const baseLng = tenant ? tenant.lng : -46.633308;
-      let orderLat = (data.customer_lat !== undefined && data.customer_lat !== null && !isNaN(parseFloat(data.customer_lat)))
+      const baseLat = tenant.lat || -23.55052;
+      const baseLng = tenant.lng || -46.633308;
+      let orderLat = (data.customer_lat !== undefined && data.customer_lat !== null && Number.isFinite(parseFloat(data.customer_lat)))
         ? parseFloat(data.customer_lat)
         : baseLat + (Math.random() - 0.5) * 0.015;
-      let orderLng = (data.customer_lng !== undefined && data.customer_lng !== null && !isNaN(parseFloat(data.customer_lng)))
+      let orderLng = (data.customer_lng !== undefined && data.customer_lng !== null && Number.isFinite(parseFloat(data.customer_lng)))
         ? parseFloat(data.customer_lng)
         : baseLng + (Math.random() - 0.5) * 0.015;
 
@@ -2378,38 +2878,48 @@ const server = http.createServer(async (req, res) => {
         initialStatus = 'AWAITING_PAYMENT';
       }
 
-      db.prepare(`
-        INSERT INTO orders (
-          id, tenant_slug, order_number, customer_name, customer_phone, customer_address, 
-          neighborhood, items_json, subtotal, delivery_fee, total, 
-          payment_method, payment_status, status, pin_code, lat, lng,
-          payment_id, pix_payload, pix_qrcode_url, delivery_mode, discount, coupon_code
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        orderId,
-        slug,
-        nextNum,
-        data.customer_name,
-        data.customer_phone,
-        data.customer_address,
-        data.neighborhood || 'Centro',
-        JSON.stringify(data.items),
-        subtotal,
-        deliveryFee,
-        total,
-        data.payment_method || 'PIX',
-        paymentStatus,
-        initialStatus,
-        pinCode,
-        orderLat,
-        orderLng,
-        paymentId,
-        pixPayload,
-        pixQrCodeUrl,
-        deliveryMode,
-        discount,
-        couponCode
-      );
+      db.exec('BEGIN');
+      try {
+        if (couponIdToIncrement) {
+          db.prepare('UPDATE coupons SET times_used = times_used + 1 WHERE id = ?').run(couponIdToIncrement);
+        }
+        db.prepare(`
+          INSERT INTO orders (
+            id, tenant_slug, order_number, customer_name, customer_phone, customer_address, 
+            neighborhood, items_json, subtotal, delivery_fee, total, 
+            payment_method, payment_status, status, pin_code, lat, lng,
+            payment_id, pix_payload, pix_qrcode_url, delivery_mode, discount, coupon_code
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          orderId,
+          slug,
+          nextNum,
+          data.customer_name,
+          data.customer_phone,
+          data.customer_address,
+          data.neighborhood || 'Centro',
+          JSON.stringify(data.items),
+          subtotal,
+          deliveryFee,
+          total,
+          data.payment_method || 'PIX',
+          paymentStatus,
+          initialStatus,
+          pinCode,
+          orderLat,
+          orderLng,
+          paymentId,
+          pixPayload,
+          pixQrCodeUrl,
+          deliveryMode,
+          discount,
+          couponCode
+        );
+        db.exec('COMMIT');
+      } catch (txErr) {
+        try { db.exec('ROLLBACK'); } catch (e) {}
+        throw txErr;
+      }
 
       const createdOrder = {
         id: orderId,
@@ -2452,12 +2962,11 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify(createdOrder));
     } catch (err) {
       console.error('Erro ao criar pedido:', err);
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
     }
     return;
   }
-
 
 
   
@@ -2470,6 +2979,7 @@ const server = http.createServer(async (req, res) => {
   const getUsersMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/users$/);
   if (getUsersMatch && method === 'GET') {
     const slug = getUsersMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     let users = db.prepare('SELECT id, tenant_slug, name, pin, role, is_active, created_at FROM store_users WHERE tenant_slug = ? ORDER BY role, name').all(slug);
     if (!users || users.length === 0) {
       const defaultUsers = [
@@ -2493,6 +3003,7 @@ const server = http.createServer(async (req, res) => {
   if (getUsersMatch && method === 'POST') {
     try {
       const slug = getUsersMatch[1];
+      if (!requireTenantAuth(req, res, slug)) return;
       const data = await parseJsonBody(req);
       if (!data.name || !data.pin) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -2532,8 +3043,9 @@ const server = http.createServer(async (req, res) => {
   // GET /api/:slug/tables (Listar mesas e comandas com status em tempo real)
   const getTablesMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables$/);
   if (getTablesMatch && method === 'GET') {
+    const slug = getTablesMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = getTablesMatch[1];
       let tables = db.prepare('SELECT * FROM dining_tables WHERE tenant_slug = ? ORDER BY table_number ASC').all(slug);
       
       // Auto-seed mesas se loja nova
@@ -2616,8 +3128,9 @@ const server = http.createServer(async (req, res) => {
 
   // POST /api/:slug/tables (Criar nova mesa ou comanda avulsa)
   if (getTablesMatch && method === 'POST') {
+    const slug = getTablesMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = getTablesMatch[1];
       const data = await parseJsonBody(req);
       const tableNumber = parseInt(data.table_number, 10);
       if (!tableNumber) {
@@ -2656,9 +3169,10 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/tables/:id/open (Abrir mesa / Iniciar comanda)
   const openTableMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables\/([a-zA-Z0-9_-]+)\/open$/);
   if (openTableMatch && method === 'POST') {
+    const slug = openTableMatch[1];
+    const tableId = openTableMatch[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = openTableMatch[1];
-      const tableId = openTableMatch[2];
       const data = await parseJsonBody(req);
 
       const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
@@ -2677,8 +3191,8 @@ const server = http.createServer(async (req, res) => {
       db.prepare(`
         UPDATE dining_tables 
         SET status = 'OCCUPIED', customer_name = ?, people_count = ?, waiter_name = ?, notes = ?, opened_at = ?, total_amount = 0.00
-        WHERE id = ?
-      `).run(customerName, peopleCount, waiterName, notes, openedAt, tableId);
+        WHERE id = ? AND tenant_slug = ?
+      `).run(customerName, peopleCount, waiterName, notes, openedAt, tableId, slug);
 
       broadcastEvent('tables_updated', { action: 'table_opened', table_id: tableId, table_number: table.table_number }, slug);
 
@@ -2694,9 +3208,10 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/tables/:id/order (Lançar rodada de itens na mesa -> envia para KDS Cozinha)
   const orderTableMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables\/([a-zA-Z0-9_-]+)\/order$/);
   if (orderTableMatch && method === 'POST') {
+    const slug = orderTableMatch[1];
+    const tableId = orderTableMatch[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = orderTableMatch[1];
-      const tableId = orderTableMatch[2];
       const data = await parseJsonBody(req);
 
       const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
@@ -2753,7 +3268,7 @@ const server = http.createServer(async (req, res) => {
 
       // Atualizar total da mesa
       const newTotal = (Number(table.total_amount) || 0) + total;
-      db.prepare('UPDATE dining_tables SET total_amount = ? WHERE id = ?').run(newTotal, tableId);
+      db.prepare('UPDATE dining_tables SET total_amount = ? WHERE id = ? AND tenant_slug = ?').run(newTotal, tableId, slug);
 
       const newOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
 
@@ -2776,10 +3291,10 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/tables/:id/bill (Pedir a conta / Imprimir prévia da comanda)
   const billTableMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables\/([a-zA-Z0-9_-]+)\/bill$/);
   if (billTableMatch && method === 'POST') {
+    const slug = billTableMatch[1];
+    const tableId = billTableMatch[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = billTableMatch[1];
-      const tableId = billTableMatch[2];
-
       db.prepare("UPDATE dining_tables SET status = 'BILLING' WHERE id = ? AND tenant_slug = ?").run(tableId, slug);
       broadcastEvent('tables_updated', { action: 'bill_requested', table_id: tableId }, slug);
 
@@ -2795,9 +3310,10 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/tables/:id/close (Fechar mesa, receber pagamento e liberar)
   const closeTableMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables\/([a-zA-Z0-9_-]+)\/close$/);
   if (closeTableMatch && method === 'POST') {
+    const slug = closeTableMatch[1];
+    const tableId = closeTableMatch[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = closeTableMatch[1];
-      const tableId = closeTableMatch[2];
       const data = await parseJsonBody(req);
 
       const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
@@ -2820,8 +3336,8 @@ const server = http.createServer(async (req, res) => {
       db.prepare(`
         UPDATE dining_tables 
         SET status = 'AVAILABLE', customer_name = NULL, people_count = 2, waiter_name = NULL, opened_at = NULL, total_amount = 0.00, notes = NULL
-        WHERE id = ?
-      `).run(tableId);
+        WHERE id = ? AND tenant_slug = ?
+      `).run(tableId, slug);
 
       broadcastEvent('order_updated', { table_closed: true, table_number: table.table_number }, slug);
       broadcastEvent('tables_updated', { action: 'table_closed', table_id: tableId, table_number: table.table_number }, slug);
@@ -2838,9 +3354,10 @@ const server = http.createServer(async (req, res) => {
   // PATCH /api/:slug/tables/:id (Editar número, nome ou capacidade da mesa)
   const editTableMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables\/([a-zA-Z0-9_-]+)$/);
   if (editTableMatch && (method === 'PATCH' || method === 'PUT')) {
+    const slug = editTableMatch[1];
+    const tableId = editTableMatch[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = editTableMatch[1];
-      const tableId = editTableMatch[2];
       const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
       if (!table) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -2889,10 +3406,10 @@ const server = http.createServer(async (req, res) => {
   // DELETE /api/:slug/tables/:id (Excluir mesa)
   const deleteTableMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables\/([a-zA-Z0-9_-]+)$/);
   if (deleteTableMatch && method === 'DELETE') {
+    const slug = deleteTableMatch[1];
+    const tableId = deleteTableMatch[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = deleteTableMatch[1];
-      const tableId = deleteTableMatch[2];
-
       const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
       if (!table) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -2905,7 +3422,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      db.prepare('DELETE FROM dining_tables WHERE id = ?').run(tableId);
+      db.prepare('DELETE FROM dining_tables WHERE id = ? AND tenant_slug = ?').run(tableId, slug);
       broadcastEvent('tables_updated', { action: 'table_deleted', table_id: tableId }, slug);
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2925,6 +3442,7 @@ const server = http.createServer(async (req, res) => {
   const currentCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/current$/);
   if (currentCashShiftMatch && method === 'GET') {
     const slug = currentCashShiftMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     const shift = db.prepare('SELECT * FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\' ORDER BY opened_at DESC LIMIT 1').get(slug);
 
     if (!shift) {
@@ -2979,8 +3497,9 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/cash-shift/open (Abrir novo turno de caixa com fundo de troco)
   const openCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/open$/);
   if (openCashShiftMatch && method === 'POST') {
+    const slug = openCashShiftMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = openCashShiftMatch[1];
       const data = await parseJsonBody(req);
 
       const activeShift = db.prepare('SELECT id, shift_number FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\'').get(slug);
@@ -3018,8 +3537,9 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/cash-shift/movement (Registrar Sangria ou Suprimento)
   const movementCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/movement$/);
   if (movementCashShiftMatch && method === 'POST') {
+    const slug = movementCashShiftMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = movementCashShiftMatch[1];
       const data = await parseJsonBody(req);
 
       const activeShift = db.prepare('SELECT * FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\'').get(slug);
@@ -3067,8 +3587,9 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/cash-shift/close (Fechamento de Caixa com conferência cega/informada)
   const closeCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/close$/);
   if (closeCashShiftMatch && method === 'POST') {
+    const slug = closeCashShiftMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = closeCashShiftMatch[1];
       const data = await parseJsonBody(req);
 
       const activeShift = db.prepare('SELECT * FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\'').get(slug);
@@ -3134,6 +3655,7 @@ const server = http.createServer(async (req, res) => {
   const historyCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/history$/);
   if (historyCashShiftMatch && method === 'GET') {
     const slug = historyCashShiftMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     const history = db.prepare(`
       SELECT * FROM cash_shifts 
       WHERE tenant_slug = ? AND status = 'CLOSED' 
@@ -3151,9 +3673,10 @@ const server = http.createServer(async (req, res) => {
   // PATCH /api/:slug/users/:id (Editar operador)
   const userSingleMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/users\/([^/]+)$/);
   if (userSingleMatch && method === 'PATCH') {
+    const slug = userSingleMatch[1];
+    const userId = userSingleMatch[2];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = userSingleMatch[1];
-      const userId = userSingleMatch[2];
       const data = await parseJsonBody(req);
 
       const currentUser = db.prepare('SELECT * FROM store_users WHERE id = ? AND tenant_slug = ?').get(userId, slug);
@@ -3187,6 +3710,7 @@ const server = http.createServer(async (req, res) => {
   if (userSingleMatch && method === 'DELETE') {
     const slug = userSingleMatch[1];
     const userId = userSingleMatch[2];
+    if (!requireTenantAuth(req, res, slug)) return;
 
     const adminCount = db.prepare("SELECT COUNT(*) as count FROM store_users WHERE tenant_slug = ? AND role = 'ADMIN'").get(slug).count;
     const userToDelete = db.prepare('SELECT * FROM store_users WHERE id = ? AND tenant_slug = ?').get(userId, slug);
@@ -3206,8 +3730,12 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/users/switch-pin (Validação rápida de PIN para troca de operador)
   const switchPinMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/users\/switch-pin$/);
   if (switchPinMatch && method === 'POST') {
+    const slug = switchPinMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
+    if (!checkRateLimit('switch_pin', `${clientIp}:${slug}`, 10, 15 * 60 * 1000)) {
+      return sendRateLimited(res);
+    }
     try {
-      const slug = switchPinMatch[1];
       const data = await parseJsonBody(req);
       const pin = String(data.pin || '').trim();
 
@@ -3230,8 +3758,13 @@ const server = http.createServer(async (req, res) => {
   // HUB DE INTEGRAÇÕES PDV & OPEN API V1
   // =========================================================================
 
-  // Endpoint Mock Receiver para testes locais de Webhook
+  // Endpoint Mock Receiver para testes locais de Webhook (desabilitado em produção)
   if (pathname === '/api/mock-webhook' && method === 'POST') {
+    if (IS_PROD) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Mock webhook indisponível em produção.' }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ received: true, timestamp: Date.now() }));
     return;
@@ -3241,6 +3774,7 @@ const server = http.createServer(async (req, res) => {
   const getIntegMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/integrations$/);
   if (getIntegMatch && method === 'GET') {
     const slug = getIntegMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     const tenant = db.prepare('SELECT api_key, webhook_url, webhook_events, webhook_secret FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -3263,16 +3797,43 @@ const server = http.createServer(async (req, res) => {
   // PATCH /api/:slug/integrations/webhook (Salvar URL do Webhook)
   const patchIntegMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/integrations\/webhook$/);
   if (patchIntegMatch && method === 'PATCH') {
+    const slug = patchIntegMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = patchIntegMatch[1];
       const data = await parseJsonBody(req);
+      let webhookUrl = data.webhook_url ? String(data.webhook_url).trim() : null;
+      if (webhookUrl) {
+        let parsedWh;
+        try {
+          parsedWh = new URL(webhookUrl);
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'URL de Webhook inválida.' }));
+          return;
+        }
+        if (!['http:', 'https:'].includes(parsedWh.protocol)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'A URL de Webhook deve usar http:// ou https://.' }));
+          return;
+        }
+        const host = parsedWh.hostname.toLowerCase();
+        const isPrivateOrLocal = host === 'localhost' || host === '::1'
+          || /^127\./.test(host) || /^10\./.test(host) || /^169\.254\./.test(host)
+          || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+        if (IS_PROD && isPrivateOrLocal) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Endereços locais ou privados não são permitidos como Webhook em produção.' }));
+          return;
+        }
+      }
+
       db.prepare('UPDATE tenants SET webhook_url = ?, webhook_events = ? WHERE slug = ?')
-        .run(data.webhook_url || null, data.webhook_events || 'order.created,order.status_updated', slug);
+        .run(webhookUrl, data.webhook_events || 'order.created,order.status_updated', slug);
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, message: 'Configurações de Webhook salvas!' }));
     } catch (e) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(e.statusCode || 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: e.message }));
     }
     return;
@@ -3282,7 +3843,7 @@ const server = http.createServer(async (req, res) => {
   const regenKeyMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/integrations\/api-key\/regenerate$/);
   if (regenKeyMatch && method === 'POST') {
     const slug = regenKeyMatch[1];
-    const crypto = require('crypto');
+    if (!requireTenantAuth(req, res, slug)) return;
     const newKey = 'sk_live_' + crypto.randomBytes(16).toString('hex');
     db.prepare('UPDATE tenants SET api_key = ? WHERE slug = ?').run(newKey, slug);
 
@@ -3295,6 +3856,7 @@ const server = http.createServer(async (req, res) => {
   const testWhMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/integrations\/webhook\/test$/);
   if (testWhMatch && method === 'POST') {
     const slug = testWhMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
     if (!tenant || !tenant.webhook_url) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -3421,6 +3983,11 @@ const server = http.createServer(async (req, res) => {
         .run(newStatus, orderId, orderId, tenant.slug);
 
       const updated = db.prepare('SELECT * FROM orders WHERE (id = ? OR order_number = ?) AND tenant_slug = ?').get(orderId, orderId, tenant.slug);
+      if (!updated) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Pedido não encontrado.' }));
+        return;
+      }
       broadcastEvent('ORDER_STATUS_CHANGED', { orderId: updated.id, status: newStatus }, tenant.slug);
       dispatchWebhook(tenant.slug, 'order.status_updated', { orderId: updated.id, order_number: updated.order_number, status: newStatus });
 
@@ -3460,8 +4027,9 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/pos/order (Lançador de Pedidos PDV Frente de Caixa / Balcão e Telefone)
   const posOrderMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/pos\/order$/);
   if (posOrderMatch && method === 'POST') {
+    const slug = posOrderMatch[1];
+    if (!requireTenantAuth(req, res, slug)) return;
     try {
-      const slug = posOrderMatch[1];
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -3553,14 +4121,28 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ success: true, order: createdOrder }));
     } catch (err) {
       console.error('Erro no PDV:', err);
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
     }
     return;
   }
 
-  // WEBHOOK OFICIAL DO ASAAS (Recebe confirmações em tempo real do banco)
+  // WEBHOOK OFICIAL DO ASAAS (Recebe confirmações em tempo real do banco com validação de token)
   if (pathname === '/api/webhooks/asaas' && method === 'POST') {
+    const expectedWhToken = process.env.ASAAS_WEBHOOK_TOKEN || '';
+    if (IS_PROD && !expectedWhToken) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'ASAAS_WEBHOOK_TOKEN não configurado em produção.' }));
+      return;
+    }
+    if (expectedWhToken) {
+      const providedToken = req.headers['asaas-access-token'] || req.headers['x-webhook-token'] || '';
+      if (!safeCompareSecret(providedToken, expectedWhToken)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Token de webhook Asaas inválido.' }));
+        return;
+      }
+    }
     try {
       const data = await parseJsonBody(req);
       console.log('🔔 [WEBHOOK ASAAS RECEBIDO]:', data.event, data.payment?.id || data.id);
@@ -3600,8 +4182,13 @@ const server = http.createServer(async (req, res) => {
 
   
 
-  // SIMULADOR DE WEBHOOK DO ASAAS (Para Testes no Navegador / Sandbox sem precisar de conta de banco)
+  // SIMULADOR DE WEBHOOK DO ASAAS (Bloqueado em produção quando Asaas está live)
   if (pathname === '/api/asaas/simulate-webhook' && method === 'POST') {
+    if (IS_PROD && String(asaas.ASAAS_ENV || '').toLowerCase() === 'production') {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Simulador de pagamento desabilitado em ambiente de produção Asaas.' }));
+      return;
+    }
     try {
       const { paymentId, orderId } = await parseJsonBody(req);
       let order = null;
@@ -3647,8 +4234,9 @@ const server = http.createServer(async (req, res) => {
 
   
 
-  // GET /api/asaas/config (Status da Conexão Asaas)
+  // GET /api/asaas/config (Status da Conexão Asaas — apenas SuperAdmin)
   if (pathname === '/api/asaas/config' && method === 'GET') {
+    if (!requireSuperAdmin(req, res)) return;
     const hasKey = !!process.env.ASAAS_API_KEY;
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
@@ -3667,12 +4255,27 @@ const server = http.createServer(async (req, res) => {
     const parts = pathname.split('/');
     const ordersIdx = parts.indexOf('orders');
     const orderId = ordersIdx !== -1 ? parts[ordersIdx + 1] : null;
+    const urlSlug = (parts[1] === 'api' && parts[3] === 'orders') ? parts[2] : null;
+    if (!requireTenantAuth(req, res, urlSlug)) return;
     if (!orderId) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'ID do pedido não informado.' }));
       return;
     }
     try {
+      const existing = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+      if (!existing) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Pedido não encontrado.' }));
+        return;
+      }
+      if (urlSlug && urlSlug !== existing.tenant_slug) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Pedido não pertence a esta loja.' }));
+        return;
+      }
+      if (!requireTenantAuth(req, res, existing.tenant_slug)) return;
+
       const body = await parseJsonBody(req);
       const status = body.status;
       if (!status) {
@@ -3684,20 +4287,12 @@ const server = http.createServer(async (req, res) => {
       if (status === 'IN_PREP') normalizedStatus = 'PREPARING';
       if (status === 'READY') normalizedStatus = 'READY_FOR_PICKUP';
 
-      const existing = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
-      if (!existing) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Pedido não encontrado.' }));
-        return;
-      }
-
-      db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(normalizedStatus, orderId);
-      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
-      broadcastEvent('ORDER_STATUS_CHANGED', { orderId, status: normalizedStatus }, order ? order.tenant_slug : null);
+      db.prepare('UPDATE orders SET status = ? WHERE id = ? AND tenant_slug = ?').run(normalizedStatus, orderId, existing.tenant_slug);
+      broadcastEvent('ORDER_STATUS_CHANGED', { orderId, status: normalizedStatus }, existing.tenant_slug);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, orderId, status: normalizedStatus }));
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
     }
     return;
@@ -3709,12 +4304,15 @@ const server = http.createServer(async (req, res) => {
 
   // POST /api/:slug/orders/dispatch-route ou /api/routes/dispatch
   if ((pathname.endsWith('/dispatch-route') || pathname === '/api/routes/dispatch') && method === 'POST') {
+    const urlDispatchMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/orders\/dispatch-route$/);
+    const urlSlug = urlDispatchMatch ? urlDispatchMatch[1] : null;
+    if (!requireTenantAuth(req, res, urlSlug)) return;
     try {
       const body = await parseJsonBody(req);
       const driver_id = body.driver_id || body.driverId;
       const order_ids = body.order_ids || body.orderIds;
 
-      if (!driver_id || !order_ids || order_ids.length === 0) {
+      if (!driver_id || !Array.isArray(order_ids) || order_ids.length === 0) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Motoboy e pedidos são obrigatórios' }));
         return;
@@ -3726,19 +4324,25 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Motoboy não encontrado' }));
         return;
       }
+      if (urlSlug && urlSlug !== driver.tenant_slug) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Motoboy não pertence a esta loja.' }));
+        return;
+      }
+      if (!requireTenantAuth(req, res, driver.tenant_slug)) return;
 
-      db.prepare("UPDATE drivers SET status = 'BUSY' WHERE id = ?").run(driver_id);
+      db.prepare("UPDATE drivers SET status = 'BUSY' WHERE id = ? AND tenant_slug = ?").run(driver_id, driver.tenant_slug);
 
       order_ids.forEach((ordId, index) => {
         db.prepare(`
           UPDATE orders 
           SET driver_id = ?, status = 'IN_TRANSIT', route_stop = ?
-          WHERE id = ?
-        `).run(driver_id, index + 1, ordId);
+          WHERE id = ? AND tenant_slug = ?
+        `).run(driver_id, index + 1, ordId, driver.tenant_slug);
       });
 
       const placeholders = order_ids.map(() => '?').join(',');
-      const fetchedOrders = db.prepare(`SELECT * FROM orders WHERE id IN (${placeholders})`).all(...order_ids);
+      const fetchedOrders = db.prepare(`SELECT * FROM orders WHERE tenant_slug = ? AND id IN (${placeholders})`).all(driver.tenant_slug, ...order_ids);
       const dispatchedOrders = fetchedOrders.map(o => ({
         ...o,
         items: JSON.parse(o.items_json || '[]')
@@ -3747,7 +4351,7 @@ const server = http.createServer(async (req, res) => {
       broadcastEvent('ROUTE_DISPATCHED', {
         driver,
         orders: dispatchedOrders,
-        stopCount: order_ids.length
+        stopCount: dispatchedOrders.length
       }, driver.tenant_slug);
 
       // Disparar WhatsApp com PIN e dados do motoboy para cada cliente (1 única consulta de tenant)
@@ -3761,7 +4365,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, driver, orders: dispatchedOrders }));
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
     }
     return;
@@ -3775,6 +4379,9 @@ const server = http.createServer(async (req, res) => {
   if (pathname.includes('/orders/') && pathname.endsWith('/verify-pin') && method === 'POST') {
     const parts = pathname.split('/');
     const orderId = parts[parts.indexOf('orders') + 1];
+    if (!checkRateLimit('verify_pin', `${clientIp}:${orderId}`, 10, 15 * 60 * 1000)) {
+      return sendRateLimited(res);
+    }
     try {
       const { pin } = await parseJsonBody(req);
       const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
@@ -3784,7 +4391,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      if (order.pin_code !== pin) {
+      if (!safeCompareSecret(order.pin_code, String(pin || '').trim())) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: false, error: 'Código PIN incorreto' }));
         return;
@@ -3808,7 +4415,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, message: 'Entrega finalizada com sucesso!' }));
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
     }
     return;
@@ -3821,7 +4428,9 @@ const server = http.createServer(async (req, res) => {
   // GET /api/:slug/whatsapp-logs
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/whatsapp-logs$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
-    const logs = whatsapp.getLogs().filter(l => l.tenantSlug === slug || l.tenantSlug === 'global');
+    const sess = requireTenantAuth(req, res, slug);
+    if (!sess) return;
+    const logs = whatsapp.getLogs().filter(l => l.tenantSlug === slug || (sess.type === 'SUPERADMIN' && l.tenantSlug === 'global'));
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(logs));
     return;

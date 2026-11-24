@@ -12,8 +12,13 @@ ENV TZ=America/Sao_Paulo
 
 WORKDIR /app
 
-# Copia todos os arquivos da aplicação
+# Instala dependências e compila os bundles React (esbuild -> dist/)
+COPY package*.json ./
+RUN npm ci
+
+# Copia todos os arquivos da aplicação e gera dist/ pré-compilado
 COPY . .
+RUN npm run build && npm prune --omit=dev
 
 # Cria os diretórios necessários para persistência de dados e backups
 RUN mkdir -p /app/data /app/backups

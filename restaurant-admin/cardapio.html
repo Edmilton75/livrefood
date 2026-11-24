@@ -48,6 +48,15 @@
       return params.get('tenant') || 'bella-italia';
     }
 
+    function getStoreToken(slug) {
+      try {
+        const saved = JSON.parse(localStorage.getItem('kds_auth_' + slug) || 'null');
+        return saved && saved.token ? saved.token : '';
+      } catch (e) {
+        return '';
+      }
+    }
+
     function App() {
       const tenantSlug = getTenantSlug();
       const [store, setStore] = useState(null);
@@ -71,6 +80,18 @@
       const showToast = (message, type = 'info') => {
         setToast({ message, type });
         setTimeout(() => setToast(null), 3500);
+      };
+
+      const authFetch = async (url, options = {}) => {
+        const token = getStoreToken(tenantSlug);
+        const headers = { ...(options.headers || {}) };
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+        const res = await fetch(url, { ...options, headers });
+        if (res.status === 401 || res.status === 403) {
+          showToast('Sessão expirada. Faça login no painel da loja.', 'error');
+          setTimeout(() => { window.location.href = `/loja/${tenantSlug}/kds`; }, 1200);
+        }
+        return res;
       };
 
       // Carregar produtos e dados da loja
@@ -132,7 +153,7 @@
       // Pausar / Despausar Item (1 Clique)
       const togglePause = async (product) => {
         try {
-          const res = await fetch(`/api/products/${product.id}/toggle-pause`, { method: 'PATCH' });
+          const res = await authFetch(`/api/products/${product.id}/toggle-pause`, { method: 'PATCH' });
           if (res.ok) {
             const updated = await res.json();
             setProducts(prev => prev.map(p => p.id === product.id ? { ...p, is_paused: updated.is_paused } : p));
@@ -190,7 +211,7 @@
             image_url: formData.image_url.trim() || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80'
           };
 
-          const res = await fetch(`/api/${tenantSlug}/products`, {
+          const res = await authFetch(`/api/${tenantSlug}/products`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
@@ -212,7 +233,7 @@
       const handleDelete = async (product) => {
         if (!confirm(`Deseja realmente excluir "${product.name}" do cardápio?`)) return;
         try {
-          const res = await fetch(`/api/products/${product.id}`, { method: 'DELETE' });
+          const res = await authFetch(`/api/products/${product.id}`, { method: 'DELETE' });
           if (res.ok) {
             showToast("Produto excluído com sucesso", "info");
             setProducts(prev => prev.filter(p => p.id !== product.id));

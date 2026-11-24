@@ -106,6 +106,33 @@
       return params.get('tenant') || 'bella-italia';
     }
 
+    (function installKdsAuthFetch() {
+      if (window.__kdsFetchInstalled) return;
+      window.__kdsFetchInstalled = true;
+      const origFetch = window.fetch.bind(window);
+      window.fetch = async function(input, init = {}) {
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        const isApi = url.startsWith('/api/') && !url.startsWith('/api/auth/') && !url.startsWith('/api/superadmin/');
+        if (!isApi) return origFetch(input, init);
+        const slug = getTenantSlug();
+        let token = '';
+        try {
+          const saved = JSON.parse(localStorage.getItem('kds_auth_' + slug) || 'null');
+          token = saved && saved.token ? saved.token : '';
+        } catch (e) {}
+        const headers = new Headers((init && init.headers) || {});
+        if (token && !headers.has('Authorization')) {
+          headers.set('Authorization', 'Bearer ' + token);
+        }
+        const res = await origFetch(input, { ...init, headers });
+        if (res.status === 401 && !url.endsWith('/switch-pin') && token) {
+          try { localStorage.removeItem('kds_auth_' + slug); } catch (e) {}
+          window.dispatchEvent(new CustomEvent('kds-unauthorized'));
+        }
+        return res;
+      };
+    })();
+
     function connectSharedSSE(onMessage) {
       const bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('livrefood_sse') : null;
       let closed = false;
@@ -477,6 +504,19 @@
       };
 
       useEffect(() => {
+        const onUnauth = () => setIsAuthenticated(false);
+        window.addEventListener('kds-unauthorized', onUnauth);
+        return () => window.removeEventListener('kds-unauthorized', onUnauth);
+      }, []);
+
+      useEffect(() => {
+        if (!isAuthenticated) {
+          fetch(`/api/${tenantSlug}/info`)
+            .then(r => r.ok ? r.json() : null)
+            .then(d => { if (d && !d.error) setStore(d); })
+            .catch(() => {});
+          return;
+        }
         loadInitialData();
 
         // Conectar SSE compartilhado para atualizações em tempo real
@@ -523,7 +563,7 @@
         });
 
         return () => disconnectSSE();
-      }, [tenantSlug]);
+      }, [tenantSlug, isAuthenticated]);
 
       // Gerenciar alarme sonoro para pedidos novos
       const newOrdersCount = useMemo(() => {

@@ -162,7 +162,7 @@
           const [storeRes, driversRes, ordersRes] = await Promise.all([
             fetch(`/api/${tenantSlug}/info`),
             fetch(`/api/${tenantSlug}/drivers`),
-            fetch(`/api/${tenantSlug}/orders`)
+            fetch(`/api/${tenantSlug}/orders?view=driver`)
           ]);
 
           if (storeRes.ok) {

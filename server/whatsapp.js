@@ -22,19 +22,25 @@ function formatWhatsAppNumber(phone) {
   return digits;
 }
 
+function maskPhone(phone) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length <= 4) return '****';
+  return '*****-' + digits.slice(-4);
+}
+
 /**
  * Envia uma mensagem de texto via WhatsApp
  */
 async function sendWhatsAppMessage({ phone, message, tenant = null, orderNumber = null }) {
   const formattedPhone = formatWhatsAppNumber(phone);
+  const maskedPhone = maskPhone(phone);
   const logEntry = {
     id: 'wpp_' + Date.now() + Math.floor(Math.random() * 100),
     tenantSlug: tenant?.slug || 'global',
     storeName: tenant?.name || 'Restaurante',
-    recipientPhone: phone,
-    formattedPhone,
+    recipientPhone: maskedPhone,
     orderNumber,
-    message,
+    message: process.env.NODE_ENV === 'production' ? `[Mensagem enviada para ${maskedPhone}]` : message,
     sentAt: new Date().toISOString(),
     status: 'SENT',
     gateway: 'SIMULATED'
@@ -82,18 +88,16 @@ async function sendWhatsAppMessage({ phone, message, tenant = null, orderNumber 
         req.end();
       });
 
-      console.log(`📱 [WHATSAPP REAL ENVIADO] Para ${formattedPhone} via ${apiUrl}`);
+      console.log(`📱 [WHATSAPP REAL ENVIADO] Para ${maskedPhone} (${logEntry.tenantSlug})`);
     } catch (err) {
       console.warn(`⚠️ Erro ao enviar via gateway real de WhatsApp: ${err.message}. Registrado em log.`);
       logEntry.status = 'SIMULATED_FALLBACK';
     }
   } else {
-    // Modo de Simulação Inteligente (Zero Configuração Prévia)
-    console.log(`\n======================================================`);
-    console.log(`📱 [DISPARO AUTOMÁTICO DE WHATSAPP]`);
-    console.log(`👤 Para: ${phone} (${logEntry.storeName})`);
-    console.log(`💬 Mensagem:\n${message}`);
-    console.log(`======================================================\n`);
+    // Modo de Simulação (sem expor PII completa em logs)
+    if (process.env.NODE_ENV !== 'production') {
+      console.log(`📱 [WHATSAPP SIMULADO] Para: ${maskedPhone} (${logEntry.storeName}) | Pedido #${orderNumber || '-'}`);
+    }
   }
 
   // Registrar no histórico de logs (mantém os últimos 50 disparos)

@@ -8,7 +8,7 @@ services:
     runtime: node
     plan: free
     region: oregon # ou frankfurt
-    buildCommand: "" # Não requer build pesado pois usa Node nativo
+    buildCommand: "npm ci && npm run build"
     startCommand: node server/index.js
     healthCheckPath: /api/health
     envVars:
@@ -19,6 +19,8 @@ services:
       - key: SUPERADMIN_EMAIL
         value: admin@delivery.com.br
       - key: SUPERADMIN_PASSWORD
+        generateValue: true
+      - key: ASAAS_WEBHOOK_TOKEN
         generateValue: true
       - key: ASAAS_ENV
         value: SANDBOX
