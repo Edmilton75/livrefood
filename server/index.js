@@ -3498,11 +3498,44 @@ const server = http.createServer(async (req, res) => {
 
   
 
+  // Servir assets pré-compilados com hash (Cache-Control imutável de 1 ano)
+  if (pathname.startsWith('/assets/') && method === 'GET') {
+    const safeName = path.basename(pathname);
+    const assetPath = path.join(ROOT_DIR, 'dist', 'assets', safeName);
+    fs.readFile(assetPath, (err, content) => {
+      if (err) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('Asset não encontrado');
+        return;
+      }
+      const ext = path.extname(safeName).toLowerCase();
+      const ct = ext === '.js' ? 'application/javascript; charset=utf-8'
+               : ext === '.css' ? 'text/css; charset=utf-8'
+               : 'application/octet-stream';
+      res.writeHead(200, {
+        'Content-Type': ct,
+        'Cache-Control': 'public, max-age=31536000, immutable'
+      });
+      res.end(content);
+    });
+    return;
+  }
+
   const serveHtml = (filePath) => {
-    fs.stat(filePath, (statErr, stats) => {
+    // Preferir versão pré-compilada em dist/ quando existir (zero @babel/standalone no cliente)
+    const distMap = {
+      [path.join(ROOT_DIR, 'customer-pwa', 'index.html')]: path.join(ROOT_DIR, 'dist', 'customer-pwa.html'),
+      [path.join(ROOT_DIR, 'restaurant-kds', 'index.html')]: path.join(ROOT_DIR, 'dist', 'restaurant-kds.html'),
+      [path.join(ROOT_DIR, 'superadmin', 'index.html')]: path.join(ROOT_DIR, 'dist', 'superadmin.html'),
+      [path.join(ROOT_DIR, 'driver-app', 'index.html')]: path.join(ROOT_DIR, 'dist', 'driver-app.html')
+    };
+    const candidate = distMap[filePath];
+    const targetPath = (candidate && fs.existsSync(candidate)) ? candidate : filePath;
+
+    fs.stat(targetPath, (statErr, stats) => {
       if (statErr) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Arquivo não encontrado: ' + filePath);
+        res.end('Arquivo não encontrado: ' + targetPath);
         return;
       }
       const etag = `"${Math.floor(stats.mtimeMs).toString(36)}-${stats.size.toString(36)}"`;
@@ -3511,10 +3544,10 @@ const server = http.createServer(async (req, res) => {
         res.end();
         return;
       }
-      fs.readFile(filePath, (err, content) => {
+      fs.readFile(targetPath, (err, content) => {
         if (err) {
           res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-          res.end('Arquivo não encontrado: ' + filePath);
+          res.end('Arquivo não encontrado: ' + targetPath);
         } else {
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',

@@ -21,7 +21,8 @@ delivery.db
 .DS_Store
 Thumbs.db
 
-# Temporários
+# Temporários e build
+dist/
 scratch/
 tests/
 tools/

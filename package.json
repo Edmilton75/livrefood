@@ -4,6 +4,7 @@
   "description": "Plataforma Multi-Tenant Delivery SaaS com Cardápio Digital PWA, KDS da Cozinha, App do Entregador e PDV Balcão",
   "main": "server/index.js",
   "scripts": {
+    "build": "node scripts/build.js",
     "start": "node server/index.js",
     "dev": "node server/index.js",
     "backup": "node scripts/backup.js"
@@ -21,5 +22,8 @@
     "motoboy"
   ],
   "author": "",
-  "license": "ISC"
+  "license": "ISC",
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
 }
