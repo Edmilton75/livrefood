@@ -64,6 +64,7 @@
       });
 
       const [isModalOpen, setIsModalOpen] = useState(false);
+      const [editingSlug, setEditingSlug] = useState(null);
       const [searchQuery, setSearchQuery] = useState('');
       
       const [formData, setFormData] = useState({
@@ -114,11 +115,62 @@
       }, []);
 
       const handleNameChange = (name) => {
+        if (editingSlug) {
+          setFormData(prev => ({ ...prev, name }));
+          return;
+        }
         const slug = name.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "-").replace(/-+/g, "-");
         setFormData(prev => ({ ...prev, name, slug }));
       };
 
-      const handleCreateStore = async (e) => {
+      const openCreateModal = () => {
+        setEditingSlug(null);
+        setFormData({
+          name: '',
+          slug: '',
+          segment: 'Pizzaria',
+          phone: '',
+          plan_price: '149.00',
+          address: 'Centro da Cidade',
+          logo_url: '',
+          banner_url: ''
+        });
+        setIsModalOpen(true);
+      };
+
+      const openEditModal = (tenant) => {
+        setEditingSlug(tenant.slug);
+        setFormData({
+          name: tenant.name || '',
+          slug: tenant.slug || '',
+          segment: tenant.segment || 'Pizzaria',
+          phone: tenant.phone || '',
+          plan_price: String(tenant.plan_price || '149.00'),
+          address: tenant.address || '',
+          logo_url: tenant.logo_url || '',
+          banner_url: tenant.banner_url || ''
+        });
+        setIsModalOpen(true);
+      };
+
+      const handleDeleteStore = async (tenant) => {
+        if (!confirm(`Tem certeza que deseja EXCLUIR permanentemente a loja "${tenant.name}" (/${tenant.slug}) e todos os seus pedidos e cardápio?`)) return;
+        try {
+          const res = await fetch(`/api/tenants/${tenant.slug}`, { method: 'DELETE' });
+          if (res.ok) {
+            setTenants(prev => prev.filter(t => t.slug !== tenant.slug));
+            showToast(`🗑️ Loja "${tenant.name}" excluída com sucesso.`, "info");
+            loadTenants();
+          } else {
+            const err = await res.json();
+            showToast(err.error || "Erro ao excluir restaurante", "error");
+          }
+        } catch (e) {
+          showToast("Falha na requisição de exclusão", "error");
+        }
+      };
+
+      const handleSaveStore = async (e) => {
         e.preventDefault();
         if (!formData.name.trim() || !formData.slug.trim()) {
           showToast("Preencha o nome e o link (slug) da loja", "warning");
@@ -126,29 +178,27 @@
         }
 
         try {
-          const res = await fetch('/api/tenants', {
-            method: 'POST',
+          const url = editingSlug ? `/api/tenants/${editingSlug}` : '/api/tenants';
+          const method = editingSlug ? 'PATCH' : 'POST';
+          const res = await fetch(url, {
+            method,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(formData)
           });
 
           if (res.ok) {
-            showToast("🎉 Novo restaurante cadastrado com sucesso!", "success");
+            showToast(
+              editingSlug
+                ? "✅ Dados do restaurante atualizados!"
+                : "🎉 Novo restaurante cadastrado com sucesso!",
+              "success"
+            );
             setIsModalOpen(false);
-            setFormData({
-              name: '',
-              slug: '',
-              segment: 'Pizzaria',
-              phone: '',
-              plan_price: '149.00',
-              address: 'Centro da Cidade',
-              logo_url: '',
-              banner_url: ''
-            });
+            setEditingSlug(null);
             loadTenants();
           } else {
             const err = await res.json();
-            showToast(err.error || "Erro ao cadastrar restaurante", "error");
+            showToast(err.error || "Erro ao salvar restaurante", "error");
           }
         } catch (e) {
           showToast("Falha na requisição", "error");
@@ -286,7 +336,7 @@
               </button>
 
               <button
-                onClick={() => setIsModalOpen(true)}
+                onClick={openCreateModal}
                 className="px-4 py-2.5 rounded-xl text-xs font-black bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white shadow-lg shadow-indigo-950/60 transition flex items-center gap-2"
               >
                 <i className="fa-solid fa-plus"></i>
@@ -556,6 +606,25 @@
                             <i className={`fa-solid ${tenant.subscription_status === 'ACTIVE' ? 'fa-ban' : 'fa-check'}`}></i>
                             <span>{tenant.subscription_status === 'ACTIVE' ? 'Suspender' : 'Reativar'}</span>
                           </button>
+
+                          {/* Botão Editar Loja */}
+                          <button
+                            onClick={() => openEditModal(tenant)}
+                            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-indigo-950/50 hover:bg-indigo-900/60 text-indigo-300 border border-indigo-800/50 flex items-center gap-1.5 transition"
+                            title="Editar dados da loja"
+                          >
+                            <i className="fa-solid fa-pen"></i>
+                            <span>Editar</span>
+                          </button>
+
+                          {/* Botão Excluir Loja */}
+                          <button
+                            onClick={() => handleDeleteStore(tenant)}
+                            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-rose-950/70 text-slate-400 hover:text-rose-400 border border-slate-700 hover:border-rose-800/50 flex items-center gap-1.5 transition"
+                            title="Excluir loja permanentemente"
+                          >
+                            <i className="fa-solid fa-trash-can"></i>
+                          </button>
                         </div>
 
                       </motion.div>
@@ -791,8 +860,8 @@
                         <i className="fa-solid fa-store"></i>
                       </div>
                       <div>
-                        <h3 className="font-extrabold text-base">Cadastrar Novo Restaurante</h3>
-                        <p className="text-xs text-slate-400">Onboarding manual de novo parceiro</p>
+                        <h3 className="font-extrabold text-base">{editingSlug ? 'Editar Restaurante' : 'Cadastrar Novo Restaurante'}</h3>
+                        <p className="text-xs text-slate-400">{editingSlug ? `Atualizando /loja/${editingSlug}` : 'Onboarding manual de novo parceiro'}</p>
                       </div>
                     </div>
                     <button
@@ -803,7 +872,7 @@
                     </button>
                   </div>
 
-                  <form onSubmit={handleCreateStore} className="space-y-4 mt-5 text-xs">
+                  <form onSubmit={handleSaveStore} className="space-y-4 mt-5 text-xs">
                     <div>
                       <label className="block font-bold text-slate-400 mb-1">Nome Fantasia do Restaurante *</label>
                       <input
@@ -822,10 +891,11 @@
                         <input
                           type="text"
                           required
+                          disabled={!!editingSlug}
                           placeholder="ex: cantina-da-mama"
                           value={formData.slug}
                           onChange={e => setFormData({ ...formData, slug: e.target.value })}
-                          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-indigo-400 font-mono focus:outline-none focus:border-indigo-500"
+                          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-indigo-400 font-mono focus:outline-none focus:border-indigo-500 disabled:opacity-50"
                         />
                       </div>
                       <div>
@@ -891,7 +961,7 @@
                         type="submit"
                         className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-black shadow-lg shadow-indigo-950/60 transition"
                       >
-                        Criar Restaurante
+                        {editingSlug ? 'Salvar Alterações' : 'Criar Restaurante'}
                       </button>
                     </div>
                   </form>

@@ -1478,6 +1478,78 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // PATCH /api/tenants/:slug (Editar dados da loja no SuperAdmin)
+  const tenantSingleMatch = pathname.match(/^\/api\/tenants\/([a-z0-9-]+)$/);
+  if (tenantSingleMatch && (method === 'PATCH' || method === 'PUT')) {
+    const slug = tenantSingleMatch[1];
+    try {
+      const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+      if (!tenant) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Restaurante não encontrado' }));
+        return;
+      }
+      const data = await parseJsonBody(req);
+      const name = data.name !== undefined ? String(data.name).trim() : tenant.name;
+      const phone = data.phone !== undefined ? String(data.phone).trim() : tenant.phone;
+      const segment = data.segment !== undefined ? String(data.segment).trim() : tenant.segment;
+      const address = data.address !== undefined ? String(data.address).trim() : tenant.address;
+      const planPrice = data.plan_price !== undefined ? parseFloat(data.plan_price) : tenant.plan_price;
+      const subStatus = data.subscription_status !== undefined ? String(data.subscription_status).toUpperCase() : tenant.subscription_status;
+
+      db.prepare(`
+        UPDATE tenants
+        SET name = ?, phone = ?, segment = ?, address = ?, plan_price = ?, subscription_status = ?
+        WHERE slug = ?
+      `).run(name, phone, segment, address, isNaN(planPrice) ? tenant.plan_price : planPrice, subStatus, slug);
+
+      const updated = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+      broadcastEvent('TENANT_UPDATED', updated, slug);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, tenant: updated }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  // DELETE /api/tenants/:slug (Excluir loja e todos os seus dados no SuperAdmin)
+  if (tenantSingleMatch && method === 'DELETE') {
+    const slug = tenantSingleMatch[1];
+    try {
+      const tenant = db.prepare('SELECT id, slug, name FROM tenants WHERE slug = ?').get(slug);
+      if (!tenant) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Restaurante não encontrado' }));
+        return;
+      }
+      db.exec('BEGIN');
+      db.prepare('DELETE FROM cash_movements WHERE tenant_slug = ?').run(slug);
+      db.prepare('DELETE FROM cash_shifts WHERE tenant_slug = ?').run(slug);
+      db.prepare('DELETE FROM orders WHERE tenant_slug = ?').run(slug);
+      db.prepare('DELETE FROM products WHERE tenant_slug = ?').run(slug);
+      db.prepare('DELETE FROM delivery_zones WHERE tenant_slug = ?').run(slug);
+      db.prepare('DELETE FROM drivers WHERE tenant_slug = ?').run(slug);
+      db.prepare('DELETE FROM coupons WHERE tenant_slug = ?').run(slug);
+      db.prepare('DELETE FROM business_hours WHERE tenant_slug = ?').run(slug);
+      db.prepare('DELETE FROM dining_tables WHERE tenant_slug = ?').run(slug);
+      db.prepare('DELETE FROM store_users WHERE tenant_slug = ?').run(slug);
+      db.prepare('DELETE FROM webhook_logs WHERE tenant_slug = ?').run(slug);
+      db.prepare('DELETE FROM tenants WHERE slug = ?').run(slug);
+      db.exec('COMMIT');
+
+      broadcastEvent('TENANT_DELETED', { slug });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, slug, message: 'Restaurante excluído com sucesso!' }));
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch (e) {}
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Erro ao excluir restaurante: ' + err.message }));
+    }
+    return;
+  }
+
   
 
   // ==========================================
