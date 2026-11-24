@@ -176,7 +176,7 @@
 
       // Exportar Dados das Empresas em CSV
       const handleExportCsv = () => {
-        const headers = ['ID', 'Nome', 'Slug', 'Status', 'Segmento', 'Telefone', 'Mensalidade', 'Pedidos', 'GMV Total (R$)'];
+        const headers = ['ID', 'Nome', 'Slug', 'Status', 'Segmento', 'Telefone', 'Endereço', 'Mensalidade', 'Pedidos', 'GMV Total (R$)'];
         const rows = tenants.map(t => [
           t.id,
           `"${t.name.replace(/"/g, '""')}"`,
@@ -184,6 +184,7 @@
           t.subscription_status,
           `"${t.segment || ''}"`,
           `"${t.phone || ''}"`,
+          `"${(t.address || '').replace(/"/g, '""')}"`,
           t.plan_price,
           t.order_count || 0,
           t.total_gmv || 0
@@ -214,7 +215,8 @@
           return t.name.toLowerCase().includes(q) || 
                  t.slug.toLowerCase().includes(q) ||
                  (t.segment && t.segment.toLowerCase().includes(q)) ||
-                 (t.phone && t.phone.includes(q));
+                 (t.phone && t.phone.includes(q)) ||
+                 (t.address && t.address.toLowerCase().includes(q));
         });
       }, [tenants, statusFilter, searchQuery]);
 
@@ -460,13 +462,21 @@
                               )}
                             </div>
 
-                            <p className="text-xs text-slate-400 mt-1">
-                              Segmento: <strong className="text-slate-300">{tenant.segment || 'Geral'}</strong> • 
-                              WhatsApp: <span className="text-slate-300">{tenant.phone || 'Sem contato'}</span> • 
-                              Mensalidade: <strong className="text-emerald-400">R$ {(tenant.plan_price || 149).toFixed(2)}/mês</strong>
+                            <p className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+                              <span>Segmento: <strong className="text-slate-300">{tenant.segment || 'Geral'}</strong></span>
+                              <span>•</span>
+                              <span>WhatsApp: <strong className="text-slate-300">{tenant.phone || 'Sem contato'}</strong></span>
+                              <span>•</span>
+                              <span>Mensalidade: <strong className="text-emerald-400">R$ {(tenant.plan_price || 149).toFixed(2)}/mês</strong></span>
                             </p>
                             
-                            <p className="text-[11px] text-slate-500 font-mono mt-0.5 flex items-center gap-1">
+                            <p className="text-xs text-slate-300 mt-1.5 flex items-center gap-1.5 bg-slate-950/70 px-2.5 py-1 rounded-xl border border-slate-800/80 w-fit">
+                              <i className="fa-solid fa-location-dot text-rose-400 text-xs"></i>
+                              <span className="text-slate-400">Endereço:</span>
+                              <strong className="text-slate-200">{tenant.address || 'Endereço não informado'}</strong>
+                            </p>
+                            
+                            <p className="text-[11px] text-slate-500 font-mono mt-1 flex items-center gap-1">
                               <span>Link Oficial:</span>
                               <span className="text-indigo-400 underline">/loja/{tenant.slug}</span>
                             </p>
@@ -856,6 +866,17 @@
                           className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-emerald-400 font-bold focus:outline-none focus:border-indigo-500"
                         />
                       </div>
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-400 mb-1">Endereço Físico do Estabelecimento</label>
+                      <input
+                        type="text"
+                        placeholder="Ex: Av. Santos Dumont, 1500 - Aldeota, Fortaleza - CE"
+                        value={formData.address}
+                        onChange={e => setFormData({ ...formData, address: e.target.value })}
+                        className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500"
+                      />
                     </div>
 
                     <div className="pt-3 border-t border-slate-800 flex justify-end gap-2">
