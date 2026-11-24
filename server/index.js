@@ -495,6 +495,16 @@ const server = http.createServer(async (req, res) => {
   const pathname = parsedUrl.pathname;
   const method = req.method;
 
+  if (pathname !== '/api/events') {
+    const startNs = process.hrtime.bigint();
+    res.on('finish', () => {
+      const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      if (elapsedMs > 500) {
+        console.warn(`🐢 [SLOW ROUTE] ${method} ${pathname} -> ${elapsedMs.toFixed(1)}ms (status ${res.statusCode})`);
+      }
+    });
+  }
+
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, access_token');
