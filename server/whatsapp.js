@@ -60,6 +60,7 @@ async function sendWhatsAppMessage({ phone, message, tenant = null, orderNumber 
 
       const options = {
         method: 'POST',
+        timeout: 5000,
         headers: {
           'Content-Type': 'application/json',
           'apikey': apiKey,
@@ -72,6 +73,9 @@ async function sendWhatsAppMessage({ phone, message, tenant = null, orderNumber 
           let data = '';
           res.on('data', chunk => data += chunk);
           res.on('end', () => resolve(data));
+        });
+        req.on('timeout', () => {
+          req.destroy(new Error('Timeout na API WhatsApp (5s)'));
         });
         req.on('error', reject);
         req.write(payload);

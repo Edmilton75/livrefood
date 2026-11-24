@@ -18,6 +18,7 @@ function asaasRequest(endpoint, method = 'GET', data = null, apiKey = null) {
     const url = new URL(`${ASAAS_BASE_URL}${endpoint}`);
     const options = {
       method,
+      timeout: 5000,
       headers: {
         'Content-Type': 'application/json',
         'access_token': key
@@ -41,6 +42,9 @@ function asaasRequest(endpoint, method = 'GET', data = null, apiKey = null) {
       });
     });
 
+    req.on('timeout', () => {
+      req.destroy(new Error('Timeout na API Asaas (5s)'));
+    });
     req.on('error', reject);
 
     if (data) {
