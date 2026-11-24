@@ -342,6 +342,7 @@
       }, []);
 
       const managementItems = [
+        { id: 'profile', label: 'Meu Perfil & Endereço', icon: 'fa-store', color: 'text-rose-400', desc: 'Nome, WhatsApp, CEP, endereço e pino no mapa', minPlan: 'START' },
         { id: 'reports', label: 'Relatórios & DRE', icon: 'fa-chart-line', color: 'text-emerald-400', desc: 'Faturamento, economia iFood e caixa', minPlan: 'ENTERPRISE' },
         { id: 'menu', label: 'Gestor de Cardápio', icon: 'fa-utensils', color: 'text-orange-400', count: (products || []).length, desc: 'Pausar itens, editar preços e fotos', minPlan: 'START' },
         { id: 'zones', label: 'Taxas & Bairros', icon: 'fa-map-pin', color: 'text-amber-400', count: (zones || []).length, desc: 'Bairros atendidos e taxa motoboy', minPlan: 'START' },
@@ -1249,6 +1250,16 @@
                   products={products}
                   tenantSlug={tenantSlug}
                   onRefresh={loadInitialData}
+                  showToast={showToast}
+                />
+              )}
+
+              {activeTab === 'profile' && (
+                <StoreProfileView
+                  key="profile"
+                  store={store}
+                  tenantSlug={tenantSlug}
+                  onUpdated={(updated) => setStore(updated)}
                   showToast={showToast}
                 />
               )}
@@ -6729,7 +6740,8 @@ PATCH /api/v1/store/menu/p1/toggle-pause
       const [cashChangeFor, setCashChangeFor] = useState('');
       const [isClosingTable, setIsClosingTable] = useState(false);
 
-      // Estados de Nova Mesa
+      // Estados de Nova Mesa / Edição
+      const [editingTable, setEditingTable] = useState(null);
       const [newTableNum, setNewTableNum] = useState('');
       const [newTableName, setNewTableName] = useState('');
       const [newTableCap, setNewTableCap] = useState(4);
@@ -6894,6 +6906,42 @@ PATCH /api/v1/store/menu/p1/toggle-pause
         }
       };
 
+      const openNewTableModal = () => {
+        setEditingTable(null);
+        setNewTableNum('');
+        setNewTableName('');
+        setNewTableCap(4);
+        setIsAddTableModalOpen(true);
+      };
+
+      const openEditTableModal = (table) => {
+        setEditingTable(table);
+        setNewTableNum(String(table.table_number || ''));
+        setNewTableName(table.name || '');
+        setNewTableCap(table.capacity || 4);
+        setIsAddTableModalOpen(true);
+      };
+
+      const handleDeleteTable = async (table) => {
+        if (table.status !== 'AVAILABLE') {
+          showToast('Feche a conta da mesa antes de excluí-la.', 'warning');
+          return;
+        }
+        if (!confirm(`Deseja excluir "${table.name || `Mesa ${table.table_number}`}" do salão?`)) return;
+        try {
+          const res = await fetch(`/api/${tenantSlug}/tables/${table.id}`, { method: 'DELETE' });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            showToast('🗑️ Mesa excluída com sucesso!', 'info');
+            loadTables();
+          } else {
+            showToast(data.error || 'Erro ao excluir mesa.', 'error');
+          }
+        } catch (e) {
+          showToast('Erro de conexão ao excluir mesa.', 'error');
+        }
+      };
+
       const handleCreateNewTable = async (e) => {
         e.preventDefault();
         const num = parseInt(newTableNum, 10);
@@ -6902,8 +6950,11 @@ PATCH /api/v1/store/menu/p1/toggle-pause
           return;
         }
         try {
-          const res = await fetch(`/api/${tenantSlug}/tables`, {
-            method: 'POST',
+          const isEdit = !!editingTable;
+          const url = isEdit ? `/api/${tenantSlug}/tables/${editingTable.id}` : `/api/${tenantSlug}/tables`;
+          const method = isEdit ? 'PATCH' : 'POST';
+          const res = await fetch(url, {
+            method,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               table_number: num,
@@ -6913,13 +6964,14 @@ PATCH /api/v1/store/menu/p1/toggle-pause
           });
           const data = await res.json();
           if (res.ok && data.success) {
-            showToast('✅ Nova mesa cadastrada no salão!', 'success');
+            showToast(isEdit ? '✅ Mesa atualizada com sucesso!' : '✅ Nova mesa cadastrada no salão!', 'success');
             setIsAddTableModalOpen(false);
+            setEditingTable(null);
             setNewTableNum('');
             setNewTableName('');
             loadTables();
           } else {
-            showToast(data.error || 'Erro ao cadastrar mesa.', 'error');
+            showToast(data.error || 'Erro ao salvar mesa.', 'error');
           }
         } catch (e) {
           showToast('Erro ao salvar mesa.', 'error');
@@ -6977,7 +7029,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
 
             <div className="flex items-center gap-3">
               <button
-                onClick={() => setIsAddTableModalOpen(true)}
+                onClick={openNewTableModal}
                 className="bg-purple-600 hover:bg-purple-500 active:scale-95 text-white text-xs font-bold px-4 py-2.5 rounded-xl flex items-center gap-2 shadow-lg shadow-purple-600/30 transition"
               >
                 <i className="fa-solid fa-plus"></i>
@@ -7184,19 +7236,35 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                   {/* Botões de Ação na Base do Card */}
                   <div className="pt-4 border-t border-slate-800/80 mt-2">
                     {isAvailable ? (
-                      <button
-                        onClick={() => {
-                          setActiveTable(table);
-                          setOpenCustomerName('');
-                          setOpenPeopleCount(table.capacity || 2);
-                          setOpenWaiterName(currentUser?.name || 'Garçom');
-                          setIsOpenModalOpen(true);
-                        }}
-                        className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-md shadow-emerald-950/40 transition"
-                      >
-                        <i className="fa-solid fa-door-open"></i>
-                        <span>Abrir Mesa</span>
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => {
+                            setActiveTable(table);
+                            setOpenCustomerName('');
+                            setOpenPeopleCount(table.capacity || 2);
+                            setOpenWaiterName(currentUser?.name || 'Garçom');
+                            setIsOpenModalOpen(true);
+                          }}
+                          className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-md shadow-emerald-950/40 transition"
+                        >
+                          <i className="fa-solid fa-door-open"></i>
+                          <span>Abrir Mesa</span>
+                        </button>
+                        <button
+                          onClick={() => openEditTableModal(table)}
+                          className="w-10 h-10 rounded-xl bg-slate-800 hover:bg-indigo-600/30 text-slate-300 hover:text-indigo-300 border border-slate-700 flex items-center justify-center transition"
+                          title="Editar número, nome ou lugares"
+                        >
+                          <i className="fa-solid fa-pen text-xs"></i>
+                        </button>
+                        <button
+                          onClick={() => handleDeleteTable(table)}
+                          className="w-10 h-10 rounded-xl bg-slate-800 hover:bg-rose-950/70 text-slate-400 hover:text-rose-400 border border-slate-700 flex items-center justify-center transition"
+                          title="Excluir mesa"
+                        >
+                          <i className="fa-solid fa-trash-can text-xs"></i>
+                        </button>
+                      </div>
                     ) : (
                       <div className="space-y-2">
                         <div className="grid grid-cols-2 gap-2">
@@ -7741,8 +7809,8 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                       <i className="fa-solid fa-plus"></i>
                     </div>
                     <div>
-                      <h3 className="text-base font-bold text-white">Nova Mesa ou Comanda</h3>
-                      <p className="text-xs text-slate-400">Adicione um novo ponto de consumo ao salão</p>
+                      <h3 className="text-base font-bold text-white">{editingTable ? 'Editar Mesa / Comanda' : 'Nova Mesa ou Comanda'}</h3>
+                      <p className="text-xs text-slate-400">{editingTable ? 'Corrija número, nome ou capacidade' : 'Adicione um novo ponto de consumo ao salão'}</p>
                     </div>
                   </div>
                   <button
@@ -9356,6 +9424,248 @@ PATCH /api/v1/store/menu/p1/toggle-pause
         </div>
       );
     }
+    // =========================================================================
+    // COMPONENTE: MEU PERFIL & ENDEREÇO DA EMPRESA (SINCRONIZAÇÃO COM MAPA)
+    // =========================================================================
+    function StoreProfileView({ store, tenantSlug, onUpdated, showToast }) {
+      const [form, setForm] = useState({
+        name: store?.name || '',
+        phone: store?.phone || '',
+        segment: store?.segment || 'Pizzaria',
+        cep: store?.cep || '',
+        address: store?.address || '',
+        lat: store?.lat ?? '',
+        lng: store?.lng ?? '',
+        logo_url: store?.logo_url || '',
+        banner_url: store?.banner_url || '',
+        allow_pickup: store?.allow_pickup !== 0
+      });
+      const [saving, setSaving] = useState(false);
+      const [lookingUpCep, setLookingUpCep] = useState(false);
+
+      useEffect(() => {
+        if (store) {
+          setForm({
+            name: store.name || '',
+            phone: store.phone || '',
+            segment: store.segment || 'Pizzaria',
+            cep: store.cep || '',
+            address: store.address || '',
+            lat: store.lat ?? '',
+            lng: store.lng ?? '',
+            logo_url: store.logo_url || '',
+            banner_url: store.banner_url || '',
+            allow_pickup: store.allow_pickup !== 0
+          });
+        }
+      }, [store]);
+
+      const handleCepLookup = async (rawCep) => {
+        const digits = String(rawCep || '').replace(/\D/g, '').slice(0, 8);
+        const formattedCep = digits.length > 5 ? `${digits.slice(0, 5)}-${digits.slice(5)}` : digits;
+        setForm(prev => ({ ...prev, cep: formattedCep }));
+        if (digits.length !== 8) return;
+
+        setLookingUpCep(true);
+        try {
+          const res = await fetch(`https://viacep.com.br/ws/${digits}/json/`);
+          const via = await res.json();
+          if (!via.erro) {
+            const addr = [via.logradouro, via.bairro, `${via.localidade} - ${via.uf}`].filter(Boolean).join(', ');
+            setForm(prev => ({ ...prev, address: addr }));
+            showToast('📍 Endereço preenchido pelo CEP! Informe o número e clique em Salvar.', 'info');
+          } else {
+            showToast('CEP não encontrado no ViaCEP.', 'warning');
+          }
+        } catch (e) {
+          showToast('Erro ao consultar CEP.', 'error');
+        } finally {
+          setLookingUpCep(false);
+        }
+      };
+
+      const handleSave = async (e, syncMap = false) => {
+        if (e) e.preventDefault();
+        setSaving(true);
+        try {
+          const payload = {
+            ...form,
+            syncMap,
+            lat: syncMap ? undefined : form.lat,
+            lng: syncMap ? undefined : form.lng
+          };
+          const res = await fetch(`/api/${tenantSlug}/profile`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            onUpdated(data.tenant);
+            showToast(syncMap ? '🗺️ Endereço sincronizado com o mapa!' : '✅ Perfil da loja salvo com sucesso!', 'success');
+          } else {
+            showToast(data.error || 'Erro ao salvar perfil.', 'error');
+          }
+        } catch (err) {
+          showToast('Erro de conexão ao salvar perfil.', 'error');
+        } finally {
+          setSaving(false);
+        }
+      };
+
+      return (
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -10 }}
+          className="p-4 sm:p-6 max-w-4xl mx-auto space-y-6"
+        >
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5">
+              <div className="w-12 h-12 rounded-2xl bg-rose-500/20 text-rose-400 border border-rose-500/30 flex items-center justify-center text-xl">
+                <i className="fa-solid fa-store"></i>
+              </div>
+              <div>
+                <h2 className="text-xl font-black text-white">Meu Perfil & Endereço da Loja</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Confira ou corrija os dados cadastrais, CEP e a posição exata do seu restaurante no mapa de entregas.
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-mono bg-slate-950 border border-slate-800 px-3 py-1.5 rounded-xl text-indigo-400">
+              /loja/{tenantSlug}
+            </span>
+          </div>
+
+          <form onSubmit={(e) => handleSave(e, false)} className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-5 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block font-bold text-slate-300 mb-1.5">Nome do Restaurante *</label>
+                <input
+                  type="text"
+                  required
+                  value={form.name}
+                  onChange={e => setForm({ ...form, name: e.target.value })}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-white focus:outline-none focus:border-rose-500"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-300 mb-1.5">WhatsApp Oficial da Loja *</label>
+                <input
+                  type="text"
+                  required
+                  value={form.phone}
+                  onChange={e => setForm({ ...form, phone: e.target.value })}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-white focus:outline-none focus:border-rose-500"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-slate-800/80">
+              <div>
+                <label className="block font-bold text-slate-300 mb-1.5">
+                  CEP {lookingUpCep && <span className="text-amber-400">(buscando...)</span>}
+                </label>
+                <input
+                  type="text"
+                  maxLength={9}
+                  placeholder="00000-000"
+                  value={form.cep}
+                  onChange={e => handleCepLookup(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-white font-mono focus:outline-none focus:border-rose-500"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block font-bold text-slate-300 mb-1.5">Endereço Completo (Rua, Número, Bairro, Cidade)</label>
+                <input
+                  type="text"
+                  placeholder="Ex: Rua Barão de Studart, 1200 - Aldeota, Fortaleza - CE"
+                  value={form.address}
+                  onChange={e => setForm({ ...form, address: e.target.value })}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-white focus:outline-none focus:border-rose-500"
+                />
+              </div>
+            </div>
+
+            <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="grid grid-cols-2 gap-3 flex-1">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Latitude no Mapa</label>
+                  <input
+                    type="text"
+                    value={form.lat}
+                    onChange={e => setForm({ ...form, lat: e.target.value })}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-emerald-400 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Longitude no Mapa</label>
+                  <input
+                    type="text"
+                    value={form.lng}
+                    onChange={e => setForm({ ...form, lng: e.target.value })}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-emerald-400 font-mono"
+                  />
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => handleSave(null, true)}
+                className="px-4 py-2.5 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/40 font-bold flex items-center justify-center gap-2 transition"
+              >
+                <i className="fa-solid fa-location-crosshairs"></i>
+                <span>Sincronizar Endereço com Mapa</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block font-bold text-slate-300 mb-1.5">URL da Logo</label>
+                <input
+                  type="url"
+                  placeholder="https://..."
+                  value={form.logo_url}
+                  onChange={e => setForm({ ...form, logo_url: e.target.value })}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-slate-300 focus:outline-none focus:border-rose-500"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-300 mb-1.5">URL do Banner</label>
+                <input
+                  type="url"
+                  placeholder="https://..."
+                  value={form.banner_url}
+                  onChange={e => setForm({ ...form, banner_url: e.target.value })}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-slate-300 focus:outline-none focus:border-rose-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-4 border-t border-slate-800">
+              <label className="flex items-center gap-2 cursor-pointer text-slate-300 font-bold">
+                <input
+                  type="checkbox"
+                  checked={form.allow_pickup}
+                  onChange={e => setForm({ ...form, allow_pickup: e.target.checked })}
+                  className="rounded border-slate-700 bg-slate-950 text-rose-500"
+                />
+                <span>Permitir Retirada no Balcão (Pickup)</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-orange-500 hover:from-rose-500 hover:to-orange-400 text-white font-black shadow-lg transition disabled:opacity-50"
+              >
+                {saving ? 'Salvando...' : 'Salvar Perfil & Endereço'}
+              </button>
+            </div>
+          </form>
+        </motion.div>
+      );
+    }
+
 ReactDOM.createRoot(document.getElementById('root')).render(<App />);
   </script>
 

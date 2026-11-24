@@ -108,12 +108,27 @@
                 />
               </div>
 
-              <div class="sm:col-span-2">
-                <label class="block text-xs font-bold text-slate-300 mb-1">Cidade e Bairro da Loja</label>
+              <div>
+                <label class="block text-xs font-bold text-slate-300 mb-1">CEP da Loja (Preenche & Sincroniza Mapa)</label>
+                <div class="relative">
+                  <input 
+                    type="text" 
+                    id="storeCep" 
+                    maxlength="9"
+                    placeholder="Ex: 60120-000" 
+                    oninput="handleCepInput(this)"
+                    class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-red-500 transition font-mono"
+                  />
+                  <span id="cepStatus" class="text-[10px] text-emerald-400 mt-1 block"></span>
+                </div>
+              </div>
+
+              <div>
+                <label class="block text-xs font-bold text-slate-300 mb-1">Endereço Completo (Rua, Nº, Bairro, Cidade)</label>
                 <input 
                   type="text" 
                   id="storeAddress" 
-                  placeholder="Ex: São Paulo - Bela Vista, Rua Augusta 1200" 
+                  placeholder="Ex: Rua Augusta 1200, Bela Vista, São Paulo - SP" 
                   class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-red-500 transition"
                 />
               </div>
@@ -486,11 +501,36 @@
       }, 280);
     }
 
+    async function handleCepInput(input) {
+      let digits = input.value.replace(/\D/g, '').slice(0, 8);
+      input.value = digits.length > 5 ? `${digits.slice(0, 5)}-${digits.slice(5)}` : digits;
+      const statusEl = document.getElementById('cepStatus');
+      if (digits.length !== 8) {
+        if (statusEl) statusEl.innerText = '';
+        return;
+      }
+      if (statusEl) statusEl.innerText = 'Buscando endereço...';
+      try {
+        const res = await fetch(`https://viacep.com.br/ws/${digits}/json/`);
+        const via = await res.json();
+        if (!via.erro) {
+          const formatted = [via.logradouro, via.bairro, `${via.localidade} - ${via.uf}`].filter(Boolean).join(', ');
+          document.getElementById('storeAddress').value = formatted;
+          if (statusEl) statusEl.innerText = '✓ Endereço preenchido! Adicione o número ao lado.';
+        } else if (statusEl) {
+          statusEl.innerText = 'CEP não encontrado, digite o endereço ao lado.';
+        }
+      } catch (e) {
+        if (statusEl) statusEl.innerText = '';
+      }
+    }
+
     async function handleRegister(e) {
       e.preventDefault();
       const slug = document.getElementById('storeSlug').value.trim();
       const name = document.getElementById('storeName').value.trim();
       const phone = document.getElementById('storePhone').value.trim();
+      const cep = (document.getElementById('storeCep')?.value || '').trim();
       const address = document.getElementById('storeAddress').value.trim();
       const email = document.getElementById('adminEmail').value.trim();
       const password = document.getElementById('adminPassword').value;
@@ -520,6 +560,7 @@
             name,
             slug,
             phone,
+            cep,
             address,
             email,
             password,

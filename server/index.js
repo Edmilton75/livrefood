@@ -265,8 +265,58 @@ db.exec(`
   );
 `);
 
-// Migração: coluna is_open para tenants (controle manual + automático)
+// Migração: coluna is_open e cep para tenants
 try { db.exec('ALTER TABLE tenants ADD COLUMN is_open INTEGER DEFAULT 1;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN cep TEXT;'); } catch (e) {}
+
+// Geocodificação automática via ViaCEP + Nominatim (OpenStreetMap) com timeout de 3.5s
+async function geocodeAddressOrCep({ cep = '', address = '' }) {
+  const cleanCep = String(cep || '').replace(/\D/g, '');
+  let resolvedAddress = String(address || '').trim();
+  let queryForMap = resolvedAddress;
+
+  if (cleanCep.length === 8) {
+    try {
+      const viaRes = await fetch(`https://viacep.com.br/ws/${cleanCep}/json/`, {
+        signal: AbortSignal.timeout(3500)
+      });
+      if (viaRes.ok) {
+        const via = await viaRes.json();
+        if (!via.erro) {
+          const cepFormatted = [via.logradouro, via.bairro, `${via.localidade} - ${via.uf}`].filter(Boolean).join(', ');
+          if (!resolvedAddress) resolvedAddress = cepFormatted;
+          queryForMap = `${via.logradouro || ''}, ${via.localidade}, ${via.uf}, Brasil`.replace(/^,\s*/, '');
+        }
+      }
+    } catch (e) {}
+  }
+
+  let lat = null;
+  let lng = null;
+  if (queryForMap) {
+    try {
+      const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=br&q=${encodeURIComponent(queryForMap)}`;
+      const geoRes = await fetch(url, {
+        headers: { 'User-Agent': 'LivreFood-DeliverySaaS/1.0' },
+        signal: AbortSignal.timeout(3500)
+      });
+      if (geoRes.ok) {
+        const list = await geoRes.json();
+        if (Array.isArray(list) && list.length > 0) {
+          lat = parseFloat(list[0].lat);
+          lng = parseFloat(list[0].lon);
+        }
+      }
+    } catch (e) {}
+  }
+
+  return {
+    cep: cleanCep ? `${cleanCep.slice(0, 5)}-${cleanCep.slice(5)}` : '',
+    address: resolvedAddress,
+    lat,
+    lng
+  };
+}
 
 // Índices compostos de performance para eliminar SCAN e TEMP B-TREE nas consultas multi-tenant
 db.exec(`
@@ -888,13 +938,19 @@ const server = http.createServer(async (req, res) => {
       const trialDays = 14;
       const trialEndsAt = new Date(Date.now() + trialDays * 24 * 3600 * 1000).toISOString();
 
+      // Sincronizar CEP / Endereço com coordenadas reais do mapa
+      const geo = await geocodeAddressOrCep({
+        cep: data.cep || '',
+        address: data.address || `${data.city || 'São Paulo'} - SP`
+      });
+
       // 1. Inserir Loja no Banco Multi-Tenant
       const passHash = data.password ? hashPassword(data.password) : hashPassword('123456');
       db.prepare(`
         INSERT INTO tenants (
           id, slug, name, phone, segment, plan_price, subscription_status,
-          address, email, trial_ends_at, allow_pickup, password_hash
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+          cep, address, lat, lng, email, trial_ends_at, allow_pickup, password_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
       `).run(
         tenantId,
         slug,
@@ -903,7 +959,10 @@ const server = http.createServer(async (req, res) => {
         data.segment || 'Pizzaria',
         149.00,
         'TRIAL',
-        data.address || `${data.city || 'São Paulo'} - SP`,
+        geo.cep,
+        geo.address || data.address || `${data.city || 'São Paulo'} - SP`,
+        geo.lat ?? -23.550520,
+        geo.lng ?? -46.633308,
         data.email || '',
         trialEndsAt,
         passHash
@@ -1649,6 +1708,60 @@ const server = http.createServer(async (req, res) => {
     if (!tenant.plan_tier) tenant.plan_tier = 'PRO';
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(tenant));
+    return;
+  }
+
+  // PATCH /api/:slug/profile (Atualizar Meu Perfil / Endereço / CEP / Coordenadas do Mapa)
+  const profileMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/profile$/);
+  if (profileMatch && (method === 'PATCH' || method === 'PUT')) {
+    const slug = profileMatch[1];
+    try {
+      const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+      if (!tenant) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+        return;
+      }
+      const data = await parseJsonBody(req);
+      const name = data.name !== undefined ? String(data.name).trim() : tenant.name;
+      const phone = data.phone !== undefined ? String(data.phone).trim() : tenant.phone;
+      const segment = data.segment !== undefined ? String(data.segment).trim() : tenant.segment;
+      const logoUrl = data.logo_url !== undefined ? String(data.logo_url).trim() : tenant.logo_url;
+      const bannerUrl = data.banner_url !== undefined ? String(data.banner_url).trim() : tenant.banner_url;
+      const allowPickup = data.allow_pickup !== undefined ? (data.allow_pickup ? 1 : 0) : tenant.allow_pickup;
+
+      let cep = data.cep !== undefined ? String(data.cep).trim() : (tenant.cep || '');
+      let address = data.address !== undefined ? String(data.address).trim() : (tenant.address || '');
+      let lat = data.lat !== undefined && data.lat !== '' ? parseFloat(data.lat) : tenant.lat;
+      let lng = data.lng !== undefined && data.lng !== '' ? parseFloat(data.lng) : tenant.lng;
+
+      // Sincronizar mapa se solicitado ou se CEP/endereço mudou sem lat/lng manual
+      const addressChanged = address !== (tenant.address || '') || cep !== (tenant.cep || '');
+      if (data.syncMap || (addressChanged && data.lat === undefined && data.lng === undefined)) {
+        const geo = await geocodeAddressOrCep({ cep, address });
+        if (geo.cep) cep = geo.cep;
+        if (geo.address && !address) address = geo.address;
+        if (geo.lat !== null && geo.lng !== null) {
+          lat = geo.lat;
+          lng = geo.lng;
+        }
+      }
+
+      db.prepare(`
+        UPDATE tenants
+        SET name = ?, phone = ?, segment = ?, cep = ?, address = ?, lat = ?, lng = ?,
+            logo_url = ?, banner_url = ?, allow_pickup = ?
+        WHERE slug = ?
+      `).run(name, phone, segment, cep, address, lat, lng, logoUrl, bannerUrl, allowPickup, slug);
+
+      const updated = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+      broadcastEvent('TENANT_UPDATED', updated, slug);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, tenant: updated }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
     return;
   }
 
@@ -2556,6 +2669,57 @@ const server = http.createServer(async (req, res) => {
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, message: `Mesa ${table.table_number} recebida e liberada com sucesso!` }));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // PATCH /api/:slug/tables/:id (Editar número, nome ou capacidade da mesa)
+  const editTableMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables\/([a-zA-Z0-9_-]+)$/);
+  if (editTableMatch && (method === 'PATCH' || method === 'PUT')) {
+    try {
+      const slug = editTableMatch[1];
+      const tableId = editTableMatch[2];
+      const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
+      if (!table) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Mesa não encontrada.' }));
+        return;
+      }
+
+      const data = await parseJsonBody(req);
+      const tableNumber = data.table_number !== undefined ? parseInt(data.table_number, 10) : table.table_number;
+      if (!tableNumber || tableNumber < 1) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Número da mesa inválido.' }));
+        return;
+      }
+
+      if (tableNumber !== table.table_number) {
+        const conflict = db.prepare('SELECT id FROM dining_tables WHERE tenant_slug = ? AND table_number = ? AND id != ?').get(slug, tableNumber, tableId);
+        if (conflict) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `Já existe outra mesa com o número ${tableNumber}.` }));
+          return;
+        }
+      }
+
+      const name = data.name !== undefined ? String(data.name).trim() : table.name;
+      const capacity = data.capacity !== undefined ? (parseInt(data.capacity, 10) || 4) : table.capacity;
+
+      db.prepare(`
+        UPDATE dining_tables
+        SET table_number = ?, name = ?, capacity = ?
+        WHERE id = ? AND tenant_slug = ?
+      `).run(tableNumber, name || `Mesa ${String(tableNumber).padStart(2, '0')}`, capacity, tableId, slug);
+
+      const updated = db.prepare('SELECT * FROM dining_tables WHERE id = ?').get(tableId);
+      broadcastEvent('tables_updated', { action: 'table_updated', table: updated }, slug);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, table: updated }));
     } catch (e) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: e.message }));
