@@ -69,6 +69,7 @@
       const tenantSlug = getTenantSlug();
       const [store, setStore] = useState(null);
       const [products, setProducts] = useState([]);
+      const [isLoadingProducts, setIsLoadingProducts] = useState(true);
       const [categories, setCategories] = useState(['todas']);
       const [selectedCategory, setSelectedCategory] = useState('todas');
       const [searchQuery, setSearchQuery] = useState('');
@@ -189,7 +190,8 @@
             const cats = ['todas', ...new Set(data.map(p => p.category.toLowerCase()))];
             setCategories(cats);
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => setIsLoadingProducts(false));
       };
 
       const updateOrderLive = (orderId, newStatus, driverName) => {
@@ -469,7 +471,19 @@
 
           {/* Lista de Produtos (Cards Estilo iFood) */}
           <div className="px-4 mt-4 space-y-3 flex-1">
-            {filteredProducts.map(product => (
+            {isLoadingProducts ? (
+              Array.from({ length: 4 }).map((_, idx) => (
+                <div key={idx} className="bg-white rounded-2xl p-3.5 border border-gray-100 shadow-sm flex gap-3 animate-pulse">
+                  <div className="flex-1 space-y-2 py-1">
+                    <div className="h-4 bg-gray-200 rounded w-3/4"></div>
+                    <div className="h-3 bg-gray-100 rounded w-full"></div>
+                    <div className="h-3 bg-gray-100 rounded w-2/3"></div>
+                    <div className="h-4 bg-gray-200 rounded w-1/4 mt-2"></div>
+                  </div>
+                  <div className="w-24 h-24 rounded-2xl bg-gray-200 flex-shrink-0"></div>
+                </div>
+              ))
+            ) : filteredProducts.map(product => (
               <motion.div
                 key={product.id}
                 whileTap={{ scale: product.is_paused ? 1 : 0.98 }}

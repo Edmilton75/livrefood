@@ -64,6 +64,7 @@
       });
 
       const [isModalOpen, setIsModalOpen] = useState(false);
+      const [isLoadingTenants, setIsLoadingTenants] = useState(true);
       const [editingSlug, setEditingSlug] = useState(null);
       const [searchQuery, setSearchQuery] = useState('');
       
@@ -96,6 +97,8 @@
           }
         } catch (e) {
           console.error("Erro ao carregar dados do superadmin:", e);
+        } finally {
+          setIsLoadingTenants(false);
         }
       };
 
@@ -468,7 +471,21 @@
 
                 {/* LISTAGEM DE RESTAURANTES */}
                 <div className="space-y-4">
-                  {filteredTenants.length === 0 ? (
+                  {isLoadingTenants ? (
+                    Array.from({ length: 3 }).map((_, idx) => (
+                      <div key={idx} className="bg-slate-900 border border-slate-800 rounded-3xl p-5 flex items-center justify-between gap-5 animate-pulse">
+                        <div className="flex items-center gap-4 flex-1">
+                          <div className="w-14 h-14 rounded-2xl bg-slate-800 flex-shrink-0"></div>
+                          <div className="space-y-2 flex-1 max-w-md">
+                            <div className="h-4 bg-slate-800 rounded w-1/2"></div>
+                            <div className="h-3 bg-slate-800/80 rounded w-3/4"></div>
+                            <div className="h-3 bg-slate-800/60 rounded w-2/3"></div>
+                          </div>
+                        </div>
+                        <div className="w-48 h-12 rounded-2xl bg-slate-800/70 hidden lg:block"></div>
+                      </div>
+                    ))
+                  ) : filteredTenants.length === 0 ? (
                     <div className="text-center py-12 text-slate-500 text-xs">
                       Nenhuma empresa encontrada com os filtros selecionados.
                     </div>
