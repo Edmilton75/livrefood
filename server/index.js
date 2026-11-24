@@ -15,6 +15,7 @@ const activeSessions = new Map();
 const customerOtpStore = new Map(); // phone -> { code, name, expiresAt }
 const fs = require('node:fs');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const { DatabaseSync } = require('node:sqlite');
 const asaas = require('./asaas');
 const whatsapp = require('./whatsapp');
@@ -481,6 +482,54 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, access_token');
+
+  // Compressão automática Brotli/Gzip para HTML, JSON, JS, CSS e SVG (>= 1KB), exceto SSE
+  if (pathname !== '/api/events') {
+    const acceptEnc = String(req.headers['accept-encoding'] || '');
+    const origWriteHead = res.writeHead.bind(res);
+    const origEnd = res.end.bind(res);
+    let capturedStatus = 200;
+    let capturedHeaders = {};
+
+    res.writeHead = (statusCode, headers = {}) => {
+      capturedStatus = statusCode;
+      if (typeof headers === 'object' && headers !== null) {
+        capturedHeaders = { ...headers };
+      }
+      return res;
+    };
+
+    res.end = (chunk, encoding, cb) => {
+      if (!chunk || res.headersSent) {
+        origWriteHead(capturedStatus, capturedHeaders);
+        return origEnd(chunk, encoding, cb);
+      }
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof encoding === 'string' ? encoding : 'utf8');
+      const ct = String(capturedHeaders['Content-Type'] || capturedHeaders['content-type'] || res.getHeader('Content-Type') || '').toLowerCase();
+      const isCompressible = /text\/|application\/json|javascript|svg\+xml|manifest\+json/.test(ct);
+
+      if (isCompressible && buf.length >= 1024 && !capturedHeaders['Content-Encoding']) {
+        if (/\bbr\b/.test(acceptEnc)) {
+          const compressed = zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
+          capturedHeaders['Content-Encoding'] = 'br';
+          capturedHeaders['Vary'] = 'Accept-Encoding';
+          capturedHeaders['Content-Length'] = compressed.length;
+          origWriteHead(capturedStatus, capturedHeaders);
+          return origEnd(compressed, cb);
+        }
+        if (/\bgzip\b/.test(acceptEnc)) {
+          const compressed = zlib.gzipSync(buf, { level: 6 });
+          capturedHeaders['Content-Encoding'] = 'gzip';
+          capturedHeaders['Vary'] = 'Accept-Encoding';
+          capturedHeaders['Content-Length'] = compressed.length;
+          origWriteHead(capturedStatus, capturedHeaders);
+          return origEnd(compressed, cb);
+        }
+      }
+      origWriteHead(capturedStatus, capturedHeaders);
+      return origEnd(buf, cb);
+    };
+  }
 
   if (method === 'OPTIONS') {
     res.writeHead(204);
@@ -3395,14 +3444,31 @@ const server = http.createServer(async (req, res) => {
   
 
   const serveHtml = (filePath) => {
-    fs.readFile(filePath, (err, content) => {
-      if (err) {
+    fs.stat(filePath, (statErr, stats) => {
+      if (statErr) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Arquivo não encontrado: ' + filePath);
-      } else {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(content);
+        return;
       }
+      const etag = `"${Math.floor(stats.mtimeMs).toString(36)}-${stats.size.toString(36)}"`;
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, { 'Cache-Control': 'no-cache', 'ETag': etag });
+        res.end();
+        return;
+      }
+      fs.readFile(filePath, (err, content) => {
+        if (err) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Arquivo não encontrado: ' + filePath);
+        } else {
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            'ETag': etag
+          });
+          res.end(content);
+        }
+      });
     });
   };
 
