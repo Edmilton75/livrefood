@@ -269,6 +269,15 @@ db.exec(`
 try { db.exec('ALTER TABLE tenants ADD COLUMN is_open INTEGER DEFAULT 1;'); } catch (e) {}
 try { db.exec('ALTER TABLE tenants ADD COLUMN cep TEXT;'); } catch (e) {}
 
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
 // Geocodificação automática via ViaCEP + Nominatim (OpenStreetMap) com timeout de 3.5s
 async function geocodeAddressOrCep({ cep = '', address = '' }) {
   const cleanCep = String(cep || '').replace(/\D/g, '');
@@ -636,6 +645,15 @@ const server = http.createServer(async (req, res) => {
 
   // --- STREAM EM TEMPO REAL (SSE) ---
   if (pathname === '/api/events') {
+    const clientIp = req.socket?.remoteAddress || 'local';
+    // Limitar a 2 conexões SSE por IP para não esgotar o pool de 6 conexões HTTP/1.1 do navegador
+    const sameIpClients = Array.from(sseClients).filter(c => c.clientIp === clientIp);
+    while (sameIpClients.length >= 2) {
+      const oldest = sameIpClients.shift();
+      sseClients.delete(oldest);
+      try { oldest.end(); } catch (e) {}
+    }
+
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
@@ -646,6 +664,7 @@ const server = http.createServer(async (req, res) => {
     const tenantFilter = parsedUrl.searchParams.get('tenant');
     const client = res;
     client.tenantFilter = tenantFilter;
+    client.clientIp = clientIp;
     sseClients.add(client);
 
     req.on('close', () => {
@@ -1151,6 +1170,84 @@ const server = http.createServer(async (req, res) => {
   // ==========================================
   // GESTÃO DE ZONAS & TAXAS DE ENTREGA (ESTILO IFOOD)
   // ==========================================
+
+  // GET /api/:slug/delivery-quote?cep=...&bairro=...&address=... (Calcula taxa, distância e se entrega no CEP estilo iFood/99Food)
+  const quoteMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/delivery-quote$/);
+  if (quoteMatch && method === 'GET') {
+    const slug = quoteMatch[1];
+    try {
+      const tenant = db.prepare('SELECT id, slug, name, lat, lng, address FROM tenants WHERE slug = ?').get(slug);
+      if (!tenant) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+        return;
+      }
+
+      const cep = parsedUrl.searchParams.get('cep') || '';
+      const bairroParam = parsedUrl.searchParams.get('bairro') || '';
+      const addrParam = parsedUrl.searchParams.get('address') || '';
+
+      const geo = await geocodeAddressOrCep({ cep, address: addrParam });
+      const zones = db.prepare('SELECT * FROM delivery_zones WHERE tenant_slug = ? AND is_active = 1 ORDER BY fee ASC').all(slug);
+
+      let distanceKm = null;
+      if (geo.lat !== null && geo.lng !== null && tenant.lat && tenant.lng) {
+        distanceKm = Number(haversineKm(tenant.lat, tenant.lng, geo.lat, geo.lng).toFixed(2));
+      }
+
+      const maxRadiusKm = 20;
+      if (distanceKm !== null && distanceKm > maxRadiusKm) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          deliverable: false,
+          distanceKm,
+          maxRadiusKm,
+          lat: geo.lat,
+          lng: geo.lng,
+          address: geo.address || addrParam,
+          reason: `Fora da área de entrega (${distanceKm.toFixed(1)} km da loja; limite de ${maxRadiusKm} km).`
+        }));
+        return;
+      }
+
+      // Tentar casar pelo nome do bairro nas zonas da loja
+      const cleanBairro = bairroParam.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      let matchedZone = zones.find(z => {
+        const zn = (z.name || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        return cleanBairro && (zn.includes(cleanBairro) || cleanBairro.includes(zn));
+      });
+
+      let fee = matchedZone ? Number(matchedZone.fee) : (zones[0] ? Number(zones[0].fee) : 6.00);
+      let estimatedTime = matchedZone ? matchedZone.estimated_time : '30-45 min';
+      let minOrder = matchedZone ? Number(matchedZone.min_order || 0) : 0;
+
+      // Se temos distância real e não casou bairro exato, calcular faixa por km estilo 99Food/iFood
+      if (!matchedZone && distanceKm !== null) {
+        if (distanceKm <= 3) { fee = 5.00; estimatedTime = '20-30 min'; }
+        else if (distanceKm <= 7) { fee = 8.00; estimatedTime = '30-40 min'; }
+        else if (distanceKm <= 12) { fee = 12.00; estimatedTime = '40-50 min'; }
+        else { fee = 16.00; estimatedTime = '50-65 min'; }
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        deliverable: true,
+        distanceKm,
+        fee,
+        minOrder,
+        estimatedTime,
+        zoneId: matchedZone ? matchedZone.id : null,
+        zoneName: matchedZone ? matchedZone.name : (bairroParam || 'Entrega por Distância'),
+        lat: geo.lat,
+        lng: geo.lng,
+        address: geo.address || addrParam
+      }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
 
   // GET /api/:slug/delivery-zones
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/delivery-zones$/) && method === 'GET') {
@@ -2189,22 +2286,15 @@ const server = http.createServer(async (req, res) => {
 
       const total = Math.max(0, parseFloat((subtotal - discount + deliveryFee).toFixed(2)));
 
-      // Coordenadas reais pelo CEP/Endereço do cliente (fallback para proximidade da loja)
+      // Coordenadas reais do cliente (já calculadas no /delivery-quote, sem atrasar o POST)
       const baseLat = tenant ? tenant.lat : -23.55052;
       const baseLng = tenant ? tenant.lng : -46.633308;
-      let orderLat = baseLat + (Math.random() - 0.5) * 0.015;
-      let orderLng = baseLng + (Math.random() - 0.5) * 0.015;
-
-      if (deliveryMode === 'DELIVERY' && (data.customer_cep || data.customer_address)) {
-        const custGeo = await geocodeAddressOrCep({
-          cep: data.customer_cep || '',
-          address: data.customer_address || ''
-        });
-        if (custGeo.lat !== null && custGeo.lng !== null) {
-          orderLat = custGeo.lat;
-          orderLng = custGeo.lng;
-        }
-      }
+      let orderLat = (data.customer_lat !== undefined && data.customer_lat !== null && !isNaN(parseFloat(data.customer_lat)))
+        ? parseFloat(data.customer_lat)
+        : baseLat + (Math.random() - 0.5) * 0.015;
+      let orderLng = (data.customer_lng !== undefined && data.customer_lng !== null && !isNaN(parseFloat(data.customer_lng)))
+        ? parseFloat(data.customer_lng)
+        : baseLng + (Math.random() - 0.5) * 0.015;
 
       // Geração do Pagamento Asaas PIX
       let paymentId = null;

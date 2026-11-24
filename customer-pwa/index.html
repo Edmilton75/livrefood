@@ -130,6 +130,7 @@
       const [deliveryZones, setDeliveryZones] = useState([]);
       const [deliveryMode, setDeliveryMode] = useState('DELIVERY'); // 'DELIVERY' | 'PICKUP'
       const [selectedZone, setSelectedZone] = useState(null);
+      const [quotedDeliveryFee, setQuotedDeliveryFee] = useState(null);
       const [storeStatus, setStoreStatus] = useState({ is_open: true });
 
       const loadStoreStatus = () => {
@@ -269,7 +270,7 @@
         return activeZones[0] || null;
       }, [selectedZone, activeZones]);
 
-      const deliveryFee = deliveryMode === 'PICKUP' ? 0.00 : (currentZone ? Number(currentZone.fee) : 7.00);
+      const deliveryFee = deliveryMode === 'PICKUP' ? 0.00 : (quotedDeliveryFee !== null ? Number(quotedDeliveryFee) : (currentZone ? Number(currentZone.fee) : 7.00));
       const totalOrder = subtotal + deliveryFee;
       const minOrderRequired = deliveryMode === 'PICKUP' ? 0 : (currentZone ? Number(currentZone.min_order || 0) : 0);
       const isMinOrderMet = subtotal >= minOrderRequired;
@@ -305,17 +306,19 @@
           const res = await fetch(`/api/${tenantSlug}/orders`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            signal: AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined,
+            signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined,
             body: JSON.stringify({
               customer_name: custData.name,
               customer_phone: custData.phone,
               customer_cep: custData.cep || '',
+              customer_lat: custData.lat ?? null,
+              customer_lng: custData.lng ?? null,
               customer_address: deliveryMode === 'PICKUP' ? 'Retirada no Balcão' : custData.address,
               neighborhood: deliveryMode === 'PICKUP' ? 'Retirada' : (currentZone ? currentZone.name : (custData.neighborhood || 'Centro')),
               items: cart,
               payment_method: custData.paymentMethod || 'PIX',
               delivery_mode: deliveryMode,
-              delivery_fee: deliveryFee,
+              delivery_fee: custData.deliveryFee !== undefined ? custData.deliveryFee : deliveryFee,
               coupon_code: custData.coupon_code || null
             })
           });
@@ -604,7 +607,18 @@
                 onSetDeliveryMode={setDeliveryMode}
                 deliveryZones={activeZones}
                 selectedZone={currentZone}
-                onSelectZone={setSelectedZone}
+                onSelectZone={(z) => { setSelectedZone(z); setQuotedDeliveryFee(null); }}
+                onQuoteDelivery={(quote) => {
+                  if (quote && quote.deliverable) {
+                    setQuotedDeliveryFee(quote.fee);
+                    if (quote.zoneId) {
+                      const z = activeZones.find(x => x.id === quote.zoneId);
+                      if (z) setSelectedZone(z);
+                    }
+                  } else if (quote === null) {
+                    setQuotedDeliveryFee(null);
+                  }
+                }}
                 isMinOrderMet={isMinOrderMet}
                 minOrderRequired={minOrderRequired}
                 storeAddress={store?.address || 'Rua Augusta, 1200 - Consolação, São Paulo - SP'}
@@ -1021,6 +1035,7 @@
       deliveryZones = [], 
       selectedZone, 
       onSelectZone, 
+      onQuoteDelivery,
       isMinOrderMet, 
       minOrderRequired, 
       storeAddress, 
@@ -1032,6 +1047,7 @@
       const [phone, setPhone] = useState(() => customer?.phone || '');
       const [cep, setCep] = useState('');
       const [cepStatus, setCepStatus] = useState('');
+      const [deliveryQuote, setDeliveryQuote] = useState(null);
       const [address, setAddress] = useState('');
       const [paymentMethod, setPaymentMethod] = useState('PIX');
       const [isSubmitting, setIsSubmitting] = useState(false);
@@ -1042,23 +1058,39 @@
         setCep(formatted);
         if (digits.length !== 8) {
           setCepStatus('');
+          setDeliveryQuote(null);
+          if (onQuoteDelivery) onQuoteDelivery(null);
           return;
         }
-        setCepStatus('Buscando CEP...');
+        setCepStatus('Buscando CEP e calculando taxa...');
+        setDeliveryQuote({ loading: true });
         try {
           const res = await fetch(`https://viacep.com.br/ws/${digits}/json/`, {
             signal: AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined
           });
           const via = await res.json();
-          if (!via.erro) {
-            const full = [via.logradouro, via.bairro, `${via.localidade} - ${via.uf}`].filter(Boolean).join(', ');
+          const full = !via.erro
+            ? [via.logradouro, via.bairro, `${via.localidade} - ${via.uf}`].filter(Boolean).join(', ')
+            : '';
+          if (full) {
             setAddress(full + (via.logradouro ? ', Nº ' : ''));
             setCepStatus('✓ Endereço preenchido! Informe o número abaixo.');
           } else {
-            setCepStatus('CEP não encontrado, digite o endereço abaixo.');
+            setCepStatus('CEP não encontrado no ViaCEP.');
+          }
+
+          // Consultar taxa, distância e se entrega no CEP (estilo iFood / 99Food)
+          const qRes = await fetch(`/api/${tenantSlug}/delivery-quote?cep=${digits}&bairro=${encodeURIComponent(via.bairro || '')}&address=${encodeURIComponent(full)}`);
+          if (qRes.ok) {
+            const qData = await qRes.json();
+            setDeliveryQuote(qData);
+            if (onQuoteDelivery) onQuoteDelivery(qData);
+          } else {
+            setDeliveryQuote(null);
           }
         } catch (e) {
           setCepStatus('');
+          setDeliveryQuote(null);
         }
       };
 
@@ -1117,6 +1149,10 @@
           return;
         }
         if (deliveryMode === 'DELIVERY') {
+          if (deliveryQuote && deliveryQuote.deliverable === false) {
+            alert(deliveryQuote.reason || 'Este endereço está fora da área de entrega desta loja.');
+            return;
+          }
           if (!address.trim()) {
             alert('Por favor, informe a rua e número para entrega.');
             return;
@@ -1132,8 +1168,11 @@
             name, 
             phone, 
             cep,
+            lat: deliveryQuote?.lat ?? null,
+            lng: deliveryQuote?.lng ?? null,
+            deliveryFee: (deliveryQuote && deliveryQuote.deliverable) ? deliveryQuote.fee : undefined,
             address: deliveryMode === 'PICKUP' ? 'Retirada no Balcão' : address, 
-            neighborhood: selectedZone ? selectedZone.name : 'Centro', 
+            neighborhood: selectedZone ? selectedZone.name : (deliveryQuote?.zoneName || 'Centro'), 
             paymentMethod,
             coupon_code: appliedCoupon ? appliedCoupon.code : null
           });
@@ -1261,6 +1300,23 @@
                     className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-red-500 font-mono" 
                   />
                   {cepStatus && <p className="text-[10px] text-emerald-600 font-semibold mt-1">{cepStatus}</p>}
+                  {deliveryQuote && !deliveryQuote.loading && (
+                    deliveryQuote.deliverable ? (
+                      <div className="mt-1.5 p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-[11px] text-emerald-800 flex items-center justify-between">
+                        <span className="font-bold">
+                          ✅ Entregamos no seu endereço! {deliveryQuote.distanceKm !== null ? `(${deliveryQuote.distanceKm.toFixed(1)} km)` : ''}
+                        </span>
+                        <span className="font-black text-emerald-700">
+                          Taxa: R$ {Number(deliveryQuote.fee).toFixed(2).replace('.', ',')} • {deliveryQuote.estimatedTime}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="mt-1.5 p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-[11px] text-rose-800">
+                        <p className="font-bold">❌ Não entregamos neste endereço</p>
+                        <p className="text-[10px] text-rose-700 mt-0.5">{deliveryQuote.reason} Escolha "Retirar no Balcão" acima ou altere o CEP.</p>
+                      </div>
+                    )
+                  )}
                 </div>
                 <input 
                   type="text" 
@@ -1453,16 +1509,18 @@
 
             <motion.button 
               whileTap={{ scale: 0.98 }}
-              disabled={isSubmitting || (deliveryMode === 'DELIVERY' && !isMinOrderMet)}
+              disabled={isSubmitting || (deliveryMode === 'DELIVERY' && (!isMinOrderMet || deliveryQuote?.deliverable === false))}
               onClick={handleValidateAndConfirm}
               className={`w-full mt-5 py-4 rounded-2xl font-black text-sm shadow-xl transition flex items-center justify-center gap-2 ${
-                isSubmitting || (deliveryMode === 'DELIVERY' && !isMinOrderMet)
+                isSubmitting || (deliveryMode === 'DELIVERY' && (!isMinOrderMet || deliveryQuote?.deliverable === false))
                   ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
                   : 'bg-green-600 text-white hover:bg-green-700 shadow-green-600/30'
               }`}
             >
               {isSubmitting ? (
                 <span>Enviando Pedido...</span>
+              ) : deliveryMode === 'DELIVERY' && deliveryQuote?.deliverable === false ? (
+                <span>Endereço fora da área de entrega</span>
               ) : deliveryMode === 'DELIVERY' && !isMinOrderMet ? (
                 <span>Mínimo de R$ {minOrderRequired.toFixed(2).replace('.', ',')} não atingido</span>
               ) : paymentMethod === 'PIX' ? (
