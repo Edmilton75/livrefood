@@ -2189,11 +2189,22 @@ const server = http.createServer(async (req, res) => {
 
       const total = Math.max(0, parseFloat((subtotal - discount + deliveryFee).toFixed(2)));
 
-      // Coordenadas simuladas realistas ao redor do restaurante para plotar no mapa
+      // Coordenadas reais pelo CEP/Endereço do cliente (fallback para proximidade da loja)
       const baseLat = tenant ? tenant.lat : -23.55052;
       const baseLng = tenant ? tenant.lng : -46.633308;
-      const orderLat = baseLat + (Math.random() - 0.5) * 0.02;
-      const orderLng = baseLng + (Math.random() - 0.5) * 0.02;
+      let orderLat = baseLat + (Math.random() - 0.5) * 0.015;
+      let orderLng = baseLng + (Math.random() - 0.5) * 0.015;
+
+      if (deliveryMode === 'DELIVERY' && (data.customer_cep || data.customer_address)) {
+        const custGeo = await geocodeAddressOrCep({
+          cep: data.customer_cep || '',
+          address: data.customer_address || ''
+        });
+        if (custGeo.lat !== null && custGeo.lng !== null) {
+          orderLat = custGeo.lat;
+          orderLng = custGeo.lng;
+        }
+      }
 
       // Geração do Pagamento Asaas PIX
       let paymentId = null;

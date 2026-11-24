@@ -65,6 +65,35 @@
       return url;
     }
 
+    function connectSharedSSE(onMessage) {
+      const bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('livrefood_sse') : null;
+      let closed = false;
+      let es = null;
+      if (bc) bc.onmessage = (ev) => { if (!closed && ev.data) onMessage(ev.data); };
+      const openDirect = () => {
+        if (closed) return;
+        es = new EventSource('/api/events');
+        es.onmessage = (ev) => {
+          if (closed) return;
+          try {
+            const parsed = JSON.parse(ev.data);
+            onMessage(parsed);
+            if (bc) bc.postMessage(parsed);
+          } catch (e) {}
+        };
+      };
+      if (navigator.locks && bc) {
+        navigator.locks.request('livrefood_sse_leader', () => new Promise((resolve) => {
+          if (closed) return resolve();
+          openDirect();
+          window.addEventListener('beforeunload', () => { if (es) es.close(); resolve(); }, { once: true });
+        })).catch(() => openDirect());
+      } else {
+        openDirect();
+      }
+      return () => { closed = true; if (es) es.close(); if (bc) bc.close(); };
+    }
+
     function App() {
       const tenantSlug = getTenantSlug();
       const [store, setStore] = useState(null);
@@ -143,11 +172,9 @@
           if (pending) setActiveOrder(pending);
         } catch (e) {}
 
-        // SSE Realtime
-        const evtSource = new EventSource(`/api/events?tenant=${tenantSlug}`);
-        evtSource.onmessage = (e) => {
+        // SSE Realtime Compartilhado (evita esgotar limite de 6 conexões do Chrome)
+        const disconnectSSE = connectSharedSSE((payload) => {
           try {
-            const payload = JSON.parse(e.data);
             if (payload.targetSlug && payload.targetSlug !== tenantSlug) return;
             
             if (payload.type === 'PRODUCT_UPDATED' || payload.type === 'PRODUCT_PAUSED_CHANGED') {
@@ -178,8 +205,8 @@
               updateOrderLive(payload.data.orderId, 'DELIVERED');
             }
           } catch (err) {}
-        };
-        return () => evtSource.close();
+        });
+        return () => disconnectSSE();
       }, [tenantSlug]);
 
       const loadProducts = () => {
@@ -278,9 +305,11 @@
           const res = await fetch(`/api/${tenantSlug}/orders`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined,
             body: JSON.stringify({
               customer_name: custData.name,
               customer_phone: custData.phone,
+              customer_cep: custData.cep || '',
               customer_address: deliveryMode === 'PICKUP' ? 'Retirada no Balcão' : custData.address,
               neighborhood: deliveryMode === 'PICKUP' ? 'Retirada' : (currentZone ? currentZone.name : (custData.neighborhood || 'Centro')),
               items: cart,
@@ -1001,8 +1030,37 @@
     }) {
       const [name, setName] = useState(() => customer?.name || '');
       const [phone, setPhone] = useState(() => customer?.phone || '');
+      const [cep, setCep] = useState('');
+      const [cepStatus, setCepStatus] = useState('');
       const [address, setAddress] = useState('');
       const [paymentMethod, setPaymentMethod] = useState('PIX');
+      const [isSubmitting, setIsSubmitting] = useState(false);
+
+      const handleCepChange = async (raw) => {
+        const digits = String(raw || '').replace(/\D/g, '').slice(0, 8);
+        const formatted = digits.length > 5 ? `${digits.slice(0, 5)}-${digits.slice(5)}` : digits;
+        setCep(formatted);
+        if (digits.length !== 8) {
+          setCepStatus('');
+          return;
+        }
+        setCepStatus('Buscando CEP...');
+        try {
+          const res = await fetch(`https://viacep.com.br/ws/${digits}/json/`, {
+            signal: AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined
+          });
+          const via = await res.json();
+          if (!via.erro) {
+            const full = [via.logradouro, via.bairro, `${via.localidade} - ${via.uf}`].filter(Boolean).join(', ');
+            setAddress(full + (via.logradouro ? ', Nº ' : ''));
+            setCepStatus('✓ Endereço preenchido! Informe o número abaixo.');
+          } else {
+            setCepStatus('CEP não encontrado, digite o endereço abaixo.');
+          }
+        } catch (e) {
+          setCepStatus('');
+        }
+      };
 
       // Cupom de Desconto
       const [couponInput, setCouponInput] = useState('');
@@ -1044,7 +1102,8 @@
 
       const finalTotal = Math.max(0, total - couponDiscount);
 
-      const handleValidateAndConfirm = () => {
+      const handleValidateAndConfirm = async () => {
+        if (isSubmitting) return;
         if (storeStatus && storeStatus.is_open === false) {
           alert('Esta loja está fechada no momento e não está aceitando novos pedidos.');
           return;
@@ -1067,14 +1126,20 @@
             return;
           }
         }
-        onConfirm({ 
-          name, 
-          phone, 
-          address: deliveryMode === 'PICKUP' ? 'Retirada no Balcão' : address, 
-          neighborhood: selectedZone ? selectedZone.name : 'Centro', 
-          paymentMethod,
-          coupon_code: appliedCoupon ? appliedCoupon.code : null
-        });
+        setIsSubmitting(true);
+        try {
+          await onConfirm({ 
+            name, 
+            phone, 
+            cep,
+            address: deliveryMode === 'PICKUP' ? 'Retirada no Balcão' : address, 
+            neighborhood: selectedZone ? selectedZone.name : 'Centro', 
+            paymentMethod,
+            coupon_code: appliedCoupon ? appliedCoupon.code : null
+          });
+        } finally {
+          setIsSubmitting(false);
+        }
       };
 
       return (
@@ -1186,6 +1251,17 @@
                   placeholder="WhatsApp (ex: 11987654321) *" 
                   className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-red-500" 
                 />
+                <div>
+                  <input 
+                    type="text" 
+                    maxLength={9}
+                    value={cep} 
+                    onChange={e => handleCepChange(e.target.value)} 
+                    placeholder="CEP (preenche endereço e mapa automático)" 
+                    className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-red-500 font-mono" 
+                  />
+                  {cepStatus && <p className="text-[10px] text-emerald-600 font-semibold mt-1">{cepStatus}</p>}
+                </div>
                 <input 
                   type="text" 
                   value={address} 
@@ -1377,15 +1453,17 @@
 
             <motion.button 
               whileTap={{ scale: 0.98 }}
-              disabled={deliveryMode === 'DELIVERY' && !isMinOrderMet}
+              disabled={isSubmitting || (deliveryMode === 'DELIVERY' && !isMinOrderMet)}
               onClick={handleValidateAndConfirm}
               className={`w-full mt-5 py-4 rounded-2xl font-black text-sm shadow-xl transition flex items-center justify-center gap-2 ${
-                deliveryMode === 'DELIVERY' && !isMinOrderMet
+                isSubmitting || (deliveryMode === 'DELIVERY' && !isMinOrderMet)
                   ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
                   : 'bg-green-600 text-white hover:bg-green-700 shadow-green-600/30'
               }`}
             >
-              {deliveryMode === 'DELIVERY' && !isMinOrderMet ? (
+              {isSubmitting ? (
+                <span>Enviando Pedido...</span>
+              ) : deliveryMode === 'DELIVERY' && !isMinOrderMet ? (
                 <span>Mínimo de R$ {minOrderRequired.toFixed(2).replace('.', ',')} não atingido</span>
               ) : paymentMethod === 'PIX' ? (
                 'Gerar PIX e Concluir Pedido'

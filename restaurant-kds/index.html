@@ -106,6 +106,35 @@
       return params.get('tenant') || 'bella-italia';
     }
 
+    function connectSharedSSE(onMessage) {
+      const bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('livrefood_sse') : null;
+      let closed = false;
+      let es = null;
+      if (bc) bc.onmessage = (ev) => { if (!closed && ev.data) onMessage(ev.data); };
+      const openDirect = () => {
+        if (closed) return;
+        es = new EventSource('/api/events');
+        es.onmessage = (ev) => {
+          if (closed) return;
+          try {
+            const parsed = JSON.parse(ev.data);
+            onMessage(parsed);
+            if (bc) bc.postMessage(parsed);
+          } catch (e) {}
+        };
+      };
+      if (navigator.locks && bc) {
+        navigator.locks.request('livrefood_sse_leader', () => new Promise((resolve) => {
+          if (closed) return resolve();
+          openDirect();
+          window.addEventListener('beforeunload', () => { if (es) es.close(); resolve(); }, { once: true });
+        })).catch(() => openDirect());
+      } else {
+        openDirect();
+      }
+      return () => { closed = true; if (es) es.close(); if (bc) bc.close(); };
+    }
+
     // Gerador de Áudio Web (Campainha Alta e Contínua para Pedidos Novos)
     class KitchenBuzzer {
       constructor() {
@@ -450,11 +479,10 @@
       useEffect(() => {
         loadInitialData();
 
-        // Conectar SSE para atualizações em tempo real
-        const sse = new EventSource('/api/events');
-        sse.onmessage = (event) => {
+        // Conectar SSE compartilhado para atualizações em tempo real
+        const disconnectSSE = connectSharedSSE((payload) => {
           try {
-            const { type, data, targetSlug } = JSON.parse(event.data);
+            const { type, data, targetSlug } = payload;
             if (targetSlug && targetSlug !== tenantSlug) return;
 
             if (type === 'PRODUCT_UPDATED' || type === 'PRODUCT_PAUSED_CHANGED') {
@@ -492,9 +520,9 @@
           } catch (e) {
             console.error("Erro ao processar evento SSE:", e);
           }
-        };
+        });
 
-        return () => sse.close();
+        return () => disconnectSSE();
       }, [tenantSlug]);
 
       // Gerenciar alarme sonoro para pedidos novos

@@ -45,6 +45,35 @@
       AnimatePresence: ({ children }) => children
     };
 
+    function connectSharedSSE(onMessage) {
+      const bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('livrefood_sse') : null;
+      let closed = false;
+      let es = null;
+      if (bc) bc.onmessage = (ev) => { if (!closed && ev.data) onMessage(ev.data); };
+      const openDirect = () => {
+        if (closed) return;
+        es = new EventSource('/api/events');
+        es.onmessage = (ev) => {
+          if (closed) return;
+          try {
+            const parsed = JSON.parse(ev.data);
+            onMessage(parsed);
+            if (bc) bc.postMessage(parsed);
+          } catch (e) {}
+        };
+      };
+      if (navigator.locks && bc) {
+        navigator.locks.request('livrefood_sse_leader', () => new Promise((resolve) => {
+          if (closed) return resolve();
+          openDirect();
+          window.addEventListener('beforeunload', () => { if (es) es.close(); resolve(); }, { once: true });
+        })).catch(() => openDirect());
+      } else {
+        openDirect();
+      }
+      return () => { closed = true; if (es) es.close(); if (bc) bc.close(); };
+    }
+
     function App() {
       const [activeTab, setActiveTab] = useState('stores'); // 'stores' | 'reports'
       const [statusFilter, setStatusFilter] = useState('ALL'); // 'ALL' | 'ACTIVE' | 'TRIAL' | 'SUSPENDED'
@@ -105,16 +134,15 @@
       useEffect(() => {
         loadTenants();
 
-        const sse = new EventSource('/api/events');
-        sse.onmessage = (event) => {
+        const disconnectSSE = connectSharedSSE((payload) => {
           try {
-            const { type } = JSON.parse(event.data);
-            if (type === 'TENANT_CREATED' || type === 'TENANT_STATUS_CHANGED' || type === 'ORDER_CREATED') {
+            const { type } = payload;
+            if (type === 'TENANT_CREATED' || type === 'TENANT_STATUS_CHANGED' || type === 'ORDER_CREATED' || type === 'TENANT_UPDATED' || type === 'TENANT_DELETED') {
               loadTenants();
             }
           } catch (e) {}
-        };
-        return () => sse.close();
+        });
+        return () => disconnectSSE();
       }, []);
 
       const handleNameChange = (name) => {

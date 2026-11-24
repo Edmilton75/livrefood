@@ -57,6 +57,35 @@
       return params.get('tenant') || 'bella-italia';
     }
 
+    function connectSharedSSE(onMessage) {
+      const bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('livrefood_sse') : null;
+      let closed = false;
+      let es = null;
+      if (bc) bc.onmessage = (ev) => { if (!closed && ev.data) onMessage(ev.data); };
+      const openDirect = () => {
+        if (closed) return;
+        es = new EventSource('/api/events');
+        es.onmessage = (ev) => {
+          if (closed) return;
+          try {
+            const parsed = JSON.parse(ev.data);
+            onMessage(parsed);
+            if (bc) bc.postMessage(parsed);
+          } catch (e) {}
+        };
+      };
+      if (navigator.locks && bc) {
+        navigator.locks.request('livrefood_sse_leader', () => new Promise((resolve) => {
+          if (closed) return resolve();
+          openDirect();
+          window.addEventListener('beforeunload', () => { if (es) es.close(); resolve(); }, { once: true });
+        })).catch(() => openDirect());
+      } else {
+        openDirect();
+      }
+      return () => { closed = true; if (es) es.close(); if (bc) bc.close(); };
+    }
+
     function App() {
       const tenantSlug = getTenantSlug();
       const [store, setStore] = useState(null);
@@ -163,10 +192,9 @@
       useEffect(() => {
         loadData();
 
-        const sse = new EventSource('/api/events');
-        sse.onmessage = (event) => {
+        const disconnectSSE = connectSharedSSE((payload) => {
           try {
-            const { type, data, targetSlug } = JSON.parse(event.data);
+            const { type, data, targetSlug } = payload;
             if (targetSlug && targetSlug !== tenantSlug) return;
             if (type === 'ROUTE_DISPATCHED') {
               loadData();
@@ -179,8 +207,8 @@
               loadData();
             }
           } catch (e) {}
-        };
-        return () => sse.close();
+        });
+        return () => disconnectSSE();
       }, [tenantSlug]);
 
       // Manter a tela do celular sempre acesa (Wake Lock) durante rotas ativas
