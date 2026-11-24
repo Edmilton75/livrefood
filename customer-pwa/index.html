@@ -12,7 +12,7 @@
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
 
     <!-- Leaflet CSS & JS para Rastreamento em Tempo Real do Motoboy no Mapa -->
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
@@ -34,6 +34,7 @@
     }
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    .cv-auto-item { content-visibility: auto; contain-intrinsic-size: 112px; }
   </style>
 </head>
 <body class="bg-gray-100 text-gray-900 pb-36">
@@ -53,6 +54,15 @@
       if (parts[0] === 'loja' && parts[1]) return parts[1];
       const params = new URLSearchParams(window.location.search);
       return params.get('tenant') || 'bella-italia';
+    }
+
+    function optimizeImageUrl(url, width = 400) {
+      if (!url) return url;
+      if (url.includes('images.unsplash.com') && !url.includes('fm=')) {
+        const sep = url.includes('?') ? '&' : '?';
+        return `${url}${sep}auto=format&fm=webp&w=${width}&q=75`;
+      }
+      return url;
     }
 
     function App() {
@@ -318,7 +328,8 @@
           {/* Header com Banner e Logo */}
           <div className="relative">
             <div className="h-44 w-full bg-gray-800 overflow-hidden relative">
-              <img src={store?.banner_url || "https://images.unsplash.com/photo-1513104890138-7c749659a591?w=800&q=80"} 
+              <img src={optimizeImageUrl(store?.banner_url || "https://images.unsplash.com/photo-1513104890138-7c749659a591?w=800&q=75", 800)} 
+                   width="800" height="176" fetchpriority="high" decoding="sync"
                    className="w-full h-full object-cover opacity-80" alt="Banner" />
               <div className="w-full h-full bg-gradient-to-b from-black/40 via-black/20 to-black/70"></div>
             </div>
@@ -331,7 +342,8 @@
                   transition={{ type: 'spring', damping: 15 }}
                   className="w-20 h-20 rounded-2xl bg-white p-1 shadow-xl border-2 border-white overflow-hidden flex-shrink-0"
                 >
-                  <img src={store?.logo_url || "https://images.unsplash.com/photo-1590846406792-0adc7f938f1d?w=200&q=80"} 
+                  <img src={optimizeImageUrl(store?.logo_url || "https://images.unsplash.com/photo-1590846406792-0adc7f938f1d?w=200&q=75", 200)} 
+                       width="80" height="80" fetchpriority="high"
                        className="w-full h-full object-cover rounded-xl" alt="Logo" />
                 </motion.div>
                 <div>
@@ -464,7 +476,7 @@
                 onClick={() => {
                   if (!product.is_paused) setActiveProductModal(product);
                 }}
-                className={`bg-white rounded-2xl p-3.5 border shadow-sm flex gap-3 relative transition ${
+                className={`cv-auto-item bg-white rounded-2xl p-3.5 border shadow-sm flex gap-3 relative transition ${
                   product.is_paused 
                     ? 'opacity-60 border-gray-200 cursor-not-allowed' 
                     : 'border-gray-100 hover:shadow-md cursor-pointer'
@@ -488,7 +500,8 @@
                 </div>
 
                 <div className="w-24 h-24 rounded-2xl bg-gray-100 flex-shrink-0 overflow-hidden relative border border-gray-100 shadow-inner">
-                  <img src={product.image_url || "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80"} 
+                  <img src={optimizeImageUrl(product.image_url || "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=320&q=75", 320)} 
+                       loading="lazy" decoding="async" width="96" height="96"
                        className="w-full h-full object-cover" alt={product.name} />
                 </div>
               </motion.div>
