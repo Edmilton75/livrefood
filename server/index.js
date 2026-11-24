@@ -268,6 +268,22 @@ db.exec(`
 // Migração: coluna is_open para tenants (controle manual + automático)
 try { db.exec('ALTER TABLE tenants ADD COLUMN is_open INTEGER DEFAULT 1;'); } catch (e) {}
 
+// Índices compostos de performance para eliminar SCAN e TEMP B-TREE nas consultas multi-tenant
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_orders_tenant_created ON orders(tenant_slug, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_orders_tenant_driver_status ON orders(tenant_slug, driver_id, status);
+  CREATE INDEX IF NOT EXISTS idx_orders_tenant_table ON orders(tenant_slug, table_number, status, payment_status);
+  CREATE INDEX IF NOT EXISTS idx_orders_payment_id ON orders(payment_id);
+  CREATE INDEX IF NOT EXISTS idx_products_tenant_cat ON products(tenant_slug, category, name);
+  CREATE INDEX IF NOT EXISTS idx_delivery_zones_tenant_fee ON delivery_zones(tenant_slug, fee);
+  CREATE INDEX IF NOT EXISTS idx_dining_tables_tenant_num ON dining_tables(tenant_slug, table_number);
+  CREATE INDEX IF NOT EXISTS idx_drivers_tenant ON drivers(tenant_slug, name);
+  CREATE INDEX IF NOT EXISTS idx_coupons_tenant_code ON coupons(tenant_slug, code);
+  CREATE INDEX IF NOT EXISTS idx_store_users_tenant_pin ON store_users(tenant_slug, pin);
+  CREATE INDEX IF NOT EXISTS idx_cash_shifts_tenant_status ON cash_shifts(tenant_slug, status, opened_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_cash_movements_shift ON cash_movements(shift_id, created_at);
+`);
+
 // Popular Zonas Iniciais de Demonstração se vazio
 const countZones = db.prepare('SELECT COUNT(*) as count FROM delivery_zones').get().count;
 if (countZones === 0) {
