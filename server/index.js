@@ -1400,7 +1400,13 @@ const server = http.createServer(async (req, res) => {
   // APIS DO SUPERADMIN
   // ==========================================
   if (pathname === '/api/tenants' && method === 'GET') {
-    const tenants = db.prepare('SELECT * FROM tenants ORDER BY created_at DESC').all();
+    const tenants = db.prepare(`
+      SELECT id, slug, name, phone, segment, plan_price, subscription_status,
+             logo_url, banner_url, address, created_at, lat, lng, trial_ends_at,
+             allow_pickup, is_open, plan_tier
+      FROM tenants
+      ORDER BY created_at DESC
+    `).all();
     const totalStores = tenants.length;
     const activeStores = tenants.filter(t => t.subscription_status === 'ACTIVE').length;
     const trialStores = tenants.filter(t => t.subscription_status === 'TRIAL').length;
@@ -1894,18 +1900,23 @@ const server = http.createServer(async (req, res) => {
 
   
 
-  // GET /api/:slug/settlement (Fechamento financeiro da noite por motoboy)
+  // GET /api/:slug/settlement (Fechamento financeiro da noite por motoboy - sem N+1)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/settlement$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
-    const drivers = db.prepare('SELECT * FROM drivers WHERE tenant_slug = ?').all(slug);
+    const rows = db.prepare(`
+      SELECT d.id, d.name, d.vehicle, d.phone, d.fee_per_delivery,
+             COUNT(o.id) as deliveries_count
+      FROM drivers d
+      LEFT JOIN orders o
+        ON o.tenant_slug = d.tenant_slug AND o.driver_id = d.id AND o.status = 'DELIVERED'
+      WHERE d.tenant_slug = ?
+      GROUP BY d.id
+      ORDER BY d.name ASC
+    `).all(slug);
 
-    const report = drivers.map(d => {
-      const deliveries = db.prepare(`
-        SELECT COUNT(*) as count FROM orders 
-        WHERE tenant_slug = ? AND driver_id = ? AND status = 'DELIVERED'
-      `).get(slug, d.id).count;
-
+    const report = rows.map(d => {
       const fee = d.fee_per_delivery || 6.00;
+      const deliveries = d.deliveries_count || 0;
       return {
         driverId: d.id,
         driverName: d.name,
@@ -2250,25 +2261,30 @@ const server = http.createServer(async (req, res) => {
         tables = db.prepare('SELECT * FROM dining_tables WHERE tenant_slug = ? ORDER BY table_number ASC').all(slug);
       }
 
-      // Para mesas ocupadas ou fechando conta, recalcular e anexar pedidos ativos
+      // Buscar todos os pedidos ativos de mesa de uma só vez (elimina N+1)
+      const occupiedTables = tables.filter(t => t.status !== 'AVAILABLE');
+      const ordersByTable = new Map();
+      if (occupiedTables.length > 0) {
+        const allActiveTableOrders = db.prepare(`
+          SELECT id, order_number, table_number, customer_name, items_json, subtotal, delivery_fee, total, payment_status, status, created_at
+          FROM orders
+          WHERE tenant_slug = ? AND table_number > 0 AND status != 'CANCELLED' AND payment_status != 'PAID'
+          ORDER BY created_at ASC
+        `).all(slug);
+        for (const o of allActiveTableOrders) {
+          let parsedItems = [];
+          try { parsedItems = JSON.parse(o.items_json); } catch (e) {}
+          const formatted = { ...o, items: parsedItems };
+          if (!ordersByTable.has(o.table_number)) ordersByTable.set(o.table_number, []);
+          ordersByTable.get(o.table_number).push(formatted);
+        }
+      }
+
       for (const t of tables) {
         if (t.status !== 'AVAILABLE') {
-          const activeOrders = db.prepare(`
-            SELECT id, order_number, customer_name, items_json, subtotal, delivery_fee, total, payment_status, status, created_at
-            FROM orders 
-            WHERE tenant_slug = ? AND table_number = ? AND status != 'CANCELLED' AND payment_status != 'PAID'
-            ORDER BY created_at ASC
-          `).all(slug, t.table_number);
-
-          t.orders = activeOrders.map(o => {
-            let parsedItems = [];
-            try { parsedItems = JSON.parse(o.items_json); } catch (e) {}
-            return { ...o, items: parsedItems };
-          });
-
-          // Recalcular total real somando todas as rodadas
-          const sumTotal = activeOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
-          t.total_amount = sumTotal;
+          const activeOrders = ordersByTable.get(t.table_number) || [];
+          t.orders = activeOrders;
+          t.total_amount = activeOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
         } else {
           t.orders = [];
           t.total_amount = 0.00;
@@ -3348,9 +3364,11 @@ const server = http.createServer(async (req, res) => {
         `).run(driver_id, index + 1, ordId);
       });
 
-      const dispatchedOrders = order_ids.map(id => ({
-        ...db.prepare('SELECT * FROM orders WHERE id = ?').get(id),
-        items: JSON.parse(db.prepare('SELECT items_json FROM orders WHERE id = ?').get(id).items_json || '[]')
+      const placeholders = order_ids.map(() => '?').join(',');
+      const fetchedOrders = db.prepare(`SELECT * FROM orders WHERE id IN (${placeholders})`).all(...order_ids);
+      const dispatchedOrders = fetchedOrders.map(o => ({
+        ...o,
+        items: JSON.parse(o.items_json || '[]')
       }));
 
       broadcastEvent('ROUTE_DISPATCHED', {
@@ -3359,9 +3377,9 @@ const server = http.createServer(async (req, res) => {
         stopCount: order_ids.length
       }, driver.tenant_slug);
 
-      // Disparar WhatsApp com PIN e dados do motoboy para cada cliente
+      // Disparar WhatsApp com PIN e dados do motoboy para cada cliente (1 única consulta de tenant)
+      const tenant = db.prepare('SELECT id, slug, name, phone, address FROM tenants WHERE slug = ?').get(driver.tenant_slug);
       dispatchedOrders.forEach(ord => {
-        const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(ord.tenant_slug);
         whatsapp.notifyOrderDispatched(tenant, ord, driver, `http://${req.headers.host}`).then(log => {
           broadcastEvent('WHATSAPP_SENT', log, ord.tenant_slug);
         }).catch(() => {});
