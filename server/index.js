@@ -1190,6 +1190,17 @@ const server = http.createServer(async (req, res) => {
       const geo = await geocodeAddressOrCep({ cep, address: addrParam });
       const zones = db.prepare('SELECT * FROM delivery_zones WHERE tenant_slug = ? AND is_active = 1 ORDER BY fee ASC').all(slug);
 
+      // B-03: CEP inválido ou não geocodificado → rejeitar com 422
+      if (geo.lat === null || geo.lng === null) {
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          deliverable: false,
+          reason: 'CEP não encontrado ou inválido. Verifique o CEP e tente novamente.',
+          cep
+        }));
+        return;
+      }
+
       let distanceKm = null;
       if (geo.lat !== null && geo.lng !== null && tenant.lat && tenant.lng) {
         distanceKm = Number(haversineKm(tenant.lat, tenant.lng, geo.lat, geo.lng).toFixed(2));
@@ -1897,6 +1908,19 @@ const server = http.createServer(async (req, res) => {
     const match = pathname.match(/^\/api\/([a-z0-9-]+)\/products$/);
     if (match) slug = match[1];
 
+    // B-04: Bloquear cardápio de lojas suspensas
+    const tenantCheck = db.prepare('SELECT subscription_status FROM tenants WHERE slug = ?').get(slug);
+    if (!tenantCheck) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Loja não encontrada.' }));
+      return;
+    }
+    if (tenantCheck.subscription_status === 'SUSPENDED') {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Esta loja está temporariamente indisponível.' }));
+      return;
+    }
+
     const products = db.prepare('SELECT * FROM products WHERE tenant_slug = ? ORDER BY category, name').all(slug);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(products));
@@ -2165,6 +2189,14 @@ const server = http.createServer(async (req, res) => {
     const match = pathname.match(/^\/api\/([a-z0-9-]+)\/orders$/);
     if (match) slug = match[1];
 
+    // B-05: Verificar se tenant existe
+    const tenantExists = db.prepare('SELECT id FROM tenants WHERE slug = ?').get(slug);
+    if (!tenantExists && slug !== 'bella-italia') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Loja não encontrada.' }));
+      return;
+    }
+
     const limitParam = parseInt(parsedUrl.searchParams.get('limit') || '100', 10);
     const limit = Math.min(Math.max(isNaN(limitParam) ? 100 : limitParam, 1), 200);
     const before = parsedUrl.searchParams.get('before');
@@ -2234,13 +2266,39 @@ const server = http.createServer(async (req, res) => {
       }
 
       const data = await parseJsonBody(req);
+
+      // B-01: Normalizar campo items — aceita tanto `items` (array) quanto `items_json` (string JSON)
+      if (!data.items && data.items_json) {
+        try {
+          data.items = typeof data.items_json === 'string'
+            ? JSON.parse(data.items_json)
+            : data.items_json;
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Campo items_json inválido. Envie um JSON array válido.' }));
+          return;
+        }
+      }
+
+      // Validação antecipada de campos obrigatórios
+      if (!Array.isArray(data.items) || data.items.length === 0) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'O pedido deve conter ao menos um item (campo items).' }));
+        return;
+      }
+      if (!data.customer_name || !data.customer_phone || !data.customer_address) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Campos obrigatórios: customer_name, customer_phone, customer_address.' }));
+        return;
+      }
+
       const orderId = 'ord_' + Date.now();
       const pinCode = Math.floor(1000 + Math.random() * 9000).toString();
       
       const lastOrder = db.prepare('SELECT MAX(order_number) as max_num FROM orders WHERE tenant_slug = ?').get(slug);
       const nextNum = (lastOrder && lastOrder.max_num) ? lastOrder.max_num + 1 : 1001;
 
-      const subtotal = data.items.reduce((acc, item) => acc + (item.price * item.qty), 0);
+      const subtotal = data.items.reduce((acc, item) => acc + (item.price * (item.quantity ?? item.qty ?? 1)), 0);
       const deliveryMode = data.delivery_mode || 'DELIVERY'; // 'DELIVERY' ou 'PICKUP'
       let deliveryFee = 0.00;
 
@@ -3604,15 +3662,34 @@ const server = http.createServer(async (req, res) => {
 
   
 
-  // PATCH /api/orders/:id/status
-  if (pathname.includes('/orders/') && pathname.endsWith('/status') && method === 'PATCH') {
+  // PATCH /api/orders/:id/status  OU  PATCH /api/:slug/orders/:id/status  (B-02)
+  if (pathname.includes('/orders/') && (pathname.endsWith('/status') || pathname.match(/\/orders\/[^/]+$/)) && method === 'PATCH') {
     const parts = pathname.split('/');
-    const orderId = parts[parts.indexOf('orders') + 1];
+    const ordersIdx = parts.indexOf('orders');
+    const orderId = ordersIdx !== -1 ? parts[ordersIdx + 1] : null;
+    if (!orderId) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'ID do pedido não informado.' }));
+      return;
+    }
     try {
-      const { status } = await parseJsonBody(req);
+      const body = await parseJsonBody(req);
+      const status = body.status;
+      if (!status) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Campo status é obrigatório.' }));
+        return;
+      }
       let normalizedStatus = status;
       if (status === 'IN_PREP') normalizedStatus = 'PREPARING';
       if (status === 'READY') normalizedStatus = 'READY_FOR_PICKUP';
+
+      const existing = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+      if (!existing) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Pedido não encontrado.' }));
+        return;
+      }
 
       db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(normalizedStatus, orderId);
       const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
