@@ -1,0 +1,42 @@
+# ========================================================
+# Configuração do Caddy Server para Produção (HTTPS Automático)
+# Plataforma Multi-Tenant Delivery SaaS
+# ========================================================
+
+{
+    # Email para registro de certificados Let's Encrypt / ZeroSSL
+    email {$LETSENCRYPT_EMAIL:admin@localhost}
+    # Desativa API administrativa externa para segurança
+    admin off
+}
+
+# Bloco do Domínio Principal e Subdomínios
+{$DOMAIN:localhost} {
+    # Compressão ativa para performance ultrarrápida
+    encode zstd gzip
+
+    # Cabeçalhos de Segurança Recomendados (OWASP)
+    header {
+        # Strict Transport Security (HSTS)
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        # Prevenção de MIME-sniffing
+        X-Content-Type-Options "nosniff"
+        # Permite iframes do mesmo domínio se necessário
+        X-Frame-Options "SAMEORIGIN"
+        # Proteção de Referrer
+        Referrer-Policy "strict-origin-when-cross-origin"
+        # Oculta assinatura do servidor
+        -Server
+    }
+
+    # Proxy Reverso para a aplicação Node.js
+    reverse_proxy app:3000 {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+
+        # Otimização para Server-Sent Events (SSE) e WebSockets em tempo real
+        flush_interval -1
+    }
+}

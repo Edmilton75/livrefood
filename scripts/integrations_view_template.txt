@@ -1,0 +1,508 @@
+    // =========================================================================
+    // COMPONENTE: HUB DE INTEGRAÇÕES PDV & OPEN API
+    // =========================================================================
+    function IntegrationsView({ tenantSlug, store, showToast }) {
+      const [apiKey, setApiKey] = useState('');
+      const [webhookUrl, setWebhookUrl] = useState('');
+      const [webhookEvents, setWebhookEvents] = useState('order.created,order.status_updated');
+      const [webhookSecret, setWebhookSecret] = useState('');
+      const [logs, setLogs] = useState([]);
+      const [isLoading, setIsLoading] = useState(true);
+      const [isSaving, setIsSaving] = useState(false);
+      const [isTesting, setIsTesting] = useState(false);
+      const [showKey, setShowKey] = useState(false);
+      const [copiedKey, setCopiedKey] = useState(false);
+      const [activeDocTab, setActiveDocTab] = useState('orders'); // 'orders' | 'status' | 'menu' | 'webhook'
+
+      const loadIntegrations = async () => {
+        try {
+          setIsLoading(true);
+          const res = await fetch(`/api/${tenantSlug}/integrations`);
+          const data = await res.json();
+          if (data) {
+            setApiKey(data.api_key || '');
+            setWebhookUrl(data.webhook_url || '');
+            setWebhookEvents(data.webhook_events || 'order.created,order.status_updated');
+            setWebhookSecret(data.webhook_secret || '');
+            setLogs(data.logs || []);
+          }
+        } catch (e) {
+          showToast('Erro ao carregar dados de integração.', 'error');
+        } finally {
+          setIsLoading(false);
+        }
+      };
+
+      useEffect(() => {
+        loadIntegrations();
+      }, [tenantSlug]);
+
+      const handleSaveWebhook = async () => {
+        try {
+          setIsSaving(true);
+          const res = await fetch(`/api/${tenantSlug}/integrations/webhook`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              webhook_url: webhookUrl.trim(),
+              webhook_events: webhookEvents
+            })
+          });
+          const data = await res.json();
+          if (data.success) {
+            showToast('✅ Webhook salvo com sucesso!', 'success');
+            loadIntegrations();
+          } else {
+            showToast(data.error || 'Erro ao salvar webhook.', 'error');
+          }
+        } catch (e) {
+          showToast('Erro de rede ao salvar.', 'error');
+        } finally {
+          setIsSaving(false);
+        }
+      };
+
+      const handleTestWebhook = async () => {
+        if (!webhookUrl.trim()) {
+          showToast('Informe uma URL de Webhook antes de testar.', 'error');
+          return;
+        }
+        try {
+          setIsTesting(true);
+          const res = await fetch(`/api/${tenantSlug}/integrations/webhook/test`, {
+            method: 'POST'
+          });
+          const data = await res.json();
+          if (data.success) {
+            showToast('🎉 Webhook recebido com sucesso (HTTP 200 OK)!', 'success');
+          } else {
+            showToast(`⚠️ Webhook falhou: HTTP ${data.log?.response_status || 'Erro de conexão'}`, 'error');
+          }
+          loadIntegrations();
+        } catch (e) {
+          showToast('Erro ao disparar teste de webhook.', 'error');
+        } finally {
+          setIsTesting(false);
+        }
+      };
+
+      const handleRegenerateKey = async () => {
+        if (!confirm('Atenção: Ao regerar a chave de API, qualquer integração ou PDV externo atualmente conectado precisará ser atualizado com a nova chave. Deseja continuar?')) {
+          return;
+        }
+        try {
+          const res = await fetch(`/api/${tenantSlug}/integrations/api-key/regenerate`, { method: 'POST' });
+          const data = await res.json();
+          if (data.success && data.api_key) {
+            setApiKey(data.api_key);
+            showToast('🔑 Nova chave de API gerada com sucesso!', 'success');
+          }
+        } catch (e) {
+          showToast('Erro ao regerar chave.', 'error');
+        }
+      };
+
+      const handleCopyKey = () => {
+        if (!apiKey) return;
+        try {
+          navigator.clipboard.writeText(apiKey);
+          setCopiedKey(true);
+          showToast('Chave de API copiada para a área de transferência!', 'success');
+          setTimeout(() => setCopiedKey(false), 2500);
+        } catch (e) {
+          showToast('Selecione e copie o texto manualmente.', 'info');
+        }
+      };
+
+      return (
+        <motion.div
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -10 }}
+          className="space-y-6 max-w-6xl mx-auto pb-12"
+        >
+          {/* CABEÇALHO */}
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-900 border border-slate-800 p-6 rounded-3xl shadow-xl">
+            <div className="flex items-center gap-4">
+              <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center text-white text-xl shadow-lg shadow-cyan-950/50">
+                <i className="fa-solid fa-plug"></i>
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-xl font-black text-white tracking-tight">Hub de Integrações PDV & Open API</h2>
+                  <span className="bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-[10px] font-extrabold px-2.5 py-0.5 rounded-full uppercase">
+                    API REST v1
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 mt-1">
+                  Conecte seu cardápio e pedidos aos softwares Saipos, Consumer, GrandChef, Colibri, Totvs ou automações de WhatsApp.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-bold text-slate-400 bg-slate-950 px-3 py-1.5 rounded-xl border border-slate-800 flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
+                <span>Servidor de API Ativo</span>
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            
+            {/* COLUNA ESQUERDA: CHAVE DE API & WEBHOOK CONFIG (7 COLUNAS) */}
+            <div className="lg:col-span-7 space-y-6">
+              
+              {/* CARD 1: CHAVE DE API */}
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2.5">
+                    <i className="fa-solid fa-key text-amber-400 text-base"></i>
+                    <h3 className="text-sm font-black text-white">Chave de Acesso (API Key)</h3>
+                  </div>
+                  <span className="text-[10px] font-bold text-slate-400 bg-slate-800 px-2 py-0.5 rounded-full">
+                    Ambiente de Produção
+                  </span>
+                </div>
+
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Esta chave autentica seu sistema de PDV externo ou integrador de pedidos. Envie-a no cabeçalho <code className="text-cyan-300 bg-slate-950 px-1 py-0.5 rounded font-mono">Authorization: Bearer &lt;chave&gt;</code> ou <code className="text-cyan-300 bg-slate-950 px-1 py-0.5 rounded font-mono">x-api-key: &lt;chave&gt;</code>.
+                </p>
+
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <input
+                      type={showKey ? 'text' : 'password'}
+                      readOnly
+                      value={apiKey || 'Carregando chave...'}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-emerald-400 font-mono tracking-wider focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowKey(!showKey)}
+                      className="absolute right-3 top-2.5 text-slate-500 hover:text-slate-300 text-xs transition"
+                      title={showKey ? 'Ocultar' : 'Revelar'}
+                    >
+                      <i className={`fa-solid ${showKey ? 'fa-eye-slash' : 'fa-eye'}`}></i>
+                    </button>
+                  </div>
+
+                  <button
+                    onClick={handleCopyKey}
+                    className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm"
+                  >
+                    <i className={`fa-solid ${copiedKey ? 'fa-check text-emerald-400' : 'fa-copy'}`}></i>
+                    <span>{copiedKey ? 'Copiado!' : 'Copiar'}</span>
+                  </button>
+
+                  <button
+                    onClick={handleRegenerateKey}
+                    className="p-2.5 bg-slate-800 hover:bg-red-950/40 text-slate-400 hover:text-red-400 rounded-xl text-xs transition border border-slate-700/60"
+                    title="Regerar nova chave de API"
+                  >
+                    <i className="fa-solid fa-arrows-rotate"></i>
+                  </button>
+                </div>
+              </div>
+
+              {/* CARD 2: WEBHOOK DE PEDIDOS */}
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2.5">
+                    <i className="fa-solid fa-tower-broadcast text-cyan-400 text-base"></i>
+                    <h3 className="text-sm font-black text-white">Webhook de Notificação em Tempo Real</h3>
+                  </div>
+                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                    webhookUrl ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-500'
+                  }`}>
+                    {webhookUrl ? 'Configurado' : 'Não Ativo'}
+                  </span>
+                </div>
+
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Toda vez que um cliente fizer um pedido ou o status mudar (em preparo, a caminho, entregue), nossa plataforma enviará uma requisição <code className="text-cyan-300 bg-slate-950 px-1 py-0.5 rounded font-mono">POST</code> instantânea com o JSON completo do pedido para o seu servidor ou PDV.
+                </p>
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-300 block mb-1">
+                      URL do Endpoint Webhook do seu Sistema
+                    </label>
+                    <input
+                      type="url"
+                      placeholder="https://seu-pdv.com.br/api/webhook/pedidos"
+                      value={webhookUrl}
+                      onChange={e => setWebhookUrl(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-slate-600 focus:outline-none focus:border-cyan-500 font-mono"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 text-xs">
+                    <div className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-800">
+                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+                        Chave Secreta de Assinatura
+                      </span>
+                      <span className="font-mono text-slate-300 text-[11px] truncate block select-all">
+                        {webhookSecret || 'whsec_auto'}
+                      </span>
+                      <span className="text-[9px] text-slate-500 mt-0.5 block">Cabeçalho: X-Delivery-Signature</span>
+                    </div>
+
+                    <div className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-800">
+                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+                        Eventos Disparados
+                      </span>
+                      <span className="font-mono text-emerald-400 text-[11px] block">
+                        order.created, order.status_updated
+                      </span>
+                      <span className="text-[9px] text-slate-500 mt-0.5 block">Payload JSON completo</span>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 flex items-center justify-between gap-3">
+                    <button
+                      onClick={handleTestWebhook}
+                      disabled={isTesting || !webhookUrl}
+                      className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-bold transition flex items-center gap-2 border border-slate-700/80 disabled:opacity-50"
+                    >
+                      <i className={`fa-solid ${isTesting ? 'fa-spinner animate-spin' : 'fa-paper-plane text-cyan-400'}`}></i>
+                      <span>{isTesting ? 'Disparando...' : 'Testar Webhook Agora'}</span>
+                    </button>
+
+                    <button
+                      onClick={handleSaveWebhook}
+                      disabled={isSaving}
+                      className="px-5 py-2 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white rounded-xl text-xs font-black transition flex items-center gap-2 shadow-lg shadow-cyan-950/50 disabled:opacity-50"
+                    >
+                      <i className={`fa-solid ${isSaving ? 'fa-spinner animate-spin' : 'fa-floppy-disk'}`}></i>
+                      <span>{isSaving ? 'Salvando...' : 'Salvar Configurações'}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* CARD 3: LOGS RECENTES DE WEBHOOK */}
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <i className="fa-solid fa-list-check text-slate-400 text-sm"></i>
+                    <h3 className="text-sm font-black text-white">Últimos Disparos de Webhook (Auditoria)</h3>
+                  </div>
+                  <button
+                    onClick={loadIntegrations}
+                    className="text-xs text-slate-400 hover:text-white transition"
+                    title="Atualizar Logs"
+                  >
+                    <i className="fa-solid fa-rotate-right"></i>
+                  </button>
+                </div>
+
+                <div className="overflow-x-auto">
+                  {logs.length === 0 ? (
+                    <div className="text-center py-6 text-slate-500 text-xs">
+                      Nenhum webhook disparado recentemente. Clique em "Testar Webhook Agora" acima para simular.
+                    </div>
+                  ) : (
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-800 text-slate-400 text-[10px] uppercase font-bold">
+                          <th className="pb-2">Horário</th>
+                          <th className="pb-2">Evento</th>
+                          <th className="pb-2">Status</th>
+                          <th className="pb-2 text-right">Resposta</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/60 font-mono">
+                        {logs.slice(0, 5).map(l => (
+                          <tr key={l.id} className="hover:bg-slate-800/30">
+                            <td className="py-2.5 text-slate-400 whitespace-nowrap">
+                              {new Date(l.sent_at).toLocaleTimeString('pt-BR')}
+                            </td>
+                            <td className="py-2.5 font-bold text-cyan-300">
+                              {l.event}
+                            </td>
+                            <td className="py-2.5">
+                              {l.response_status ? (
+                                <span className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                                  l.response_status >= 200 && l.response_status < 300 
+                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' 
+                                    : 'bg-red-500/20 text-red-300 border border-red-500/30'
+                                }`}>
+                                  {l.response_status} {l.response_status === 200 ? 'OK' : 'ERRO'}
+                                </span>
+                              ) : (
+                                <span className="text-red-400 text-[10px] font-bold">Falha Conexão</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 text-right text-slate-400 truncate max-w-xs text-[10px]">
+                              {l.error_message || l.response_body || 'Sem resposta'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+
+            </div>
+
+            {/* COLUNA DIREITA: DOCUMENTAÇÃO & EXEMPLOS DE INTEGRAÇÃO (5 COLUNAS) */}
+            <div className="lg:col-span-5 space-y-6">
+              
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-4">
+                <div className="flex items-center gap-2">
+                  <i className="fa-solid fa-code text-cyan-400 text-base"></i>
+                  <h3 className="text-sm font-black text-white">Guia da Open API v1</h3>
+                </div>
+
+                {/* Tabs de Documentação */}
+                <div className="flex bg-slate-950 p-1 rounded-xl border border-slate-800 text-[11px] font-bold">
+                  {[
+                    { id: 'orders', label: '1. Pedidos' },
+                    { id: 'status', label: '2. Status' },
+                    { id: 'menu', label: '3. Cardápio' },
+                    { id: 'webhook', label: '4. Webhook' }
+                  ].map(tab => (
+                    <button
+                      key={tab.id}
+                      onClick={() => setActiveDocTab(tab.id)}
+                      className={`flex-1 py-1.5 rounded-lg transition ${
+                        activeDocTab === tab.id 
+                          ? 'bg-cyan-600 text-white shadow-sm' 
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* CONTEÚDO DAS TABS DE DOCUMENTAÇÃO */}
+                {activeDocTab === 'orders' && (
+                  <div className="space-y-3 text-xs">
+                    <p className="text-slate-300 leading-relaxed">
+                      Recupera a lista de pedidos recentes para importar no PDV da loja ou disparar impressões em série.
+                    </p>
+                    <div className="bg-slate-950 p-3 rounded-2xl border border-slate-800 font-mono text-[11px] text-slate-300 space-y-1">
+                      <span className="text-emerald-400 font-black">GET</span> /api/v1/store/orders?limit=20
+                      <p className="text-slate-500">Authorization: Bearer {apiKey ? apiKey.slice(0, 14) + '...' : 'sk_live_...'}</p>
+                    </div>
+                    <div className="bg-slate-950/80 p-3 rounded-2xl border border-slate-800/80 font-mono text-[10px] text-slate-400 max-h-48 overflow-y-auto">
+                      <pre>{`// Exemplo de Resposta JSON:
+{
+  "success": true,
+  "count": 1,
+  "orders": [
+    {
+      "order_number": 1030,
+      "customer_name": "Roberta Martins",
+      "customer_phone": "(11) 98888-7777",
+      "customer_address": "Rua Oscar Freire, 950",
+      "total": 68.90,
+      "payment_method": "DINHEIRO",
+      "status": "PREPARING",
+      "items": [
+        { "name": "Pizza Calabresa", "qty": 1, "price": 49.90 }
+      ]
+    }
+  ]
+}`}</pre>
+                    </div>
+                  </div>
+                )}
+
+                {activeDocTab === 'status' && (
+                  <div className="space-y-3 text-xs">
+                    <p className="text-slate-300 leading-relaxed">
+                      Atualiza o status de um pedido no KDS e no rastreamento do cliente a partir do seu PDV externo.
+                    </p>
+                    <div className="bg-slate-950 p-3 rounded-2xl border border-slate-800 font-mono text-[11px] text-slate-300 space-y-1">
+                      <span className="text-amber-400 font-black">PATCH</span> /api/v1/store/orders/1030/status
+                      <p className="text-slate-500">Authorization: Bearer {apiKey ? apiKey.slice(0, 14) + '...' : 'sk_live_...'}</p>
+                    </div>
+                    <div className="bg-slate-950/80 p-3 rounded-2xl border border-slate-800/80 font-mono text-[10px] text-slate-400">
+                      <pre>{`// Payload enviado pelo PDV:
+{
+  "status": "READY" 
+  // Opções: CONFIRMED, PREPARING, 
+  // READY, IN_TRANSIT, DELIVERED
+}`}</pre>
+                    </div>
+                  </div>
+                )}
+
+                {activeDocTab === 'menu' && (
+                  <div className="space-y-3 text-xs">
+                    <p className="text-slate-300 leading-relaxed">
+                      Sincroniza o cardápio, produtos, adicionais e preços ou pausa itens esgotados diretamente pelo PDV.
+                    </p>
+                    <div className="bg-slate-950 p-3 rounded-2xl border border-slate-800 font-mono text-[11px] text-slate-300 space-y-1">
+                      <span className="text-emerald-400 font-black">GET</span> /api/v1/store/menu
+                      <p className="text-slate-500">x-api-key: {apiKey ? apiKey.slice(0, 14) + '...' : 'sk_live_...'}</p>
+                    </div>
+                    <div className="bg-slate-950/80 p-3 rounded-2xl border border-slate-800/80 font-mono text-[10px] text-slate-400">
+                      <pre>{`// Pausar Produto via PDV:
+PATCH /api/v1/store/menu/p1/toggle-pause
+{
+  "is_paused": 1 // 1=Pausa, 0=Ativa
+}`}</pre>
+                    </div>
+                  </div>
+                )}
+
+                {activeDocTab === 'webhook' && (
+                  <div className="space-y-3 text-xs">
+                    <p className="text-slate-300 leading-relaxed">
+                      Estrutura do pacote JSON enviado pela nossa plataforma quando um novo pedido entra no sistema:
+                    </p>
+                    <div className="bg-slate-950/80 p-3 rounded-2xl border border-slate-800/80 font-mono text-[10px] text-slate-400 max-h-56 overflow-y-auto">
+                      <pre>{`// Pacote POST disparado no seu Webhook:
+{
+  "event": "order.created",
+  "timestamp": "2026-11-23T20:23:06.429Z",
+  "tenant": {
+    "slug": "bella-italia",
+    "name": "Pizzaria Bella Itália"
+  },
+  "data": {
+    "id": "ord_1031",
+    "order_number": 1031,
+    "customer_name": "João Silva",
+    "customer_phone": "(11) 99999-8888",
+    "total": 95.00,
+    "payment_method": "PIX",
+    "status": "PREPARING",
+    "pin_code": "4392",
+    "items": [
+      { "name": "Pizza Quatro Queijos", "qty": 1, "price": 54.90 }
+    ]
+  }
+}`}</pre>
+                    </div>
+                  </div>
+                )}
+
+              </div>
+
+              {/* CARD DE COMPATIBILIDADE DE SOFTWARES */}
+              <div className="bg-slate-900/60 border border-slate-800/80 rounded-3xl p-5 space-y-3">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block">
+                  Softwares Compatíveis via Webhook & API
+                </span>
+                <div className="flex flex-wrap gap-2 text-xs">
+                  {['Saipos', 'Consumer', 'GrandChef', 'Colibri', 'Totvs Chef', 'Mister Menu', 'Hubster', 'Anota AI', 'Bot de WhatsApp'].map(s => (
+                    <span key={s} className="bg-slate-950 border border-slate-800 text-slate-300 px-2.5 py-1 rounded-xl font-medium">
+                      ✓ {s}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+            </div>
+
+          </div>
+
+        </motion.div>
+      );
+    }

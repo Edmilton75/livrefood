@@ -1,0 +1,26 @@
+# Dependências e caches
+node_modules/
+.npm
+*.log
+
+# Bancos de dados locais (dados sensíveis/de teste não devem ir pro git)
+server/delivery.db*
+data/
+backups/
+delivery.db
+
+# Ambientes locais
+.env
+.env.local
+.env.production
+!.env.example
+
+# IDEs e SO
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Temporários
+scratch/
+tests/

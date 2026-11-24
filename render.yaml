@@ -1,0 +1,24 @@
+# ========================================================
+# Configuração Automatizada do Render (Blueprint render.yaml)
+# ========================================================
+
+services:
+  - type: web
+    name: delivery-saas
+    runtime: node
+    plan: free
+    region: oregon # ou frankfurt
+    buildCommand: "" # Não requer build pesado pois usa Node nativo
+    startCommand: node server/index.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000 # Porta padrão do Render
+      - key: SUPERADMIN_EMAIL
+        value: admin@delivery.com.br
+      - key: SUPERADMIN_PASSWORD
+        generateValue: true
+      - key: ASAAS_ENV
+        value: SANDBOX

@@ -1,0 +1,3386 @@
+const http = require('node:http');
+const crypto = require('node:crypto');
+
+function hashPassword(password) {
+  return crypto.createHash('sha256').update(String(password) + '_delivery_saas_salt').digest('hex');
+}
+
+function verifyPassword(password, storedHash) {
+  if (!storedHash) return String(password) === '123456';
+  return hashPassword(password) === storedHash;
+}
+
+// Map de sessões ativas
+const activeSessions = new Map();
+const customerOtpStore = new Map(); // phone -> { code, name, expiresAt }
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const asaas = require('./asaas');
+const whatsapp = require('./whatsapp');
+
+const PORT = process.env.PORT || 3000;
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'delivery.db');
+
+// Garantir que o diretório do banco de dados exista (necessário para volumes persistentes Docker /data)
+const dbDir = path.dirname(DB_PATH);
+if (!fs.existsSync(dbDir)) {
+  fs.mkdirSync(dbDir, { recursive: true });
+}
+
+// 1. Inicializar Banco de Dados SQLite Multi-Tenant
+const db = new DatabaseSync(DB_PATH);
+
+// Configurações de Produção: WAL (Write-Ahead Logging) para alta concorrência sem bloqueios
+try {
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+} catch (e) {
+  console.warn('Aviso PRAGMA SQLite:', e.message);
+}
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS tenants (
+    id TEXT PRIMARY KEY,
+    slug TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    segment TEXT DEFAULT 'Pizzaria',
+    plan_price REAL DEFAULT 169.00,
+    subscription_status TEXT DEFAULT 'ACTIVE',
+    logo_url TEXT,
+    banner_url TEXT,
+    address TEXT,
+    lat REAL DEFAULT -23.55052,
+    lng REAL DEFAULT -46.633308,
+    asaas_api_key TEXT,
+    asaas_wallet_id TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS products (
+    id TEXT PRIMARY KEY,
+    tenant_slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    price REAL NOT NULL,
+    category TEXT NOT NULL,
+    image_url TEXT,
+    is_paused INTEGER DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS drivers (
+    id TEXT PRIMARY KEY,
+    tenant_slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    phone TEXT,
+    vehicle TEXT,
+    fee_per_delivery REAL DEFAULT 6.00,
+    status TEXT DEFAULT 'AVAILABLE',
+    lat REAL DEFAULT -23.55052,
+    lng REAL DEFAULT -46.633308
+  );
+
+  CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY,
+    tenant_slug TEXT NOT NULL,
+    order_number INTEGER,
+    customer_name TEXT NOT NULL,
+    customer_phone TEXT NOT NULL,
+    customer_address TEXT NOT NULL,
+    neighborhood TEXT NOT NULL,
+    items_json TEXT NOT NULL,
+    subtotal REAL NOT NULL,
+    delivery_fee REAL NOT NULL,
+    total REAL NOT NULL,
+    payment_method TEXT NOT NULL,
+    payment_status TEXT NOT NULL,
+    status TEXT NOT NULL,
+    pin_code TEXT NOT NULL,
+    driver_id TEXT,
+    route_stop INTEGER DEFAULT 0,
+    lat REAL,
+    lng REAL,
+    payment_id TEXT,
+    pix_payload TEXT,
+    pix_qrcode_url TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(driver_id) REFERENCES drivers(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS delivery_zones (
+    id TEXT PRIMARY KEY,
+    tenant_slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    fee REAL NOT NULL DEFAULT 5.00,
+    min_order REAL NOT NULL DEFAULT 20.00,
+    estimated_time TEXT DEFAULT '30-45 min',
+    is_active INTEGER DEFAULT 1,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(tenant_slug) REFERENCES tenants(slug)
+  );
+`);
+
+// Garantir colunas novas com migrações seguras
+try { db.exec('ALTER TABLE tenants ADD COLUMN lat REAL DEFAULT -23.55052;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN lng REAL DEFAULT -46.633308;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN asaas_api_key TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN asaas_wallet_id TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN trial_ends_at TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN email TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN password_hash TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN allow_pickup INTEGER DEFAULT 1;'); } catch (e) {}
+try { db.exec('ALTER TABLE drivers ADD COLUMN fee_per_delivery REAL DEFAULT 6.00;'); } catch (e) {}
+try { db.exec('ALTER TABLE drivers ADD COLUMN lat REAL DEFAULT -23.55052;'); } catch (e) {}
+try { db.exec('ALTER TABLE drivers ADD COLUMN lng REAL DEFAULT -46.633308;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN lat REAL;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN lng REAL;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN payment_id TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN pix_payload TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN pix_qrcode_url TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN delivery_mode TEXT DEFAULT "DELIVERY";'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN discount REAL DEFAULT 0.00;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN coupon_code TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN subscription_id TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN subscription_cycle TEXT DEFAULT "MONTHLY";'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN subscription_billing_type TEXT DEFAULT "PIX";'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN subscription_payment_id TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN subscription_paid_at TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE products ADD COLUMN options_json TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN order_source TEXT DEFAULT "ONLINE";'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN table_number TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN change_for REAL;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN notes TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN api_key TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN webhook_url TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN webhook_events TEXT DEFAULT "order.created,order.status_updated";'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN webhook_secret TEXT;'); } catch (e) {}
+try { db.exec("UPDATE tenants SET api_key = 'sk_live_' || hex(randomblob(16)) WHERE api_key IS NULL;"); } catch (e) {}
+try { db.exec("UPDATE tenants SET webhook_secret = 'whsec_' || hex(randomblob(12)) WHERE webhook_secret IS NULL;"); } catch (e) {}
+try { db.exec("ALTER TABLE tenants ADD COLUMN plan_tier TEXT DEFAULT 'PRO';"); } catch (e) {}
+try { db.exec("UPDATE tenants SET plan_tier = 'PRO' WHERE plan_tier IS NULL;"); } catch (e) {}
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS store_users (
+    id TEXT PRIMARY KEY,
+    tenant_slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    pin TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'CASHIER',
+    is_active INTEGER DEFAULT 1,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS webhook_logs (
+    id TEXT PRIMARY KEY,
+    tenant_slug TEXT NOT NULL,
+    event TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    target_url TEXT NOT NULL,
+    response_status INTEGER,
+    response_body TEXT,
+    error_message TEXT,
+    sent_at TEXT DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS dining_tables (
+    id TEXT PRIMARY KEY,
+    tenant_slug TEXT NOT NULL,
+    table_number INTEGER NOT NULL,
+    name TEXT,
+    capacity INTEGER DEFAULT 4,
+    status TEXT NOT NULL DEFAULT 'AVAILABLE',
+    customer_name TEXT,
+    people_count INTEGER DEFAULT 2,
+    waiter_name TEXT,
+    opened_at TEXT,
+    total_amount REAL DEFAULT 0.00,
+    notes TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS cash_shifts (
+    id TEXT PRIMARY KEY,
+    tenant_slug TEXT NOT NULL,
+    shift_number INTEGER NOT NULL,
+    opened_by TEXT NOT NULL,
+    closed_by TEXT,
+    opened_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    closed_at TEXT,
+    initial_balance REAL NOT NULL DEFAULT 0.00,
+    expected_cash REAL DEFAULT 0.00,
+    final_cash_counted REAL DEFAULT 0.00,
+    final_credit_counted REAL DEFAULT 0.00,
+    final_debit_counted REAL DEFAULT 0.00,
+    final_pix_counted REAL DEFAULT 0.00,
+    difference_cash REAL DEFAULT 0.00,
+    status TEXT NOT NULL DEFAULT 'OPEN',
+    notes TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS cash_movements (
+    id TEXT PRIMARY KEY,
+    tenant_slug TEXT NOT NULL,
+    shift_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    amount REAL NOT NULL,
+    reason TEXT NOT NULL,
+    operator_name TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(shift_id) REFERENCES cash_shifts(id)
+  );
+`);
+try { db.exec("ALTER TABLE orders ADD COLUMN table_number INTEGER DEFAULT 0;"); } catch (e) {}
+try { db.exec("ALTER TABLE orders ADD COLUMN order_type TEXT DEFAULT 'DELIVERY';"); } catch (e) {}
+
+try { db.exec(`UPDATE tenants SET password_hash = '${hashPassword("123456")}' WHERE password_hash IS NULL;`); } catch (e) {}
+
+// ─── NOVAS TABELAS: Cupons + Horários de Funcionamento ───
+db.exec(`
+  CREATE TABLE IF NOT EXISTS coupons (
+    id TEXT PRIMARY KEY,
+    tenant_slug TEXT NOT NULL,
+    code TEXT NOT NULL,
+    discount_type TEXT NOT NULL DEFAULT 'PERCENT',
+    discount_value REAL NOT NULL DEFAULT 10,
+    min_order REAL DEFAULT 0,
+    max_uses INTEGER DEFAULT 100,
+    times_used INTEGER DEFAULT 0,
+    is_active INTEGER DEFAULT 1,
+    expires_at TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(tenant_slug) REFERENCES tenants(slug)
+  );
+  CREATE TABLE IF NOT EXISTS business_hours (
+    id TEXT PRIMARY KEY,
+    tenant_slug TEXT NOT NULL,
+    day_of_week INTEGER NOT NULL,
+    open_time TEXT NOT NULL DEFAULT '09:00',
+    close_time TEXT NOT NULL DEFAULT '23:00',
+    is_active INTEGER DEFAULT 1,
+    FOREIGN KEY(tenant_slug) REFERENCES tenants(slug)
+  );
+`);
+
+// Migração: coluna is_open para tenants (controle manual + automático)
+try { db.exec('ALTER TABLE tenants ADD COLUMN is_open INTEGER DEFAULT 1;'); } catch (e) {}
+
+// Popular Zonas Iniciais de Demonstração se vazio
+const countZones = db.prepare('SELECT COUNT(*) as count FROM delivery_zones').get().count;
+if (countZones === 0) {
+  const insertZone = db.prepare(`
+    INSERT INTO delivery_zones (id, tenant_slug, name, fee, min_order, estimated_time, is_active)
+    VALUES (?, ?, ?, ?, ?, ?, 1)
+  `);
+  // Bella Itália
+  insertZone.run('z1', 'bella-italia', 'Centro', 5.00, 30.00, '25-35 min');
+  insertZone.run('z2', 'bella-italia', 'Consolação', 7.00, 35.00, '35-45 min');
+  insertZone.run('z3', 'bella-italia', 'Bela Vista', 8.00, 35.00, '35-45 min');
+  insertZone.run('z4', 'bella-italia', 'Jardins', 12.00, 50.00, '45-55 min');
+
+  // Top Burger
+  insertZone.run('z5', 'top-burger', 'Jardim América', 5.00, 25.00, '20-30 min');
+  insertZone.run('z6', 'top-burger', 'Pinheiros', 8.00, 30.00, '30-40 min');
+  insertZone.run('z7', 'top-burger', 'Vila Madalena', 10.00, 40.00, '40-50 min');
+}
+
+// Templates de Cardápio Inicial por Segmento (Zero Tela Branca no Onboarding)
+function getStarterMenu(segment) {
+  const s = (segment || '').toLowerCase();
+  if (s.includes('pizza')) {
+    return [
+      { name: 'Pizza Calabresa Especial', category: 'Pizzas Salgadas', price: 49.90, desc: 'Molho especial, mussarela, calabresa fatiada, cebola e orégano.', img: 'https://images.unsplash.com/photo-1534308983496-4fabb1a015ee?w=400&q=80' },
+      { name: 'Pizza Quatro Queijos', category: 'Pizzas Salgadas', price: 54.90, desc: 'Mussarela, provolone, gorgonzola e catupiry original.', img: 'https://images.unsplash.com/photo-1573821663912-569905455b1c?w=400&q=80' },
+      { name: 'Pizza Frango com Catupiry', category: 'Pizzas Salgadas', price: 52.90, desc: 'Peito de frango desfiado temperado com legítimo Catupiry.', img: 'https://images.unsplash.com/photo-1565299624946-b28f40a0ae38?w=400&q=80' },
+      { name: 'Pizza Portuguesa Tradicional', category: 'Pizzas Salgadas', price: 51.90, desc: 'Presunto magro, ovos, cebola, ervilha e cobertura de mussarela.', img: 'https://images.unsplash.com/photo-1513104890138-7c749659a591?w=400&q=80' },
+      { name: 'Pizza Chocolate com Morango', category: 'Pizzas Doces', price: 44.90, desc: 'Chocolate ao leite nobre ralado e morangos frescos fatiados.', img: 'https://images.unsplash.com/photo-1588315029754-2dd089d39a1a?w=400&q=80' },
+      { name: 'Coca-Cola 2 Litros', category: 'Bebidas', price: 14.00, desc: 'Refrigerante 2L super gelado.', img: 'https://images.unsplash.com/photo-1622483767028-3f66f32aef97?w=400&q=80' },
+      { name: 'Guaraná Antarctica 2L', category: 'Bebidas', price: 12.00, desc: 'Garrafa 2L super gelada.', img: 'https://images.unsplash.com/photo-1581009146145-b5ef050c2e1e?w=400&q=80' }
+    ];
+  } else if (s.includes('burger') || s.includes('hambur')) {
+    return [
+      { name: 'Smash Burger Duplo Cheddar', category: 'Burgers', price: 34.90, desc: '2x carnes smash 100g, muito cheddar derretido e molho da casa.', img: 'https://images.unsplash.com/photo-1568901346375-23c9450c58cd?w=400&q=80' },
+      { name: 'Bacon Monster Supreme', category: 'Burgers', price: 39.90, desc: 'Blend 180g, tiras de bacon crocante, queijo prato e barbecue.', img: 'https://images.unsplash.com/photo-1550547660-d9450f859349?w=400&q=80' },
+      { name: 'Clássico Cheese Salad', category: 'Burgers', price: 28.90, desc: 'Blend 160g, queijo prato, alface americana, tomate e maionese verde.', img: 'https://images.unsplash.com/photo-1551782450-a2132b4ba21d?w=400&q=80' },
+      { name: 'Batata Frita Rústica Especial', category: 'Acompanhamentos', price: 18.00, desc: 'Porção crocante temperada com alecrim e páprica defumada.', img: 'https://images.unsplash.com/photo-1576107232684-1279f3908594?w=400&q=80' },
+      { name: 'Milk-shake de Chocolate Belga', category: 'Sobremesas', price: 22.00, desc: 'Cremoso 500ml com calda de chocolate e chantilly.', img: 'https://images.unsplash.com/photo-1572490122747-3968b75cc699?w=400&q=80' },
+      { name: 'Coca-Cola Lata 350ml', category: 'Bebidas', price: 7.00, desc: 'Lata gelada.', img: 'https://images.unsplash.com/photo-1622483767028-3f66f32aef97?w=400&q=80' }
+    ];
+  } else if (s.includes('sushi') || s.includes('jap')) {
+    return [
+      { name: 'Combo Salmão VIP (20 Peças)', category: 'Combos', price: 69.90, desc: '8 hossomakis, 4 uramakis, 4 niguiris e 4 sashimis de salmão fresco.', img: 'https://images.unsplash.com/photo-1579871494447-9811cf80d66c?w=400&q=80' },
+      { name: 'Hot Roll Philadelphia (10 Peças)', category: 'Hot Rolls', price: 32.90, desc: 'Empanado crocante recheado com salmão e cream cheese, tarê e gergelim.', img: 'https://images.unsplash.com/photo-1617196034796-73dfa7b1fd56?w=400&q=80' },
+      { name: 'Temaki Salmão Completo', category: 'Temakis', price: 28.90, desc: 'Cone de alga crocante recheado com salmão fresco batido e cebolinha.', img: 'https://images.unsplash.com/photo-1579584425555-c3ce17fd4351?w=400&q=80' },
+      { name: 'Guioza Frito na Chapa (6 Unid)', category: 'Entradas', price: 24.00, desc: 'Recheio tradicional de lombo suíno com temperos orientais.', img: 'https://images.unsplash.com/photo-1541696432-82c6da8ce7bf?w=400&q=80' },
+      { name: 'Chá Gelado de Pêssego 500ml', category: 'Bebidas', price: 9.90, desc: 'Super refrescante.', img: 'https://images.unsplash.com/photo-1556679343-c7306c1976bc?w=400&q=80' }
+    ];
+  } else if (s.includes('açaí') || s.includes('acai') || s.includes('sorvete')) {
+    return [
+      { name: 'Copo Açaí Turbinado 500ml', category: 'Copos', price: 26.90, desc: 'Açaí puro cremoso com leite condensado, leite Ninho, banana e granola.', img: 'https://images.unsplash.com/photo-1590301157890-4810ed352733?w=400&q=80' },
+      { name: 'Tigela Açaí Tradicional 700ml', category: 'Tigelas', price: 32.90, desc: 'Açaí artesanal batido com xarope de guaraná e 3 adicionais à escolha.', img: 'https://images.unsplash.com/photo-1590301157890-4810ed352733?w=400&q=80' },
+      { name: 'Barca de Açaí Especial Casal', category: 'Especiais', price: 54.90, desc: '1 Litro de açaí com morango, uva verde, Nutella, leite Ninho e KitKat.', img: 'https://images.unsplash.com/photo-1587314168485-3236d6710814?w=400&q=80' },
+      { name: 'Água Mineral 500ml', category: 'Bebidas', price: 5.00, desc: 'Sem gás.', img: 'https://images.unsplash.com/photo-1548839140-29a749e1bc4e?w=400&q=80' }
+    ];
+  } else {
+    return [
+      { name: 'X-Tudo Artesanal Especial', category: 'Lanches', price: 32.90, desc: 'Pão brioche, hambúrguer artesanal, bacon, ovo, queijo, presunto e salada.', img: 'https://images.unsplash.com/photo-1568901346375-23c9450c58cd?w=400&q=80' },
+      { name: 'Pastel Especial de Carne e Ovo', category: 'Pastéis', price: 16.00, desc: 'Massa crocante e sequinha bem recheada.', img: 'https://images.unsplash.com/photo-1544025162-d76694265947?w=400&q=80' },
+      { name: 'Pastel de Queijo com Tomate', category: 'Pastéis', price: 14.00, desc: 'Muito queijo derretido com orégano e tomate.', img: 'https://images.unsplash.com/photo-1544025162-d76694265947?w=400&q=80' },
+      { name: 'Suco de Laranja Natural 500ml', category: 'Bebidas', price: 11.00, desc: 'Feito na hora, 100% fruta pura.', img: 'https://images.unsplash.com/photo-1613478223719-2ab802602423?w=400&q=80' },
+      { name: 'Coca-Cola Lata 350ml', category: 'Bebidas', price: 7.00, desc: 'Lata gelada.', img: 'https://images.unsplash.com/photo-1622483767028-3f66f32aef97?w=400&q=80' }
+    ];
+  }
+}
+
+// Popular Lojas de Demonstração (Tenants)
+const countTenants = db.prepare('SELECT COUNT(*) as count FROM tenants').get().count;
+if (countTenants === 0) {
+  const insertTenant = db.prepare(`
+    INSERT INTO tenants (id, slug, name, phone, segment, plan_price, subscription_status, logo_url, banner_url, address, lat, lng)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  insertTenant.run(
+    't_bella',
+    'bella-italia',
+    'Pizzaria Bella Itália',
+    '(11) 98765-4321',
+    'Pizzas & Calzones',
+    169.00,
+    'ACTIVE',
+    'https://images.unsplash.com/photo-1590846406792-0adc7f938f1d?w=200&q=80',
+    'https://images.unsplash.com/photo-1513104890138-7c749659a591?w=800&q=80',
+    'Rua das Palmeiras, 100 - Centro',
+    -23.550520,
+    -46.633308
+  );
+
+  insertTenant.run(
+    't_smash',
+    'top-burger',
+    'Top Burger Artesanal',
+    '(11) 99888-7766',
+    'Hambúrgueres & Porções',
+    149.00,
+    'ACTIVE',
+    'https://images.unsplash.com/photo-1550547660-d9450f859349?w=200&q=80',
+    'https://images.unsplash.com/photo-1551782450-a2132b4ba21d?w=800&q=80',
+    'Av. dos Estados, 450 - Jardim América',
+    -23.560520,
+    -46.643308
+  );
+
+  const insertProd = db.prepare('INSERT INTO products (id, tenant_slug, name, description, price, category, image_url, is_paused) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+  insertProd.run('p1', 'bella-italia', 'Pizza Calabresa Especial', 'Molho artesanal, mussarela premium, calabresa fatiada e cebola.', 49.90, 'pizzas', 'https://images.unsplash.com/photo-1534308983496-4fabb1a015ee?w=400&q=80', 0);
+  insertProd.run('p2', 'bella-italia', 'Pizza Quatro Queijos', 'Mussarela, provolone, parmesão e catupiry original.', 54.90, 'pizzas', 'https://images.unsplash.com/photo-1573821663912-569905455b1c?w=400&q=80', 0);
+  insertProd.run('p3', 'bella-italia', 'Coca-Cola 2 Litros', 'Garrafa 2L super gelada.', 14.00, 'bebidas', 'https://images.unsplash.com/photo-1622483767028-3f66f32aef97?w=400&q=80', 0);
+
+  insertProd.run('b1', 'top-burger', 'Smash Burger Duplo', 'Dois burgers de 90g na chapa, queijo cheddar derretido e bacon crocante.', 34.90, 'lanches', 'https://images.unsplash.com/photo-1568901346375-23c9450c58cd?w=400&q=80', 0);
+  insertProd.run('b2', 'top-burger', 'Batata Frita Rústica Especial', 'Porção de 300g com páprica defumada e maionese verde da casa.', 22.00, 'porcoes', 'https://images.unsplash.com/photo-1573080496219-bb080dd4f877?w=400&q=80', 0);
+  insertProd.run('b3', 'top-burger', 'Milkshake de Nutella 500ml', 'Sorvete artesanal batido com Nutella pura e chantilly.', 19.90, 'sobremesas', 'https://images.unsplash.com/photo-1572490122747-3968b75cc699?w=400&q=80', 0);
+
+  const insertDriver = db.prepare('INSERT INTO drivers (id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, lat, lng) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  insertDriver.run('d1', 'bella-italia', 'Carlos Eduardo', '(11) 98765-1111', 'Honda CG 160 (ABC-4E29)', 6.00, 'AVAILABLE', -23.548520, -46.635308);
+  insertDriver.run('d2', 'bella-italia', 'Marcos Vinicius', '(11) 98765-2222', 'Yamaha Fazer 250 (XYZ-9D88)', 6.00, 'AVAILABLE', -23.552520, -46.631308);
+  insertDriver.run('d3', 'top-burger', 'Lucas Oliveira', '(11) 98765-3333', 'Honda Biz 125 (DEF-2B10)', 5.50, 'AVAILABLE', -23.562520, -46.645308);
+}
+
+// 2. Sistema de Eventos em Tempo Real (SSE)
+const sseClients = new Set();
+
+// Função de Disparo de Webhook para PDVs e Softwares Externos
+async function dispatchWebhook(tenantSlug, event, payload) {
+  try {
+    const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(tenantSlug);
+    if (!tenant || !tenant.webhook_url) return;
+
+    const allowedEvents = (tenant.webhook_events || '').split(',').map(e => e.trim());
+    if (allowedEvents.length > 0 && !allowedEvents.includes(event) && !allowedEvents.includes('*')) {
+      return;
+    }
+
+    const logId = 'whl_' + Date.now() + Math.random().toString(36).substring(2, 7);
+    const bodyString = JSON.stringify({
+      event,
+      timestamp: new Date().toISOString(),
+      tenant: { slug: tenant.slug, name: tenant.name },
+      data: payload
+    });
+
+    let respStatus = null;
+    let respBody = null;
+    let errorMsg = null;
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 7000);
+
+      const res = await fetch(tenant.webhook_url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Delivery-Event': event,
+          'X-Delivery-Tenant': tenantSlug,
+          'X-Delivery-Signature': tenant.webhook_secret || 'live'
+        },
+        body: bodyString,
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      respStatus = res.status;
+      respBody = (await res.text()).slice(0, 500);
+    } catch (e) {
+      errorMsg = e.message;
+    }
+
+    db.prepare(`
+      INSERT INTO webhook_logs (id, tenant_slug, event, payload_json, target_url, response_status, response_body, error_message)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(logId, tenantSlug, event, bodyString, tenant.webhook_url, respStatus, respBody, errorMsg);
+
+  } catch (err) {
+    console.error('Erro ao despachar webhook:', err);
+  }
+}
+
+function broadcastEvent(type, data, targetSlug = null) {
+  const payload = `data: ${JSON.stringify({ type, data, targetSlug })}\n\n`;
+  for (const client of sseClients) {
+    try {
+      if (!client.tenantFilter || !targetSlug || client.tenantFilter === targetSlug) {
+        client.write(payload);
+      }
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function parseJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', () => {
+      try {
+        resolve(body ? JSON.parse(body) : {});
+      } catch (err) {
+        reject(err);
+      }
+    });
+  });
+}
+
+// 3. Servidor HTTP
+const server = http.createServer(async (req, res) => {
+  const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
+  const pathname = parsedUrl.pathname;
+  const method = req.method;
+
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, access_token');
+
+  if (method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+
+
+  // GET /api/health (Endpoint de Verificação de Saúde / Docker Healthcheck)
+  if (pathname === '/api/health' && method === 'GET') {
+    try {
+      const result = db.prepare('SELECT 1 as alive').get();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        status: 'ok',
+        database: result && result.alive === 1 ? 'connected' : 'error',
+        uptime: Math.floor(process.uptime()),
+        timestamp: new Date().toISOString()
+      }));
+      return;
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'error', error: e.message }));
+      return;
+    }
+  }
+
+  // --- STREAM EM TEMPO REAL (SSE) ---
+  if (pathname === '/api/events') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive'
+    });
+    res.write('retry: 10000\n\n');
+
+    const tenantFilter = parsedUrl.searchParams.get('tenant');
+    const client = res;
+    client.tenantFilter = tenantFilter;
+    sseClients.add(client);
+
+    req.on('close', () => {
+      sseClients.delete(client);
+    });
+    return;
+  }
+
+  
+
+  // ==========================================
+  // SELF-SERVICE ONBOARDING (ASSINATURA SAAS & CADASTRO DE LOJISTAS)
+  // ==========================================
+
+  // GET /api/check-slug/:slug (Verificação em tempo real no formulário)
+  if (pathname.startsWith('/api/check-slug/') && method === 'GET') {
+    const rawSlug = pathname.split('/')[3] || '';
+    const cleanSlug = rawSlug.toLowerCase().replace(/[^a-z0-9-]/g, '');
+    const exists = db.prepare('SELECT id FROM tenants WHERE slug = ?').get(cleanSlug);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      slug: cleanSlug,
+      available: !exists && cleanSlug.length >= 3,
+      error: exists ? 'Link já em uso' : cleanSlug.length < 3 ? 'Mínimo de 3 letras' : null
+    }));
+    return;
+  }
+
+  
+
+  // POST /api/auth/login (Autenticação do Lojista com Senha)
+  if (pathname === '/api/auth/login' && method === 'POST') {
+    try {
+      const data = await parseJsonBody(req);
+      const term = (data.emailOrSlug || '').trim().toLowerCase();
+      const password = String(data.password || '');
+
+      if (!term || !password) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Informe seu e-mail ou link da loja e sua senha.' }));
+        return;
+      }
+
+      const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ? OR LOWER(email) = ?').get(term, term);
+      if (!tenant) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Nenhum restaurante encontrado com este link ou e-mail.' }));
+        return;
+      }
+
+      if (!verifyPassword(password, tenant.password_hash)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Senha incorreta. Tente novamente.' }));
+        return;
+      }
+
+      const token = 'tok_' + crypto.randomBytes(16).toString('hex');
+      activeSessions.set(token, { slug: tenant.slug, name: tenant.name, loggedAt: Date.now() });
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        token,
+        redirect: `/loja/${tenant.slug}/kds`,
+        tenant: {
+          slug: tenant.slug,
+          name: tenant.name,
+          email: tenant.email,
+          subscription_status: tenant.subscription_status
+        }
+      }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Erro no login: ' + err.message }));
+    }
+    return;
+  }
+
+
+
+  // =========================================================================
+  // AUTENTICAÇÃO DO CLIENTE FINAL VIA TELEFONE / WHATSAPP (CÓDIGO FAKE / OTP)
+  // =========================================================================
+
+  // POST /api/customer/send-otp
+  if (pathname === '/api/customer/send-otp' && method === 'POST') {
+    try {
+      const data = await parseJsonBody(req);
+      const rawPhone = String(data.phone || '').replace(/\D/g, '');
+      const name = String(data.name || '').trim();
+
+      if (!rawPhone || rawPhone.length < 8) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Número de telefone/WhatsApp inválido.' }));
+        return;
+      }
+
+      // Código fake fixo '1234' para agilizar testes e homologação
+      const fakeCode = '1234';
+      customerOtpStore.set(rawPhone, {
+        code: fakeCode,
+        name: name || 'Cliente',
+        expiresAt: Date.now() + 15 * 60 * 1000 // 15 minutos
+      });
+
+      console.log(`📲 [SMS/WhatsApp Fake] Para: ${rawPhone} | Código de Acesso: ${fakeCode}`);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        message: 'Código de verificação enviado por SMS/WhatsApp!',
+        testCode: fakeCode,
+        phone: rawPhone
+      }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Erro ao gerar código: ' + err.message }));
+    }
+    return;
+  }
+
+
+
+  // POST /api/customer/verify-otp
+  if (pathname === '/api/customer/verify-otp' && method === 'POST') {
+    try {
+      const data = await parseJsonBody(req);
+      const rawPhone = String(data.phone || '').replace(/\D/g, '');
+      const code = String(data.code || '').trim();
+      const name = String(data.name || '').trim();
+
+      if (!rawPhone) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Telefone é obrigatório.' }));
+        return;
+      }
+
+      const stored = customerOtpStore.get(rawPhone);
+      // Aceita tanto o código gravado quanto o curinga '1234' para testes rápidos
+      if (code !== '1234' && (!stored || stored.code !== code || Date.now() > stored.expiresAt)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Código inválido ou expirado. Use o código de teste 1234.' }));
+        return;
+      }
+
+      const clientName = name || (stored && stored.name !== 'Cliente' ? stored.name : 'Cliente');
+      const token = 'cust_' + crypto.randomBytes(16).toString('hex');
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        customer: {
+          phone: rawPhone,
+          name: clientName,
+          token
+        }
+      }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Erro ao verificar código: ' + err.message }));
+    }
+    return;
+  }
+
+
+
+  // GET /api/:slug/customer/orders (Listar histórico de pedidos pelo telefone)
+  const custOrdersMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/customer\/orders$/);
+  if (custOrdersMatch && method === 'GET') {
+    const slug = custOrdersMatch[1];
+    const rawPhone = String(parsedUrl.searchParams.get('phone') || '').replace(/\D/g, '');
+
+    if (!rawPhone) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Telefone é obrigatório.' }));
+      return;
+    }
+
+    try {
+      const rows = db.prepare(`
+        SELECT * FROM orders 
+        WHERE tenant_slug = ? 
+          AND (REPLACE(REPLACE(REPLACE(REPLACE(customer_phone, '(', ''), ')', ''), '-', ''), ' ', '') LIKE ?)
+        ORDER BY created_at DESC
+        LIMIT 25
+      `).all(slug, `%${rawPhone}%`);
+
+      const parsed = rows.map(r => {
+        let items = [];
+        try { items = JSON.parse(r.items_json); } catch (e) {}
+        return {
+          ...r,
+          items,
+          items_json: undefined
+        };
+      });
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(parsed));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Erro ao buscar pedidos: ' + err.message }));
+    }
+    return;
+  }
+
+
+
+  // GET /api/:slug/orders/:id/track (Dados de rastreamento estilo iFood com estimativa)
+  const trackOrderMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/orders\/([a-zA-Z0-9_-]+)\/track$/);
+  if (trackOrderMatch && method === 'GET') {
+    const slug = trackOrderMatch[1];
+    const orderId = trackOrderMatch[2];
+    try {
+      const order = db.prepare('SELECT * FROM orders WHERE tenant_slug = ? AND id = ?').get(slug, orderId);
+      if (!order) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Pedido não encontrado.' }));
+        return;
+      }
+
+      let items = [];
+      try { items = JSON.parse(order.items_json); } catch (e) {}
+
+      let driver = null;
+      if (order.driver_id) {
+        const dRow = db.prepare('SELECT id, name, vehicle, phone, lat, lng FROM drivers WHERE id = ?').get(order.driver_id);
+        if (dRow) driver = dRow;
+      }
+
+      const store = db.prepare('SELECT name, phone, address FROM tenants WHERE slug = ?').get(slug);
+
+      // Estimativa estilo iFood: 35 a 50 min do created_at
+      const createdAt = new Date(order.created_at || Date.now()).getTime();
+      const minPrepTime = 30; // minutos
+      const maxPrepTime = 45; // minutos
+      const estMinDate = new Date(createdAt + minPrepTime * 60000);
+      const estMaxDate = new Date(createdAt + maxPrepTime * 60000);
+
+      const fmtTime = (d) => d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+      const estimatedWindow = `${fmtTime(estMinDate)} - ${fmtTime(estMaxDate)}`;
+
+      const elapsedMinutes = Math.floor((Date.now() - createdAt) / 60000);
+      const remainingMin = Math.max(5, maxPrepTime - elapsedMinutes);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ...order,
+        items,
+        driver,
+        store,
+        estimated_delivery_window: estimatedWindow,
+        estimated_minutes_remaining: remainingMin,
+        elapsed_minutes: elapsedMinutes
+      }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Erro ao rastrear pedido: ' + err.message }));
+    }
+    return;
+  }
+
+
+
+  // POST /api/auth/register-tenant (Criação automática de restaurante com Trial de 14 dias)
+  if (pathname === '/api/auth/register-tenant' && method === 'POST') {
+    try {
+      const data = await parseJsonBody(req);
+      if (!data.name || !data.slug || !data.phone) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Nome do restaurante, WhatsApp e Link da loja são obrigatórios.' }));
+        return;
+      }
+
+      const slug = data.slug.toLowerCase().replace(/[^a-z0-9-]/g, '');
+      if (slug.length < 3) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'O link da loja precisa ter pelo menos 3 letras ou números.' }));
+        return;
+      }
+
+      const existing = db.prepare('SELECT id FROM tenants WHERE slug = ?').get(slug);
+      if (existing) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Este link já está em uso por outro restaurante.' }));
+        return;
+      }
+
+      const tenantId = 't_' + Date.now();
+      const trialDays = 14;
+      const trialEndsAt = new Date(Date.now() + trialDays * 24 * 3600 * 1000).toISOString();
+
+      // 1. Inserir Loja no Banco Multi-Tenant
+      const passHash = data.password ? hashPassword(data.password) : hashPassword('123456');
+      db.prepare(`
+        INSERT INTO tenants (
+          id, slug, name, phone, segment, plan_price, subscription_status,
+          address, email, trial_ends_at, allow_pickup, password_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      `).run(
+        tenantId,
+        slug,
+        data.name.trim(),
+        data.phone.trim(),
+        data.segment || 'Pizzaria',
+        149.00,
+        'TRIAL',
+        data.address || `${data.city || 'São Paulo'} - SP`,
+        data.email || '',
+        trialEndsAt,
+        passHash
+      );
+
+      // 2. Inserir Cardápio Inicial Baseado no Segmento (Zero Tela Branca!)
+      const starterItems = getStarterMenu(data.segment);
+      const insertProd = db.prepare(`
+        INSERT INTO products (id, tenant_slug, name, description, price, category, image_url, is_paused)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+      `);
+      starterItems.forEach((item, idx) => {
+        insertProd.run('p_' + tenantId + '_' + idx, slug, item.name, item.desc, item.price, item.category, item.img);
+      });
+
+      // 3. Inserir Zonas de Entrega Iniciais Padrão
+      const insertZone = db.prepare(`
+        INSERT INTO delivery_zones (id, tenant_slug, name, fee, min_order, estimated_time, is_active)
+        VALUES (?, ?, ?, ?, ?, ?, 1)
+      `);
+      insertZone.run('z_' + tenantId + '_1', slug, 'Centro / Bairro Local', 5.00, 25.00, '25-35 min');
+      insertZone.run('z_' + tenantId + '_2', slug, 'Bairros Vizinhos', 8.00, 35.00, '35-45 min');
+      insertZone.run('z_' + tenantId + '_3', slug, 'Região Expandida', 12.00, 50.00, '45-55 min');
+
+      // 4. Inserir Primeiro Motoboy de Teste da Loja
+      db.prepare(`
+        INSERT INTO drivers (id, tenant_slug, name, phone, vehicle, fee_per_delivery, status)
+        VALUES (?, ?, ?, ?, ?, ?, 'AVAILABLE')
+      `).run('d_' + tenantId + '_1', slug, 'Carlos Eduardo (Entregador)', data.phone.trim(), 'Honda CG 160', 6.00);
+
+      broadcastEvent('TENANT_CREATED', { id: tenantId, slug, name: data.name, segment: data.segment });
+
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        slug,
+        tenantId,
+        trialDays,
+        redirect: `/loja/${slug}/kds`,
+        message: 'Loja criada com sucesso! Seu cardápio e zonas de entrega já estão prontos.'
+      }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Erro ao cadastrar loja: ' + err.message }));
+    }
+    return;
+  }
+
+
+
+  // ==========================================
+  // COBRANÇA DE ASSINATURA RECORRENTE (ASAAS)
+  // ==========================================
+
+  // GET /api/:slug/subscription-status
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/subscription-status$/) && method === 'GET') {
+    const slug = pathname.split('/')[2];
+    const tenant = db.prepare('SELECT id, slug, name, plan_price, subscription_status, subscription_id, subscription_cycle, subscription_billing_type, subscription_paid_at, trial_ends_at FROM tenants WHERE slug = ?').get(slug);
+    if (!tenant) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(tenant));
+    return;
+  }
+
+  // POST /api/:slug/subscribe (Gerar Assinatura Mensal/Anual Asaas)
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/subscribe$/) && method === 'POST') {
+    const slug = pathname.split('/')[2];
+    try {
+      const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+      if (!tenant) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+        return;
+      }
+
+      const data = await parseJsonBody(req);
+      const cycle = (data.cycle || 'MONTHLY').toUpperCase();
+      const billingType = (data.billingType || 'PIX').toUpperCase();
+      const planPrice = cycle === 'YEARLY' ? 1188.00 : 149.00;
+
+      const subRes = await asaas.createSubscription({
+        tenant,
+        billingType,
+        cycle,
+        value: planPrice,
+        creditCard: data.creditCard || null
+      });
+
+      // Se cartão de crédito for aprovado na hora
+      const isInstantApproved = billingType === 'CREDIT_CARD';
+      const newStatus = isInstantApproved ? 'ACTIVE' : tenant.subscription_status;
+      const paidAt = isInstantApproved ? new Date().toISOString() : null;
+      const trialEnds = isInstantApproved ? null : tenant.trial_ends_at;
+
+      db.prepare(`
+        UPDATE tenants 
+        SET subscription_id = ?,
+            subscription_cycle = ?,
+            subscription_billing_type = ?,
+            subscription_payment_id = ?,
+            plan_price = ?,
+            subscription_status = ?,
+            subscription_paid_at = ?,
+            trial_ends_at = ?
+        WHERE slug = ?
+      `).run(
+        subRes.subscriptionId,
+        cycle,
+        billingType,
+        subRes.paymentId,
+        planPrice,
+        newStatus,
+        paidAt,
+        trialEnds,
+        slug
+      );
+
+      if (isInstantApproved) {
+        broadcastEvent('SUBSCRIPTION_ACTIVATED', { slug, status: 'ACTIVE', cycle }, slug);
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        ...subRes,
+        subscriptionStatus: newStatus
+      }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Erro ao gerar assinatura: ' + err.message }));
+    }
+    return;
+  }
+
+
+
+  // POST /api/:slug/simulate-subscription-payment (Aprovação Instantânea em Modo Teste)
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/simulate-subscription-payment$/) && method === 'POST') {
+    const slug = pathname.split('/')[2];
+    try {
+      const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+      if (!tenant) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+        return;
+      }
+
+      const now = new Date().toISOString();
+      db.prepare(`
+        UPDATE tenants 
+        SET subscription_status = 'ACTIVE',
+            subscription_paid_at = ?,
+            trial_ends_at = NULL
+        WHERE slug = ?
+      `).run(now, slug);
+
+      const updated = db.prepare('SELECT id, slug, name, subscription_status, subscription_paid_at, plan_price FROM tenants WHERE slug = ?').get(slug);
+
+      broadcastEvent('SUBSCRIPTION_ACTIVATED', { slug, status: 'ACTIVE' }, slug);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        message: 'Assinatura Plano Pro ativada com sucesso!',
+        tenant: updated
+      }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  // ==========================================
+  // GESTÃO DE ZONAS & TAXAS DE ENTREGA (ESTILO IFOOD)
+  // ==========================================
+
+  // GET /api/:slug/delivery-zones
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/delivery-zones$/) && method === 'GET') {
+    const slug = pathname.split('/')[2];
+    const zones = db.prepare('SELECT * FROM delivery_zones WHERE tenant_slug = ? ORDER BY fee ASC').all(slug);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(zones));
+    return;
+  }
+
+  
+
+  // POST /api/:slug/delivery-zones (Criar nova zona/bairro)
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/delivery-zones$/) && method === 'POST') {
+    const slug = pathname.split('/')[2];
+    try {
+      const data = await parseJsonBody(req);
+      if (!data.name) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Nome do bairro ou região é obrigatório' }));
+        return;
+      }
+      const zoneId = 'z_' + Date.now();
+      db.prepare(`
+        INSERT INTO delivery_zones (id, tenant_slug, name, fee, min_order, estimated_time, is_active)
+        VALUES (?, ?, ?, ?, ?, ?, 1)
+      `).run(
+        zoneId,
+        slug,
+        data.name.trim(),
+        parseFloat(data.fee) || 5.00,
+        parseFloat(data.min_order) || 20.00,
+        data.estimated_time || '30-45 min'
+      );
+      const created = db.prepare('SELECT * FROM delivery_zones WHERE id = ?').get(zoneId);
+      broadcastEvent('ZONE_UPDATED', created, slug);
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(created));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  // PATCH /api/delivery-zones/:id (Editar ou pausar entrega no bairro com 1 clique)
+  if (pathname.startsWith('/api/delivery-zones/') && method === 'PATCH') {
+    const zoneId = pathname.split('/')[3];
+    try {
+      const zone = db.prepare('SELECT * FROM delivery_zones WHERE id = ?').get(zoneId);
+      if (!zone) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Zona não encontrada' }));
+        return;
+      }
+      const data = await parseJsonBody(req);
+      const newActive = data.is_active !== undefined ? (data.is_active ? 1 : 0) : (data.toggle ? (zone.is_active === 1 ? 0 : 1) : zone.is_active);
+      const newFee = data.fee !== undefined ? parseFloat(data.fee) : zone.fee;
+      const newMin = data.min_order !== undefined ? parseFloat(data.min_order) : zone.min_order;
+      const newTime = data.estimated_time !== undefined ? data.estimated_time : zone.estimated_time;
+      const newName = data.name !== undefined ? data.name.trim() : zone.name;
+
+      db.prepare(`
+        UPDATE delivery_zones 
+        SET name = ?, fee = ?, min_order = ?, estimated_time = ?, is_active = ?
+        WHERE id = ?
+      `).run(newName, newFee, newMin, newTime, newActive, zoneId);
+
+      const updated = db.prepare('SELECT * FROM delivery_zones WHERE id = ?').get(zoneId);
+      broadcastEvent('ZONE_UPDATED', updated, zone.tenant_slug);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(updated));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  // DELETE /api/delivery-zones/:id (Remover bairro)
+  if (pathname.startsWith('/api/delivery-zones/') && method === 'DELETE') {
+    const zoneId = pathname.split('/')[3];
+    const zone = db.prepare('SELECT * FROM delivery_zones WHERE id = ?').get(zoneId);
+    if (zone) {
+      db.prepare('DELETE FROM delivery_zones WHERE id = ?').run(zoneId);
+      broadcastEvent('ZONE_DELETED', { id: zoneId }, zone.tenant_slug);
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true, id: zoneId }));
+    return;
+  }
+
+    // ==========================================
+  // CUPONS DE DESCONTO
+  // ==========================================
+
+  // GET /api/:slug/coupons
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/coupons$/) && method === 'GET') {
+    const slug = pathname.split('/')[2];
+    const coupons = db.prepare('SELECT * FROM coupons WHERE tenant_slug = ? ORDER BY created_at DESC').all(slug);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(coupons));
+    return;
+  }
+
+  // POST /api/:slug/coupons (Criar cupom)
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/coupons$/) && method === 'POST') {
+    const slug = pathname.split('/')[2];
+    try {
+      const data = await parseJsonBody(req);
+      if (!data.code || !data.discount_value) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Código e valor do desconto são obrigatórios.' }));
+        return;
+      }
+      const id = 'cup_' + Date.now();
+      const code = data.code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const existing = db.prepare('SELECT id FROM coupons WHERE tenant_slug = ? AND code = ?').get(slug, code);
+      if (existing) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Já existe um cupom com esse código.' }));
+        return;
+      }
+      db.prepare(`
+        INSERT INTO coupons (id, tenant_slug, code, discount_type, discount_value, min_order, max_uses, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, slug, code, data.discount_type || 'PERCENT', parseFloat(data.discount_value), parseFloat(data.min_order) || 0, parseInt(data.max_uses) || 100, data.expires_at || null);
+      const created = db.prepare('SELECT * FROM coupons WHERE id = ?').get(id);
+      broadcastEvent('COUPON_CREATED', created, slug);
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(created));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  // POST /api/:slug/coupons/validate (Validar cupom na hora do pedido)
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/coupons\/validate$/) && method === 'POST') {
+    const slug = pathname.split('/')[2];
+    try {
+      const data = await parseJsonBody(req);
+      const code = (data.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const coupon = db.prepare('SELECT * FROM coupons WHERE tenant_slug = ? AND code = ? AND is_active = 1').get(slug, code);
+      if (!coupon) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ valid: false, error: 'Cupom não encontrado ou expirado.' }));
+        return;
+      }
+      if (coupon.max_uses > 0 && coupon.times_used >= coupon.max_uses) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ valid: false, error: 'Este cupom já atingiu o limite de usos.' }));
+        return;
+      }
+      if (coupon.expires_at && new Date(coupon.expires_at) < new Date()) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ valid: false, error: 'Este cupom está expirado.' }));
+        return;
+      }
+      const subtotal = parseFloat(data.subtotal) || 0;
+      if (subtotal < coupon.min_order) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ valid: false, error: `Pedido mínimo para este cupom: R$ ${coupon.min_order.toFixed(2)}` }));
+        return;
+      }
+      let discount = 0;
+      if (coupon.discount_type === 'PERCENT') {
+        discount = subtotal * (coupon.discount_value / 100);
+      } else {
+        discount = Math.min(coupon.discount_value, subtotal);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ valid: true, coupon, discount: parseFloat(discount.toFixed(2)) }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  // PATCH /api/coupons/:id (Ativar/desativar cupom)
+  if (pathname.match(/^\/api\/coupons\/([a-z0-9_]+)$/) && method === 'PATCH') {
+    const id = pathname.split('/')[3];
+    try {
+      const data = await parseJsonBody(req);
+      const coupon = db.prepare('SELECT * FROM coupons WHERE id = ?').get(id);
+      if (!coupon) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Cupom não encontrado' }));
+        return;
+      }
+      const newActive = data.is_active !== undefined ? (data.is_active ? 1 : 0) : coupon.is_active;
+      db.prepare('UPDATE coupons SET is_active = ? WHERE id = ?').run(newActive, id);
+      const updated = db.prepare('SELECT * FROM coupons WHERE id = ?').get(id);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(updated));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  // DELETE /api/coupons/:id (Remover cupom)
+  if (pathname.match(/^\/api\/coupons\/([a-z0-9_]+)$/) && method === 'DELETE') {
+    const id = pathname.split('/')[3];
+    db.prepare('DELETE FROM coupons WHERE id = ?').run(id);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true, id }));
+    return;
+  }
+
+  // ==========================================
+  // HORÁRIOS DE FUNCIONAMENTO
+  // ==========================================
+
+  // GET /api/:slug/business-hours
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/business-hours$/) && method === 'GET') {
+    const slug = pathname.split('/')[2];
+    const hours = db.prepare('SELECT * FROM business_hours WHERE tenant_slug = ? ORDER BY day_of_week ASC').all(slug);
+    const tenant = db.prepare('SELECT is_open FROM tenants WHERE slug = ?').get(slug);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ hours, is_open: tenant ? tenant.is_open : 1 }));
+    return;
+  }
+
+  // POST /api/:slug/business-hours (Salvar horários - upsert completo)
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/business-hours$/) && method === 'POST') {
+    const slug = pathname.split('/')[2];
+    try {
+      const data = await parseJsonBody(req);
+      // data.hours = [{ day_of_week: 0-6, open_time: "09:00", close_time: "23:00", is_active: 1 }]
+      db.prepare('DELETE FROM business_hours WHERE tenant_slug = ?').run(slug);
+      const insert = db.prepare(`
+        INSERT INTO business_hours (id, tenant_slug, day_of_week, open_time, close_time, is_active)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      for (const h of (data.hours || [])) {
+        insert.run('bh_' + Date.now() + '_' + h.day_of_week, slug, h.day_of_week, h.open_time || '09:00', h.close_time || '23:00', h.is_active !== undefined ? (h.is_active ? 1 : 0) : 1);
+      }
+      const hours = db.prepare('SELECT * FROM business_hours WHERE tenant_slug = ? ORDER BY day_of_week ASC').all(slug);
+      broadcastEvent('HOURS_UPDATED', { slug, hours }, slug);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, hours }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  // PATCH /api/:slug/toggle-open (Abrir/fechar loja manualmente)
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/toggle-open$/) && method === 'PATCH') {
+    const slug = pathname.split('/')[2];
+    const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+    if (!tenant) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+      return;
+    }
+    const newOpen = tenant.is_open === 1 ? 0 : 1;
+    db.prepare('UPDATE tenants SET is_open = ? WHERE slug = ?').run(newOpen, slug);
+    broadcastEvent('STORE_TOGGLE', { slug, is_open: newOpen }, slug);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true, is_open: newOpen }));
+    return;
+  }
+
+  // GET /api/:slug/store-status (Verifica se loja está aberta - usado pela PWA)
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/store-status$/) && method === 'GET') {
+    const slug = pathname.split('/')[2];
+    const tenant = db.prepare('SELECT is_open, name FROM tenants WHERE slug = ?').get(slug);
+    if (!tenant) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+      return;
+    }
+    // Verificar horário automático
+    const now = new Date();
+    const dayOfWeek = now.getDay(); // 0=Dom, 1=Seg...
+    const currentTime = now.toTimeString().slice(0, 5); // "HH:MM"
+    const todayHours = db.prepare('SELECT * FROM business_hours WHERE tenant_slug = ? AND day_of_week = ? AND is_active = 1').get(slug, dayOfWeek);
+    
+    let autoOpen = true;
+    let schedule = null;
+    if (todayHours) {
+      autoOpen = currentTime >= todayHours.open_time && currentTime <= todayHours.close_time;
+      schedule = { open: todayHours.open_time, close: todayHours.close_time };
+    }
+    const isOpen = tenant.is_open === 1 && autoOpen;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ is_open: isOpen, manual: tenant.is_open, auto: autoOpen, schedule, name: tenant.name }));
+    return;
+  }
+
+  
+
+  // ==========================================
+  // APIS DO SUPERADMIN
+  // ==========================================
+  if (pathname === '/api/tenants' && method === 'GET') {
+    const tenants = db.prepare('SELECT * FROM tenants ORDER BY created_at DESC').all();
+    const totalStores = tenants.length;
+    const activeStores = tenants.filter(t => t.subscription_status === 'ACTIVE').length;
+    const trialStores = tenants.filter(t => t.subscription_status === 'TRIAL').length;
+    const suspendedStores = tenants.filter(t => t.subscription_status === 'SUSPENDED').length;
+
+    const mrr = tenants
+      .filter(t => t.subscription_status === 'ACTIVE')
+      .reduce((acc, t) => acc + (t.plan_price || 0), 0);
+
+    // Estatísticas de pedidos agrupadas por loja
+    const orderStats = db.prepare(`
+      SELECT 
+        tenant_slug, 
+        COUNT(*) as order_count, 
+        COALESCE(SUM(total), 0) as total_gmv,
+        MAX(created_at) as last_order_at
+      FROM orders 
+      GROUP BY tenant_slug
+    `).all();
+
+    const statsMap = new Map();
+    orderStats.forEach(s => statsMap.set(s.tenant_slug, s));
+
+    const enrichedTenants = tenants.map(t => {
+      const stat = statsMap.get(t.slug) || { order_count: 0, total_gmv: 0, last_order_at: null };
+      return {
+        ...t,
+        order_count: stat.order_count,
+        total_gmv: Number(Number(stat.total_gmv).toFixed(2)),
+        last_order_at: stat.last_order_at
+      };
+    });
+
+    const totalOrdersRow = db.prepare('SELECT COUNT(*) as count, COALESCE(SUM(total), 0) as total_gmv FROM orders').get();
+    const totalOrders = totalOrdersRow.count;
+    const totalGmv = Number(Number(totalOrdersRow.total_gmv).toFixed(2));
+    const ifoodSavings = Number((totalGmv * 0.20).toFixed(2)); // Média de 20% do iFood economizada
+    const averageTicket = totalOrders > 0 ? Number((totalGmv / totalOrders).toFixed(2)) : 0;
+
+    // Top 10 lojas por GMV
+    const topTenants = [...enrichedTenants]
+      .filter(t => t.order_count > 0)
+      .sort((a, b) => b.total_gmv - a.total_gmv)
+      .slice(0, 10);
+
+    // Distribuição por segmento
+    const segmentMap = {};
+    enrichedTenants.forEach(t => {
+      const seg = t.segment || 'Outros';
+      if (!segmentMap[seg]) segmentMap[seg] = { count: 0, gmv: 0, orders: 0 };
+      segmentMap[seg].count += 1;
+      segmentMap[seg].gmv += t.total_gmv;
+      segmentMap[seg].orders += t.order_count;
+    });
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      metrics: { 
+        totalStores, 
+        activeStores, 
+        trialStores,
+        suspendedStores,
+        mrr, 
+        totalOrders,
+        totalGmv,
+        ifoodSavings,
+        averageTicket
+      },
+      tenants: enrichedTenants,
+      topTenants,
+      segmentDistribution: segmentMap
+    }));
+    return;
+  }
+
+  
+
+  if (pathname === '/api/tenants' && method === 'POST') {
+    try {
+      const data = await parseJsonBody(req);
+      if (!data.name || !data.slug) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Nome e slug são obrigatórios' }));
+        return;
+      }
+
+      const id = 't_' + Date.now();
+      const slug = data.slug.toLowerCase().trim().replace(/[^a-z0-9-]/g, '-');
+
+      db.prepare(`
+        INSERT INTO tenants (id, slug, name, phone, segment, plan_price, subscription_status, logo_url, banner_url, address, lat, lng, asaas_api_key)
+        VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        slug,
+        data.name.trim(),
+        data.phone || '',
+        data.segment || 'Alimentação',
+        parseFloat(data.plan_price) || 169.00,
+        data.logo_url || 'https://images.unsplash.com/photo-1555396273-367ea4eb4db5?w=200&q=80',
+        data.banner_url || 'https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=800&q=80',
+        data.address || 'Endereço da Loja',
+        data.lat || -23.55052,
+        data.lng || -46.633308,
+        data.asaas_api_key || ''
+      );
+
+      const created = db.prepare('SELECT * FROM tenants WHERE id = ?').get(id);
+      broadcastEvent('TENANT_CREATED', created);
+
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(created));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  if (pathname.startsWith('/api/tenants/') && pathname.endsWith('/toggle-status') && method === 'PATCH') {
+    const parts = pathname.split('/');
+    const slug = parts[3];
+    const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+    if (!tenant) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Restaurante não encontrado' }));
+      return;
+    }
+
+    const newStatus = tenant.subscription_status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+    db.prepare('UPDATE tenants SET subscription_status = ? WHERE slug = ?').run(newStatus, slug);
+    broadcastEvent('TENANT_STATUS_CHANGED', { slug, subscription_status: newStatus });
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true, slug, subscription_status: newStatus }));
+    return;
+  }
+
+  
+
+  // ==========================================
+  // APIS MULTI-TENANT (LOJISTA, CARDÁPIO, MOTOBOYS, KDS)
+  // ==========================================
+
+  // GET /api/:slug/info
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/info$/) && method === 'GET') {
+    const slug = pathname.split('/')[2];
+    const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+    if (!tenant) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+      return;
+    }
+    if (!tenant.plan_tier) tenant.plan_tier = 'PRO';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(tenant));
+    return;
+  }
+
+  // POST /api/:slug/plan (Alterar Plano SaaS: START, PRO, ENTERPRISE)
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/plan$/) && method === 'POST') {
+    const slug = pathname.split('/')[2];
+    try {
+      const data = await parseJsonBody(req);
+      const tier = String(data.plan_tier || 'PRO').toUpperCase();
+      if (!['START', 'PRO', 'ENTERPRISE'].includes(tier)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' }));
+        return;
+      }
+      const prices = { START: 79.00, PRO: 149.00, ENTERPRISE: 249.00 };
+      const price = prices[tier];
+      db.prepare('UPDATE tenants SET plan_tier = ?, plan_price = ? WHERE slug = ?').run(tier, price, slug);
+      const updatedTenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+      if (!updatedTenant.plan_tier) updatedTenant.plan_tier = tier;
+      broadcastEvent('PLAN_UPDATED', { slug, plan_tier: tier, plan_price: price }, slug);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, plan_tier: tier, plan_price: price, tenant: updatedTenant }));
+      return;
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Erro ao atualizar plano: ' + e.message }));
+      return;
+    }
+  }
+
+  
+
+  // GET /api/:slug/products
+  if ((pathname.endsWith('/products') || pathname === '/api/products') && method === 'GET') {
+    let slug = 'bella-italia';
+    const match = pathname.match(/^\/api\/([a-z0-9-]+)\/products$/);
+    if (match) slug = match[1];
+
+    const products = db.prepare('SELECT * FROM products WHERE tenant_slug = ? ORDER BY category, name').all(slug);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(products));
+    return;
+  }
+
+  
+
+  // POST /api/:slug/products (Criar ou Atualizar Produto)
+  if ((pathname.endsWith('/products') || pathname === '/api/products') && method === 'POST') {
+    try {
+      let slug = 'bella-italia';
+      const match = pathname.match(/^\/api\/([a-z0-9-]+)\/products$/);
+      if (match) slug = match[1];
+
+      const data = await parseJsonBody(req);
+      if (!data.name || !data.price) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Nome e preço são obrigatórios' }));
+        return;
+      }
+
+      const optionsJson = data.options 
+        ? (typeof data.options === 'string' ? data.options : JSON.stringify(data.options))
+        : (data.options_json || null);
+
+      if (data.id) {
+        // Atualizar produto existente
+        db.prepare(`
+          UPDATE products 
+          SET name = ?, description = ?, price = ?, category = ?, image_url = ?, options_json = ?
+          WHERE id = ? AND tenant_slug = ?
+        `).run(
+          data.name.trim(),
+          data.description || '',
+          parseFloat(data.price),
+          data.category || 'geral',
+          data.image_url || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80',
+          optionsJson,
+          data.id,
+          slug
+        );
+        const updated = db.prepare('SELECT * FROM products WHERE id = ?').get(data.id);
+        broadcastEvent('PRODUCT_UPDATED', updated, slug);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(updated));
+        return;
+      }
+
+      const id = 'p_' + Date.now();
+      db.prepare(`
+        INSERT INTO products (id, tenant_slug, name, description, price, category, image_url, is_paused, options_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+      `).run(
+        id,
+        slug,
+        data.name.trim(),
+        data.description || '',
+        parseFloat(data.price),
+        data.category || 'geral',
+        data.image_url || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80',
+        optionsJson
+      );
+
+      const created = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
+      broadcastEvent('PRODUCT_UPDATED', created, slug);
+
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(created));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  // PATCH /api/products/:id/toggle-pause (1-Clique para pausar item esgotado)
+  if (pathname.startsWith('/api/products/') && pathname.endsWith('/toggle-pause') && method === 'PATCH') {
+    const parts = pathname.split('/');
+    const prodId = parts[3];
+    const product = db.prepare('SELECT * FROM products WHERE id = ?').get(prodId);
+    if (!product) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Produto não encontrado' }));
+      return;
+    }
+
+    const newPaused = product.is_paused === 1 ? 0 : 1;
+    db.prepare('UPDATE products SET is_paused = ? WHERE id = ?').run(newPaused, prodId);
+    broadcastEvent('PRODUCT_PAUSED_CHANGED', { id: prodId, is_paused: newPaused }, product.tenant_slug);
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true, id: prodId, is_paused: newPaused }));
+    return;
+  }
+
+  
+
+  // DELETE /api/products/:id
+  if (pathname.startsWith('/api/products/') && method === 'DELETE') {
+    const parts = pathname.split('/');
+    const prodId = parts[3];
+    const product = db.prepare('SELECT * FROM products WHERE id = ?').get(prodId);
+    if (product) {
+      db.prepare('DELETE FROM products WHERE id = ?').run(prodId);
+      broadcastEvent('PRODUCT_UPDATED', { deletedId: prodId }, product.tenant_slug);
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true, id: prodId }));
+    return;
+  }
+
+  
+
+  // ==========================================
+  // FROTA DE MOTOBOYS DA LOJA
+  // ==========================================
+
+  // GET /api/:slug/drivers
+  if ((pathname.endsWith('/drivers') || pathname === '/api/drivers') && method === 'GET') {
+    let slug = 'bella-italia';
+    const match = pathname.match(/^\/api\/([a-z0-9-]+)\/drivers$/);
+    if (match) slug = match[1];
+
+    const drivers = db.prepare('SELECT * FROM drivers WHERE tenant_slug = ? ORDER BY name').all(slug);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(drivers));
+    return;
+  }
+
+  
+
+  // POST /api/:slug/drivers (Cadastrar motoboy na loja)
+  if ((pathname.endsWith('/drivers') || pathname === '/api/drivers') && method === 'POST') {
+    try {
+      let slug = 'bella-italia';
+      const match = pathname.match(/^\/api\/([a-z0-9-]+)\/drivers$/);
+      if (match) slug = match[1];
+
+      const data = await parseJsonBody(req);
+      if (!data.name) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Nome do motoboy é obrigatório' }));
+        return;
+      }
+
+      const id = 'd_' + Date.now();
+      const tenant = db.prepare('SELECT lat, lng FROM tenants WHERE slug = ?').get(slug);
+      const baseLat = tenant ? tenant.lat : -23.55052;
+      const baseLng = tenant ? tenant.lng : -46.633308;
+
+      db.prepare(`
+        INSERT INTO drivers (id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, lat, lng)
+        VALUES (?, ?, ?, ?, ?, ?, 'AVAILABLE', ?, ?)
+      `).run(
+        id,
+        slug,
+        data.name.trim(),
+        data.phone || '',
+        data.vehicle || 'Moto',
+        parseFloat(data.fee_per_delivery) || 6.00,
+        baseLat + (Math.random() - 0.5) * 0.01,
+        baseLng + (Math.random() - 0.5) * 0.01
+      );
+
+      const created = db.prepare('SELECT * FROM drivers WHERE id = ?').get(id);
+      broadcastEvent('DRIVERS_UPDATED', { action: 'CREATED', driver: created }, slug);
+
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(created));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  // DELETE /api/drivers/:id (Remover motoboy da loja)
+  if (pathname.startsWith('/api/drivers/') && method === 'DELETE') {
+    const parts = pathname.split('/');
+    const driverId = parts[3];
+    const driver = db.prepare('SELECT * FROM drivers WHERE id = ?').get(driverId);
+    if (driver) {
+      db.prepare('DELETE FROM drivers WHERE id = ?').run(driverId);
+      broadcastEvent('DRIVERS_UPDATED', { action: 'DELETED', driverId }, driver.tenant_slug);
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true, driverId }));
+    return;
+  }
+
+  
+
+  // POST /api/drivers/:id/location (Atualizar GPS do motoboy)
+  if (pathname.startsWith('/api/drivers/') && pathname.endsWith('/location') && method === 'POST') {
+    const parts = pathname.split('/');
+    const driverId = parts[3];
+    try {
+      const { lat, lng } = await parseJsonBody(req);
+      db.prepare('UPDATE drivers SET lat = ?, lng = ? WHERE id = ?').run(lat, lng, driverId);
+      const driver = db.prepare('SELECT * FROM drivers WHERE id = ?').get(driverId);
+      broadcastEvent('DRIVER_LOCATION_UPDATED', { driverId, lat, lng }, driver ? driver.tenant_slug : null);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, driverId, lat, lng }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  // GET /api/:slug/settlement (Fechamento financeiro da noite por motoboy)
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/settlement$/) && method === 'GET') {
+    const slug = pathname.split('/')[2];
+    const drivers = db.prepare('SELECT * FROM drivers WHERE tenant_slug = ?').all(slug);
+
+    const report = drivers.map(d => {
+      const deliveries = db.prepare(`
+        SELECT COUNT(*) as count FROM orders 
+        WHERE tenant_slug = ? AND driver_id = ? AND status = 'DELIVERED'
+      `).get(slug, d.id).count;
+
+      const fee = d.fee_per_delivery || 6.00;
+      return {
+        driverId: d.id,
+        driverName: d.name,
+        vehicle: d.vehicle,
+        phone: d.phone,
+        deliveriesCount: deliveries,
+        feePerDelivery: fee,
+        totalEarnings: deliveries * fee
+      };
+    });
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(report));
+    return;
+  }
+
+  
+
+  // ==========================================
+  // PEDIDOS & INTEGRAÇÃO PIX ASAAS
+  // ==========================================
+
+  // GET /api/:slug/orders
+  if (!pathname.startsWith('/api/v1/') && (pathname.endsWith('/orders') || pathname === '/api/orders') && method === 'GET') {
+    let slug = 'bella-italia';
+    const match = pathname.match(/^\/api\/([a-z0-9-]+)\/orders$/);
+    if (match) slug = match[1];
+
+    const orders = db.prepare('SELECT * FROM orders WHERE tenant_slug = ? ORDER BY created_at DESC').all(slug);
+    const formatted = orders.map(o => ({
+      ...o,
+      items: JSON.parse(o.items_json || '[]')
+    }));
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(formatted));
+    return;
+  }
+
+  
+
+  // GET /api/orders/:id/status (Consultar status individual de pedido/pagamento)
+  if (pathname.match(/^\/api\/orders\/([a-z0-9_-]+)\/status$/) && method === 'GET') {
+    const orderId = pathname.split('/')[3];
+    const order = db.prepare('SELECT id, order_number, status, payment_status, pin_code, total FROM orders WHERE id = ?').get(orderId);
+    if (!order) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Pedido não encontrado' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(order));
+    return;
+  }
+
+  
+
+  // POST /api/:slug/orders (Criar Pedido com PIX Asaas)
+  if (!pathname.startsWith('/api/v1/') && (pathname.endsWith('/orders') || pathname === '/api/orders') && method === 'POST') {
+    try {
+      let slug = 'bella-italia';
+      const match = pathname.match(/^\/api\/([a-z0-9-]+)\/orders$/);
+      if (match) slug = match[1];
+
+      const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+      if (tenant && tenant.subscription_status === 'SUSPENDED') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Esta loja está temporariamente indisponível para pedidos.' }));
+        return;
+      }
+      if (tenant && tenant.is_open === 0) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Esta loja está fechada no momento e não está recebendo novos pedidos.' }));
+        return;
+      }
+
+      const data = await parseJsonBody(req);
+      const orderId = 'ord_' + Date.now();
+      const pinCode = Math.floor(1000 + Math.random() * 9000).toString();
+      
+      const lastOrder = db.prepare('SELECT MAX(order_number) as max_num FROM orders WHERE tenant_slug = ?').get(slug);
+      const nextNum = (lastOrder && lastOrder.max_num) ? lastOrder.max_num + 1 : 1001;
+
+      const subtotal = data.items.reduce((acc, item) => acc + (item.price * item.qty), 0);
+      const deliveryMode = data.delivery_mode || 'DELIVERY'; // 'DELIVERY' ou 'PICKUP'
+      let deliveryFee = 0.00;
+
+      if (deliveryMode === 'DELIVERY') {
+        const zone = db.prepare('SELECT * FROM delivery_zones WHERE tenant_slug = ? AND name = ? AND is_active = 1').get(slug, data.neighborhood);
+        if (zone) {
+          deliveryFee = zone.fee;
+          if (subtotal < zone.min_order) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              error: `Pedido mínimo para o bairro ${zone.name} é de R$ ${zone.min_order.toFixed(2)}. Faltam R$ ${(zone.min_order - subtotal).toFixed(2)}.`
+            }));
+            return;
+          }
+        } else {
+          deliveryFee = data.delivery_fee !== undefined ? parseFloat(data.delivery_fee) : 6.00;
+        }
+      } else {
+        deliveryFee = 0.00;
+      }
+
+      // Aplicação de Cupom de Desconto
+      let discount = 0.00;
+      let couponCode = null;
+      if (data.coupon_code) {
+        const code = String(data.coupon_code).trim().toUpperCase();
+        const cp = db.prepare('SELECT * FROM coupons WHERE tenant_slug = ? AND code = ? AND is_active = 1').get(slug, code);
+        if (cp) {
+          const isExpired = cp.expires_at && new Date(cp.expires_at) < new Date();
+          const isLimitReached = cp.max_uses > 0 && cp.times_used >= cp.max_uses;
+          if (!isExpired && !isLimitReached && subtotal >= cp.min_order) {
+            if (cp.discount_type === 'PERCENT') {
+              discount = subtotal * (cp.discount_value / 100);
+            } else {
+              discount = Math.min(cp.discount_value, subtotal);
+            }
+            discount = parseFloat(discount.toFixed(2));
+            couponCode = cp.code;
+            db.prepare('UPDATE coupons SET times_used = times_used + 1 WHERE id = ?').run(cp.id);
+          }
+        }
+      }
+
+      const total = Math.max(0, parseFloat((subtotal - discount + deliveryFee).toFixed(2)));
+
+      // Coordenadas simuladas realistas ao redor do restaurante para plotar no mapa
+      const baseLat = tenant ? tenant.lat : -23.55052;
+      const baseLng = tenant ? tenant.lng : -46.633308;
+      const orderLat = baseLat + (Math.random() - 0.5) * 0.02;
+      const orderLng = baseLng + (Math.random() - 0.5) * 0.02;
+
+      // Geração do Pagamento Asaas PIX
+      let paymentId = null;
+      let pixPayload = null;
+      let pixQrCodeUrl = null;
+      let paymentStatus = 'PENDING_ON_DELIVERY';
+      let initialStatus = 'NEW';
+      let isLiveAsaas = false;
+
+      const isPix = (data.payment_method || 'PIX') === 'PIX';
+
+      if (isPix) {
+        const pixRes = await asaas.createPixCharge({
+          tenant,
+          order: { id: orderId, order_number: nextNum, total },
+          customer: { name: data.customer_name, phone: data.customer_phone }
+        });
+        paymentId = pixRes.paymentId;
+        pixPayload = pixRes.pixPayload;
+        pixQrCodeUrl = pixRes.pixQrCodeUrl;
+        isLiveAsaas = pixRes.isLiveAsaas;
+        paymentStatus = 'WAITING_PAYMENT';
+        initialStatus = 'AWAITING_PAYMENT';
+      }
+
+      db.prepare(`
+        INSERT INTO orders (
+          id, tenant_slug, order_number, customer_name, customer_phone, customer_address, 
+          neighborhood, items_json, subtotal, delivery_fee, total, 
+          payment_method, payment_status, status, pin_code, lat, lng,
+          payment_id, pix_payload, pix_qrcode_url, delivery_mode, discount, coupon_code
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        orderId,
+        slug,
+        nextNum,
+        data.customer_name,
+        data.customer_phone,
+        data.customer_address,
+        data.neighborhood || 'Centro',
+        JSON.stringify(data.items),
+        subtotal,
+        deliveryFee,
+        total,
+        data.payment_method || 'PIX',
+        paymentStatus,
+        initialStatus,
+        pinCode,
+        orderLat,
+        orderLng,
+        paymentId,
+        pixPayload,
+        pixQrCodeUrl,
+        deliveryMode,
+        discount,
+        couponCode
+      );
+
+      const createdOrder = {
+        id: orderId,
+        tenant_slug: slug,
+        order_number: nextNum,
+        customer_name: data.customer_name,
+        customer_phone: data.customer_phone,
+        customer_address: data.customer_address,
+        neighborhood: data.neighborhood || 'Centro',
+        items: data.items,
+        subtotal,
+        delivery_fee: deliveryFee,
+        discount,
+        coupon_code: couponCode,
+        total,
+        delivery_mode: deliveryMode,
+        payment_method: data.payment_method || 'PIX',
+        payment_status: paymentStatus,
+        status: initialStatus,
+        pin_code: pinCode,
+        lat: orderLat,
+        lng: orderLng,
+        payment_id: paymentId,
+        pix_payload: pixPayload,
+        pix_qrcode_url: pixQrCodeUrl,
+        is_live_asaas: isLiveAsaas
+      };
+
+      if (initialStatus === 'NEW') {
+        broadcastEvent('ORDER_CREATED', createdOrder, slug);
+      } else {
+        broadcastEvent('ORDER_AWAITING_PAYMENT', createdOrder, slug);
+        // Notificar cliente no WhatsApp com chave PIX
+        whatsapp.notifyOrderCreated(tenant, createdOrder, `http://${req.headers.host}`).then(log => {
+          broadcastEvent('WHATSAPP_SENT', log, slug);
+        }).catch(() => {});
+      }
+
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(createdOrder));
+    } catch (err) {
+      console.error('Erro ao criar pedido:', err);
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  // =========================================================================
+  // GESTÃO DE EQUIPE & OPERADORES DA LOJA (RBAC)
+  // =========================================================================
+
+  // GET /api/:slug/users (Listar operadores da loja)
+  const getUsersMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/users$/);
+  if (getUsersMatch && method === 'GET') {
+    const slug = getUsersMatch[1];
+    let users = db.prepare('SELECT id, tenant_slug, name, pin, role, is_active, created_at FROM store_users WHERE tenant_slug = ? ORDER BY role, name').all(slug);
+    if (!users || users.length === 0) {
+      const defaultUsers = [
+        { id: 'usr_' + Date.now() + '_1', tenant_slug: slug, name: 'Gerente Geral', pin: '1234', role: 'ADMIN', is_active: 1 },
+        { id: 'usr_' + Date.now() + '_2', tenant_slug: slug, name: 'Operador de Caixa', pin: '1111', role: 'CASHIER', is_active: 1 },
+        { id: 'usr_' + Date.now() + '_3', tenant_slug: slug, name: 'Pizzaiolo / Cozinha', pin: '0000', role: 'KITCHEN', is_active: 1 }
+      ];
+      for (const u of defaultUsers) {
+        db.prepare('INSERT INTO store_users (id, tenant_slug, name, pin, role, is_active) VALUES (?, ?, ?, ?, ?, ?)').run(
+          u.id, u.tenant_slug, u.name, u.pin, u.role, u.is_active
+        );
+      }
+      users = db.prepare('SELECT id, tenant_slug, name, pin, role, is_active, created_at FROM store_users WHERE tenant_slug = ? ORDER BY role, name').all(slug);
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(users));
+    return;
+  }
+
+  // POST /api/:slug/users (Criar novo operador)
+  if (getUsersMatch && method === 'POST') {
+    try {
+      const slug = getUsersMatch[1];
+      const data = await parseJsonBody(req);
+      if (!data.name || !data.pin) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Nome e PIN são obrigatórios.' }));
+        return;
+      }
+
+      // Verificar se PIN já existe na mesma loja
+      const existingPin = db.prepare('SELECT id FROM store_users WHERE tenant_slug = ? AND pin = ?').get(slug, String(data.pin).trim());
+      if (existingPin) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Este PIN já está sendo usado por outro operador desta loja.' }));
+        return;
+      }
+
+      const id = 'usr_' + Date.now();
+      const role = data.role || 'CASHIER';
+      db.prepare(`
+        INSERT INTO store_users (id, tenant_slug, name, pin, role, is_active)
+        VALUES (?, ?, ?, ?, ?, 1)
+      `).run(id, slug, data.name.trim(), String(data.pin).trim(), role);
+
+      const created = db.prepare('SELECT id, tenant_slug, name, pin, role, is_active FROM store_users WHERE id = ?').get(id);
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, user: created }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // =========================================================================
+  // MÓDULO: CONTROLE DE MESAS & COMANDAS (SALÃO / DINE-IN)
+  // =========================================================================
+
+  // GET /api/:slug/tables (Listar mesas e comandas com status em tempo real)
+  const getTablesMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables$/);
+  if (getTablesMatch && method === 'GET') {
+    const slug = getTablesMatch[1];
+    let tables = db.prepare('SELECT * FROM dining_tables WHERE tenant_slug = ? ORDER BY table_number ASC').all(slug);
+    
+    // Auto-seed mesas se loja nova
+    if (!tables || tables.length === 0) {
+      const defaultTables = [
+        { id: 'tbl_1', table_number: 1, name: 'Mesa 01', capacity: 2 },
+        { id: 'tbl_2', table_number: 2, name: 'Mesa 02', capacity: 4 },
+        { id: 'tbl_3', table_number: 3, name: 'Mesa 03', capacity: 4 },
+        { id: 'tbl_4', table_number: 4, name: 'Mesa 04 (Salão Central)', capacity: 6 },
+        { id: 'tbl_5', table_number: 5, name: 'Mesa 05', capacity: 4 },
+        { id: 'tbl_6', table_number: 6, name: 'Mesa 06', capacity: 4 },
+        { id: 'tbl_7', table_number: 7, name: 'Mesa 07 (Varanda)', capacity: 2 },
+        { id: 'tbl_8', table_number: 8, name: 'Mesa 08 (Varanda)', capacity: 2 },
+        { id: 'tbl_9', table_number: 9, name: 'Mesa 09 (Família)', capacity: 6 },
+        { id: 'tbl_10', table_number: 10, name: 'Mesa 10 (Espaço VIP)', capacity: 8 }
+      ];
+      for (const t of defaultTables) {
+        db.prepare(`
+          INSERT INTO dining_tables (id, tenant_slug, table_number, name, capacity, status, people_count, total_amount)
+          VALUES (?, ?, ?, ?, ?, 'AVAILABLE', 2, 0.00)
+        `).run(t.id, slug, t.table_number, t.name, t.capacity);
+      }
+      tables = db.prepare('SELECT * FROM dining_tables WHERE tenant_slug = ? ORDER BY table_number ASC').all(slug);
+    }
+
+    // Para mesas ocupadas ou fechando conta, recalcular e anexar pedidos ativos
+    for (const t of tables) {
+      if (t.status !== 'AVAILABLE') {
+        const activeOrders = db.prepare(`
+          SELECT id, order_number, customer_name, items_json, subtotal, delivery_fee, total, payment_status, status, created_at
+          FROM orders 
+          WHERE tenant_slug = ? AND table_number = ? AND status != 'CANCELLED' AND payment_status != 'PAID'
+          ORDER BY created_at ASC
+        `).all(slug, t.table_number);
+
+        t.orders = activeOrders.map(o => {
+          let parsedItems = [];
+          try { parsedItems = JSON.parse(o.items_json); } catch (e) {}
+          return { ...o, items: parsedItems };
+        });
+
+        // Recalcular total real somando todas as rodadas
+        const sumTotal = activeOrders.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+        t.total_amount = sumTotal;
+      } else {
+        t.orders = [];
+        t.total_amount = 0.00;
+      }
+    }
+
+    // Estatísticas operacionais do Salão
+    const stats = {
+      total_tables: tables.length,
+      available_tables: tables.filter(t => t.status === 'AVAILABLE').length,
+      occupied_tables: tables.filter(t => t.status === 'OCCUPIED').length,
+      billing_tables: tables.filter(t => t.status === 'BILLING').length,
+      total_revenue_open: tables.reduce((acc, t) => acc + (t.total_amount || 0), 0)
+    };
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ tables, stats }));
+    return;
+  }
+
+  // POST /api/:slug/tables (Criar nova mesa ou comanda avulsa)
+  if (getTablesMatch && method === 'POST') {
+    try {
+      const slug = getTablesMatch[1];
+      const data = await parseJsonBody(req);
+      const tableNumber = parseInt(data.table_number, 10);
+      if (!tableNumber) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Número da mesa é obrigatório.' }));
+        return;
+      }
+
+      const existing = db.prepare('SELECT id FROM dining_tables WHERE tenant_slug = ? AND table_number = ?').get(slug, tableNumber);
+      if (existing) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `A Mesa ${tableNumber} já está cadastrada.` }));
+        return;
+      }
+
+      const id = 'tbl_' + Date.now();
+      const name = data.name ? data.name.trim() : `Mesa ${tableNumber}`;
+      const capacity = parseInt(data.capacity, 10) || 4;
+
+      db.prepare(`
+        INSERT INTO dining_tables (id, tenant_slug, table_number, name, capacity, status, people_count, total_amount)
+        VALUES (?, ?, ?, ?, ?, 'AVAILABLE', 2, 0.00)
+      `).run(id, slug, tableNumber, name, capacity);
+
+      broadcastEvent('tables_updated', { action: 'table_created', table_number: tableNumber }, slug);
+
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, message: 'Mesa cadastrada com sucesso!' }));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // POST /api/:slug/tables/:id/open (Abrir mesa / Iniciar comanda)
+  const openTableMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables\/([a-zA-Z0-9_-]+)\/open$/);
+  if (openTableMatch && method === 'POST') {
+    try {
+      const slug = openTableMatch[1];
+      const tableId = openTableMatch[2];
+      const data = await parseJsonBody(req);
+
+      const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
+      if (!table) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Mesa não encontrada.' }));
+        return;
+      }
+
+      const customerName = data.customer_name ? data.customer_name.trim() : `Mesa ${table.table_number}`;
+      const peopleCount = parseInt(data.people_count, 10) || 2;
+      const waiterName = data.waiter_name ? data.waiter_name.trim() : 'Atendimento Salão';
+      const notes = data.notes ? data.notes.trim() : '';
+      const openedAt = new Date().toISOString();
+
+      db.prepare(`
+        UPDATE dining_tables 
+        SET status = 'OCCUPIED', customer_name = ?, people_count = ?, waiter_name = ?, notes = ?, opened_at = ?, total_amount = 0.00
+        WHERE id = ?
+      `).run(customerName, peopleCount, waiterName, notes, openedAt, tableId);
+
+      broadcastEvent('tables_updated', { action: 'table_opened', table_id: tableId, table_number: table.table_number }, slug);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, message: `Mesa ${table.table_number} aberta com sucesso!` }));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // POST /api/:slug/tables/:id/order (Lançar rodada de itens na mesa -> envia para KDS Cozinha)
+  const orderTableMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables\/([a-zA-Z0-9_-]+)\/order$/);
+  if (orderTableMatch && method === 'POST') {
+    try {
+      const slug = orderTableMatch[1];
+      const tableId = orderTableMatch[2];
+      const data = await parseJsonBody(req);
+
+      const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
+      if (!table) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Mesa não encontrada.' }));
+        return;
+      }
+
+      if (!data.items || !Array.isArray(data.items) || data.items.length === 0) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Informe pelo menos um item para enviar à cozinha.' }));
+        return;
+      }
+
+      const orderId = 'ord_' + Date.now();
+      const pinCode = Math.floor(1000 + Math.random() * 9000).toString();
+
+      const lastOrder = db.prepare('SELECT MAX(order_number) as max_num FROM orders WHERE tenant_slug = ?').get(slug);
+      const nextNum = (lastOrder && lastOrder.max_num) ? lastOrder.max_num + 1 : 1001;
+
+      const subtotal = data.items.reduce((acc, item) => {
+        const itemPrice = Number(item.price) || 0;
+        const addonsPrice = Array.isArray(item.addons) ? item.addons.reduce((sum, a) => sum + (Number(a.price) || 0), 0) : 0;
+        return acc + ((itemPrice + addonsPrice) * (Number(item.qty) || 1));
+      }, 0);
+
+      const total = parseFloat(subtotal.toFixed(2));
+      const customerName = table.customer_name || `Mesa ${table.table_number}`;
+
+      db.prepare(`
+        INSERT INTO orders (
+          id, tenant_slug, order_number, customer_name, customer_phone,
+          customer_address, neighborhood, items_json, subtotal, delivery_fee,
+          total, payment_method, payment_status, status, pin_code, table_number, order_type
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        orderId, slug, nextNum,
+        `${customerName} [MESA ${table.table_number}]`,
+        '(Salão)',
+        `Salão • Mesa ${table.table_number}`,
+        'Salão',
+        JSON.stringify(data.items),
+        subtotal,
+        0.00,
+        total,
+        'A_COMBINAR',
+        'PENDING',
+        'PREPARING',
+        pinCode,
+        table.table_number,
+        'DINE_IN'
+      );
+
+      // Atualizar total da mesa
+      const newTotal = (Number(table.total_amount) || 0) + total;
+      db.prepare('UPDATE dining_tables SET total_amount = ? WHERE id = ?').run(newTotal, tableId);
+
+      const newOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+
+      // Notificar Cozinha (KDS) e Painel de Mesas em tempo real
+      broadcastEvent('order_created', newOrder, slug);
+      broadcastEvent('tables_updated', { action: 'order_added', table_id: tableId, order_id: orderId }, slug);
+
+      // Disparar Webhook para PDVs externos integrados
+      dispatchWebhook(slug, 'order.created', newOrder).catch(() => {});
+
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, order: newOrder, message: 'Pedido lançado e enviado para a cozinha!' }));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // POST /api/:slug/tables/:id/bill (Pedir a conta / Imprimir prévia da comanda)
+  const billTableMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables\/([a-zA-Z0-9_-]+)\/bill$/);
+  if (billTableMatch && method === 'POST') {
+    try {
+      const slug = billTableMatch[1];
+      const tableId = billTableMatch[2];
+
+      db.prepare("UPDATE dining_tables SET status = 'BILLING' WHERE id = ? AND tenant_slug = ?").run(tableId, slug);
+      broadcastEvent('tables_updated', { action: 'bill_requested', table_id: tableId }, slug);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, message: 'Conta solicitada. Mesa aguardando fechamento!' }));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // POST /api/:slug/tables/:id/close (Fechar mesa, receber pagamento e liberar)
+  const closeTableMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables\/([a-zA-Z0-9_-]+)\/close$/);
+  if (closeTableMatch && method === 'POST') {
+    try {
+      const slug = closeTableMatch[1];
+      const tableId = closeTableMatch[2];
+      const data = await parseJsonBody(req);
+
+      const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
+      if (!table) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Mesa não encontrada.' }));
+        return;
+      }
+
+      const paymentMethod = data.payment_method || 'DINHEIRO';
+
+      // Marcar todos os pedidos desta mesa como pagos e finalizados
+      db.prepare(`
+        UPDATE orders 
+        SET payment_status = 'PAID', status = 'DELIVERED', payment_method = ?
+        WHERE tenant_slug = ? AND table_number = ? AND payment_status != 'PAID'
+      `).run(paymentMethod, slug, table.table_number);
+
+      // Liberar mesa
+      db.prepare(`
+        UPDATE dining_tables 
+        SET status = 'AVAILABLE', customer_name = NULL, people_count = 2, waiter_name = NULL, opened_at = NULL, total_amount = 0.00, notes = NULL
+        WHERE id = ?
+      `).run(tableId);
+
+      broadcastEvent('order_updated', { table_closed: true, table_number: table.table_number }, slug);
+      broadcastEvent('tables_updated', { action: 'table_closed', table_id: tableId, table_number: table.table_number }, slug);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, message: `Mesa ${table.table_number} recebida e liberada com sucesso!` }));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // DELETE /api/:slug/tables/:id (Excluir mesa)
+  const deleteTableMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables\/([a-zA-Z0-9_-]+)$/);
+  if (deleteTableMatch && method === 'DELETE') {
+    try {
+      const slug = deleteTableMatch[1];
+      const tableId = deleteTableMatch[2];
+
+      const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
+      if (!table) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Mesa não encontrada.' }));
+        return;
+      }
+      if (table.status !== 'AVAILABLE') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Não é possível excluir uma mesa ocupada ou em conferência de conta.' }));
+        return;
+      }
+
+      db.prepare('DELETE FROM dining_tables WHERE id = ?').run(tableId);
+      broadcastEvent('tables_updated', { action: 'table_deleted', table_id: tableId }, slug);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, message: 'Mesa excluída com sucesso.' }));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // =========================================================================
+  // MÓDULO: FECHAMENTO DE TURNO / SANGRIA, SUPRIMENTO E CAIXA PDV
+  // =========================================================================
+
+  // GET /api/:slug/cash-shift/current (Consultar turno de caixa ativo)
+  const currentCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/current$/);
+  if (currentCashShiftMatch && method === 'GET') {
+    const slug = currentCashShiftMatch[1];
+    const shift = db.prepare('SELECT * FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\' ORDER BY opened_at DESC LIMIT 1').get(slug);
+
+    if (!shift) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ shift: null, isOpen: false, message: 'Nenhum turno de caixa aberto.' }));
+      return;
+    }
+
+    // Movimentações do turno
+    const movements = db.prepare('SELECT * FROM cash_movements WHERE shift_id = ? ORDER BY created_at ASC').all(shift.id);
+
+    const totalSupplements = movements.filter(m => m.type === 'SUPPLEMENT').reduce((sum, m) => sum + Number(m.amount), 0);
+    const totalBleeds = movements.filter(m => m.type === 'BLEED').reduce((sum, m) => sum + Number(m.amount), 0);
+
+    // Vendas pagas desde a abertura deste turno
+    const orders = db.prepare(`
+      SELECT id, order_number, total, payment_method, payment_status, created_at 
+      FROM orders 
+      WHERE tenant_slug = ? AND payment_status = 'PAID' AND created_at >= ?
+      ORDER BY created_at ASC
+    `).all(slug, shift.opened_at);
+
+    const cashSales = orders.filter(o => o.payment_method === 'DINHEIRO').reduce((sum, o) => sum + Number(o.total), 0);
+    const creditSales = orders.filter(o => o.payment_method === 'CARTAO_CREDITO').reduce((sum, o) => sum + Number(o.total), 0);
+    const debitSales = orders.filter(o => o.payment_method === 'CARTAO_DEBITO').reduce((sum, o) => sum + Number(o.total), 0);
+    const pixSales = orders.filter(o => o.payment_method === 'PIX' || o.payment_method === 'PIX_ONLINE').reduce((sum, o) => sum + Number(o.total), 0);
+    const otherSales = orders.filter(o => !['DINHEIRO', 'CARTAO_CREDITO', 'CARTAO_DEBITO', 'PIX', 'PIX_ONLINE'].includes(o.payment_method)).reduce((sum, o) => sum + Number(o.total), 0);
+    const totalSales = cashSales + creditSales + debitSales + pixSales + otherSales;
+
+    // Dinheiro que DEVE estar fisicamente na gaveta
+    const expectedCashInDrawer = Number(shift.initial_balance) + totalSupplements - totalBleeds + cashSales;
+
+    const summary = {
+      initial_balance: Number(shift.initial_balance),
+      total_supplements: totalSupplements,
+      total_bleeds: totalBleeds,
+      cash_sales: cashSales,
+      credit_sales: creditSales,
+      debit_sales: debitSales,
+      pix_sales: pixSales,
+      other_sales: otherSales,
+      total_sales: totalSales,
+      orders_count: orders.length,
+      expected_cash: expectedCashInDrawer
+    };
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ shift, isOpen: true, movements, orders, summary }));
+    return;
+  }
+
+  // POST /api/:slug/cash-shift/open (Abrir novo turno de caixa com fundo de troco)
+  const openCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/open$/);
+  if (openCashShiftMatch && method === 'POST') {
+    try {
+      const slug = openCashShiftMatch[1];
+      const data = await parseJsonBody(req);
+
+      const activeShift = db.prepare('SELECT id, shift_number FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\'').get(slug);
+      if (activeShift) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `Já existe o Turno #${activeShift.shift_number} aberto. Feche-o antes de abrir um novo.` }));
+        return;
+      }
+
+      const lastShift = db.prepare('SELECT MAX(shift_number) as max_num FROM cash_shifts WHERE tenant_slug = ?').get(slug);
+      const nextShiftNum = (lastShift && lastShift.max_num) ? lastShift.max_num + 1 : 1;
+
+      const shiftId = 'shift_' + Date.now();
+      const initialBalance = parseFloat(data.initial_balance) || 0.00;
+      const openedBy = data.opened_by ? data.opened_by.trim() : 'Operador';
+      const notes = data.notes ? data.notes.trim() : '';
+      const openedAt = new Date().toISOString();
+
+      db.prepare(`
+        INSERT INTO cash_shifts (id, tenant_slug, shift_number, opened_by, initial_balance, status, opened_at, notes)
+        VALUES (?, ?, ?, ?, ?, 'OPEN', ?, ?)
+      `).run(shiftId, slug, nextShiftNum, openedBy, initialBalance, openedAt, notes);
+
+      broadcastEvent('cash_shift_updated', { action: 'shift_opened', shift_number: nextShiftNum }, slug);
+
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, message: `Turno #${nextShiftNum} aberto com sucesso! Fundo inicial: R$ ${initialBalance.toFixed(2)}` }));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // POST /api/:slug/cash-shift/movement (Registrar Sangria ou Suprimento)
+  const movementCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/movement$/);
+  if (movementCashShiftMatch && method === 'POST') {
+    try {
+      const slug = movementCashShiftMatch[1];
+      const data = await parseJsonBody(req);
+
+      const activeShift = db.prepare('SELECT * FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\'').get(slug);
+      if (!activeShift) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Nenhum turno de caixa aberto para registrar movimentação.' }));
+        return;
+      }
+
+      const type = (data.type || '').toUpperCase(); // 'SUPPLEMENT' ou 'BLEED'
+      if (!['SUPPLEMENT', 'BLEED'].includes(type)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Tipo de movimentação inválido. Use SUPPLEMENT (Suprimento) ou BLEED (Sangria).' }));
+        return;
+      }
+
+      const amount = parseFloat(data.amount);
+      if (!amount || amount <= 0) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Informe um valor maior que zero.' }));
+        return;
+      }
+
+      const reason = data.reason ? data.reason.trim() : (type === 'BLEED' ? 'Sangria de Caixa' : 'Suprimento de Troco');
+      const operatorName = data.operator_name ? data.operator_name.trim() : 'Operador';
+      const movementId = 'mov_' + Date.now();
+
+      db.prepare(`
+        INSERT INTO cash_movements (id, tenant_slug, shift_id, type, amount, reason, operator_name)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(movementId, slug, activeShift.id, type, amount, reason, operatorName);
+
+      broadcastEvent('cash_shift_updated', { action: 'movement_added', type, amount }, slug);
+
+      const typeLabel = type === 'BLEED' ? 'Sangria realizada' : 'Suprimento adicionado';
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, message: `${typeLabel} com sucesso! Valor: R$ ${amount.toFixed(2)}` }));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // POST /api/:slug/cash-shift/close (Fechamento de Caixa com conferência cega/informada)
+  const closeCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/close$/);
+  if (closeCashShiftMatch && method === 'POST') {
+    try {
+      const slug = closeCashShiftMatch[1];
+      const data = await parseJsonBody(req);
+
+      const activeShift = db.prepare('SELECT * FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\'').get(slug);
+      if (!activeShift) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Nenhum turno de caixa aberto para fechar.' }));
+        return;
+      }
+
+      // Calcular valores esperados no momento do fechamento
+      const movements = db.prepare('SELECT * FROM cash_movements WHERE shift_id = ?').all(activeShift.id);
+      const totalSupplements = movements.filter(m => m.type === 'SUPPLEMENT').reduce((sum, m) => sum + Number(m.amount), 0);
+      const totalBleeds = movements.filter(m => m.type === 'BLEED').reduce((sum, m) => sum + Number(m.amount), 0);
+
+      const orders = db.prepare(`
+        SELECT total, payment_method 
+        FROM orders 
+        WHERE tenant_slug = ? AND payment_status = 'PAID' AND created_at >= ?
+      `).all(slug, activeShift.opened_at);
+
+      const cashSales = orders.filter(o => o.payment_method === 'DINHEIRO').reduce((sum, o) => sum + Number(o.total), 0);
+      const expectedCashInDrawer = Number(activeShift.initial_balance) + totalSupplements - totalBleeds + cashSales;
+
+      // Valores contados informados pelo operador
+      const finalCashCounted = parseFloat(data.final_cash_counted) || 0.00;
+      const finalCreditCounted = parseFloat(data.final_credit_counted) || 0.00;
+      const finalDebitCounted = parseFloat(data.final_debit_counted) || 0.00;
+      const finalPixCounted = parseFloat(data.final_pix_counted) || 0.00;
+
+      // Diferença em dinheiro (sobra positiva, falta negativa)
+      const differenceCash = parseFloat((finalCashCounted - expectedCashInDrawer).toFixed(2));
+      const closedAt = new Date().toISOString();
+      const closedBy = data.closed_by ? data.closed_by.trim() : 'Operador';
+      const notes = data.notes ? data.notes.trim() : '';
+
+      db.prepare(`
+        UPDATE cash_shifts 
+        SET status = 'CLOSED', closed_at = ?, closed_by = ?, expected_cash = ?,
+            final_cash_counted = ?, final_credit_counted = ?, final_debit_counted = ?,
+            final_pix_counted = ?, difference_cash = ?, notes = ?
+        WHERE id = ?
+      `).run(closedAt, closedBy, expectedCashInDrawer, finalCashCounted, finalCreditCounted, finalDebitCounted, finalPixCounted, differenceCash, notes, activeShift.id);
+
+      broadcastEvent('cash_shift_updated', { action: 'shift_closed', shift_number: activeShift.shift_number, difference_cash: differenceCash }, slug);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        message: `Turno #${activeShift.shift_number} fechado com sucesso!`,
+        shift_number: activeShift.shift_number,
+        expected_cash: expectedCashInDrawer,
+        final_cash_counted: finalCashCounted,
+        difference_cash: differenceCash
+      }));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // GET /api/:slug/cash-shift/history (Histórico de turnos fechados)
+  const historyCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/history$/);
+  if (historyCashShiftMatch && method === 'GET') {
+    const slug = historyCashShiftMatch[1];
+    const history = db.prepare(`
+      SELECT * FROM cash_shifts 
+      WHERE tenant_slug = ? AND status = 'CLOSED' 
+      ORDER BY closed_at DESC 
+      LIMIT 30
+    `).all(slug);
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(history));
+    return;
+  }
+
+
+
+  // PATCH /api/:slug/users/:id (Editar operador)
+  const userSingleMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/users\/([^/]+)$/);
+  if (userSingleMatch && method === 'PATCH') {
+    try {
+      const slug = userSingleMatch[1];
+      const userId = userSingleMatch[2];
+      const data = await parseJsonBody(req);
+
+      const currentUser = db.prepare('SELECT * FROM store_users WHERE id = ? AND tenant_slug = ?').get(userId, slug);
+      if (!currentUser) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Operador não encontrado.' }));
+        return;
+      }
+
+      const name = data.name !== undefined ? data.name.trim() : currentUser.name;
+      const pin = data.pin !== undefined ? String(data.pin).trim() : currentUser.pin;
+      const role = data.role !== undefined ? data.role : currentUser.role;
+      const isActive = data.is_active !== undefined ? (data.is_active ? 1 : 0) : currentUser.is_active;
+
+      db.prepare(`
+        UPDATE store_users SET name = ?, pin = ?, role = ?, is_active = ?
+        WHERE id = ? AND tenant_slug = ?
+      `).run(name, pin, role, isActive, userId, slug);
+
+      const updated = db.prepare('SELECT id, tenant_slug, name, pin, role, is_active FROM store_users WHERE id = ?').get(userId);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, user: updated }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // DELETE /api/:slug/users/:id (Excluir operador)
+  if (userSingleMatch && method === 'DELETE') {
+    const slug = userSingleMatch[1];
+    const userId = userSingleMatch[2];
+
+    const adminCount = db.prepare("SELECT COUNT(*) as count FROM store_users WHERE tenant_slug = ? AND role = 'ADMIN'").get(slug).count;
+    const userToDelete = db.prepare('SELECT * FROM store_users WHERE id = ? AND tenant_slug = ?').get(userId, slug);
+
+    if (userToDelete && userToDelete.role === 'ADMIN' && adminCount <= 1) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Não é possível excluir o único Administrador da loja.' }));
+      return;
+    }
+
+    db.prepare('DELETE FROM store_users WHERE id = ? AND tenant_slug = ?').run(userId, slug);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true, message: 'Operador excluído com sucesso.' }));
+    return;
+  }
+
+  // POST /api/:slug/users/switch-pin (Validação rápida de PIN para troca de operador)
+  const switchPinMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/users\/switch-pin$/);
+  if (switchPinMatch && method === 'POST') {
+    try {
+      const slug = switchPinMatch[1];
+      const data = await parseJsonBody(req);
+      const pin = String(data.pin || '').trim();
+
+      const user = db.prepare('SELECT id, tenant_slug, name, role, is_active FROM store_users WHERE tenant_slug = ? AND pin = ? AND is_active = 1').get(slug, pin);
+      if (user) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, user }));
+      } else {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'PIN incorreto ou operador inativo.' }));
+      }
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // =========================================================================
+  // HUB DE INTEGRAÇÕES PDV & OPEN API V1
+  // =========================================================================
+
+  // Endpoint Mock Receiver para testes locais de Webhook
+  if (pathname === '/api/mock-webhook' && method === 'POST') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ received: true, timestamp: Date.now() }));
+    return;
+  }
+
+  // GET /api/:slug/integrations (Configurações de API & Webhook da Loja)
+  const getIntegMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/integrations$/);
+  if (getIntegMatch && method === 'GET') {
+    const slug = getIntegMatch[1];
+    const tenant = db.prepare('SELECT api_key, webhook_url, webhook_events, webhook_secret FROM tenants WHERE slug = ?').get(slug);
+    if (!tenant) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+      return;
+    }
+
+    const logs = db.prepare('SELECT * FROM webhook_logs WHERE tenant_slug = ? ORDER BY sent_at DESC LIMIT 15').all(slug);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      api_key: tenant.api_key,
+      webhook_url: tenant.webhook_url,
+      webhook_events: tenant.webhook_events || 'order.created,order.status_updated',
+      webhook_secret: tenant.webhook_secret,
+      logs: logs.map(l => ({ ...l, payload: JSON.parse(l.payload_json || '{}') }))
+    }));
+    return;
+  }
+
+  // PATCH /api/:slug/integrations/webhook (Salvar URL do Webhook)
+  const patchIntegMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/integrations\/webhook$/);
+  if (patchIntegMatch && method === 'PATCH') {
+    try {
+      const slug = patchIntegMatch[1];
+      const data = await parseJsonBody(req);
+      db.prepare('UPDATE tenants SET webhook_url = ?, webhook_events = ? WHERE slug = ?')
+        .run(data.webhook_url || null, data.webhook_events || 'order.created,order.status_updated', slug);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, message: 'Configurações de Webhook salvas!' }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // POST /api/:slug/integrations/api-key/regenerate (Regerar chave de API da loja)
+  const regenKeyMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/integrations\/api-key\/regenerate$/);
+  if (regenKeyMatch && method === 'POST') {
+    const slug = regenKeyMatch[1];
+    const crypto = require('crypto');
+    const newKey = 'sk_live_' + crypto.randomBytes(16).toString('hex');
+    db.prepare('UPDATE tenants SET api_key = ? WHERE slug = ?').run(newKey, slug);
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ success: true, api_key: newKey }));
+    return;
+  }
+
+  // POST /api/:slug/integrations/webhook/test (Disparar Teste de Webhook)
+  const testWhMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/integrations\/webhook\/test$/);
+  if (testWhMatch && method === 'POST') {
+    const slug = testWhMatch[1];
+    const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+    if (!tenant || !tenant.webhook_url) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Configure uma URL de Webhook válida antes de testar.' }));
+      return;
+    }
+
+    const mockOrder = {
+      id: 'ord_test_' + Date.now(),
+      order_number: 9999,
+      customer_name: 'Cliente Teste Integração PDV',
+      customer_phone: '(11) 99999-0000',
+      customer_address: 'Av. Paulista, 1000 - Bela Vista',
+      neighborhood: 'Bela Vista',
+      total: 89.90,
+      payment_method: 'PIX',
+      status: 'CONFIRMED',
+      items: [
+        { id: 'p_1', name: 'Pizza Calabresa Especial (Teste)', price: 49.90, qty: 1 },
+        { id: 'p_2', name: 'Refrigerante 2L', price: 14.00, qty: 1 }
+      ]
+    };
+
+    await dispatchWebhook(slug, 'order.created', mockOrder);
+    const lastLog = db.prepare('SELECT * FROM webhook_logs WHERE tenant_slug = ? ORDER BY sent_at DESC LIMIT 1').get(slug);
+
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      success: lastLog ? (lastLog.response_status >= 200 && lastLog.response_status < 300) : false,
+      log: lastLog
+    }));
+    return;
+  }
+
+  // ─── ENDPOINTS DA OPEN API V1 (AUTENTICADOS COM BEARER / X-API-KEY) ───
+  if (pathname.startsWith('/api/v1/store/')) {
+    const authHeader = req.headers['authorization'] || '';
+    const apiKey = authHeader.replace(/^Bearer\s+/i, '').trim() || req.headers['x-api-key'];
+
+    if (!apiKey) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Não autorizado. Envie a chave de API via Authorization: Bearer <api_key> ou cabeçalho x-api-key.' }));
+      return;
+    }
+
+    const tenant = db.prepare('SELECT * FROM tenants WHERE api_key = ?').get(apiKey);
+    if (!tenant) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Chave de API inválida.' }));
+      return;
+    }
+
+    // GET /api/v1/store/info
+    if (pathname === '/api/v1/store/info' && method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        id: tenant.id,
+        slug: tenant.slug,
+        name: tenant.name,
+        phone: tenant.phone,
+        is_open: tenant.is_open === 1,
+        address: tenant.address,
+        segment: tenant.segment
+      }));
+      return;
+    }
+
+    // GET /api/v1/store/orders (Listagem de pedidos para o PDV)
+    if (pathname === '/api/v1/store/orders' && method === 'GET') {
+      const statusFilter = parsedUrl.searchParams.get('status');
+      const limit = Math.min(parseInt(parsedUrl.searchParams.get('limit') || '50'), 100);
+
+      let query = 'SELECT * FROM orders WHERE tenant_slug = ?';
+      const params = [tenant.slug];
+
+      if (statusFilter) {
+        query += ' AND status = ?';
+        params.push(statusFilter.toUpperCase());
+      }
+
+      query += ' ORDER BY created_at DESC LIMIT ?';
+      params.push(limit);
+
+      const rows = db.prepare(query).all(...params);
+      const orders = rows.map(r => ({
+        ...r,
+        items: JSON.parse(r.items_json || '[]')
+      }));
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, count: orders.length, orders }));
+      return;
+    }
+
+    // GET /api/v1/store/orders/:id
+    const singleOrderMatch = pathname.match(/^\/api\/v1\/store\/orders\/([^/]+)$/);
+    if (singleOrderMatch && method === 'GET') {
+      const orderId = singleOrderMatch[1];
+      const ord = db.prepare('SELECT * FROM orders WHERE (id = ? OR order_number = ?) AND tenant_slug = ?').get(orderId, orderId, tenant.slug);
+      if (!ord) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Pedido não encontrado.' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, order: { ...ord, items: JSON.parse(ord.items_json || '[]') } }));
+      return;
+    }
+
+    // PATCH /api/v1/store/orders/:id/status (Atualizar status via PDV externo)
+    if (singleOrderMatch && (method === 'PATCH' || method === 'POST')) {
+      const orderId = singleOrderMatch[1];
+      const data = await parseJsonBody(req);
+      const newStatus = (data.status || '').toUpperCase();
+
+      const validStatuses = ['CONFIRMED', 'PREPARING', 'READY', 'IN_TRANSIT', 'DELIVERED', 'CANCELLED'];
+      if (!validStatuses.includes(newStatus)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `Status inválido. Use um de: ${validStatuses.join(', ')}` }));
+        return;
+      }
+
+      db.prepare('UPDATE orders SET status = ? WHERE (id = ? OR order_number = ?) AND tenant_slug = ?')
+        .run(newStatus, orderId, orderId, tenant.slug);
+
+      const updated = db.prepare('SELECT * FROM orders WHERE (id = ? OR order_number = ?) AND tenant_slug = ?').get(orderId, orderId, tenant.slug);
+      broadcastEvent('ORDER_STATUS_CHANGED', { orderId: updated.id, status: newStatus }, tenant.slug);
+      dispatchWebhook(tenant.slug, 'order.status_updated', { orderId: updated.id, order_number: updated.order_number, status: newStatus });
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, order: { ...updated, items: JSON.parse(updated.items_json || '[]') } }));
+      return;
+    }
+
+    // GET /api/v1/store/menu (Cardápio da loja para o PDV sincronizar)
+    if (pathname === '/api/v1/store/menu' && method === 'GET') {
+      const products = db.prepare('SELECT * FROM products WHERE tenant_slug = ? ORDER BY category, name').all(tenant.slug);
+      const parsedProds = products.map(p => ({
+        ...p,
+        options: p.options_json ? JSON.parse(p.options_json) : []
+      }));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, count: parsedProds.length, menu: parsedProds }));
+      return;
+    }
+
+    // PATCH /api/v1/store/menu/:id/toggle-pause (Pausar item pelo PDV)
+    const prodPauseMatch = pathname.match(/^\/api\/v1\/store\/menu\/([^/]+)\/toggle-pause$/);
+    if (prodPauseMatch && (method === 'PATCH' || method === 'POST')) {
+      const prodId = prodPauseMatch[1];
+      const data = await parseJsonBody(req);
+      const isPaused = data.is_paused !== undefined ? (data.is_paused ? 1 : 0) : 1;
+
+      db.prepare('UPDATE products SET is_paused = ? WHERE id = ? AND tenant_slug = ?').run(isPaused, prodId, tenant.slug);
+      broadcastEvent('PRODUCT_PAUSED_CHANGED', { id: prodId, is_paused: isPaused }, tenant.slug);
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, id: prodId, is_paused: isPaused }));
+      return;
+    }
+  }
+
+  // POST /api/:slug/pos/order (Lançador de Pedidos PDV Frente de Caixa / Balcão e Telefone)
+  const posOrderMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/pos\/order$/);
+  if (posOrderMatch && method === 'POST') {
+    try {
+      const slug = posOrderMatch[1];
+      const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+      if (!tenant) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+        return;
+      }
+
+      const data = await parseJsonBody(req);
+      if (!data.items || !Array.isArray(data.items) || data.items.length === 0) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Adicione pelo menos 1 item ao pedido no PDV.' }));
+        return;
+      }
+
+      const orderId = 'ord_' + Date.now();
+      const pinCode = Math.floor(1000 + Math.random() * 9000).toString();
+
+      const lastOrder = db.prepare('SELECT MAX(order_number) as max_num FROM orders WHERE tenant_slug = ?').get(slug);
+      const nextNum = (lastOrder && lastOrder.max_num) ? lastOrder.max_num + 1 : 1001;
+
+      const subtotal = data.items.reduce((acc, item) => {
+        const itemPrice = Number(item.price) || 0;
+        const addonsPrice = Array.isArray(item.addons) ? item.addons.reduce((sum, a) => sum + (Number(a.price) || 0), 0) : 0;
+        return acc + ((itemPrice + addonsPrice) * (Number(item.qty) || 1));
+      }, 0);
+
+      const deliveryMode = data.delivery_mode || 'DELIVERY'; // 'DELIVERY', 'PICKUP', 'DINE_IN'
+      let deliveryFee = deliveryMode === 'DELIVERY' ? (parseFloat(data.delivery_fee) || 0) : 0.00;
+      let discount = parseFloat(data.discount) || 0.00;
+      const total = Math.max(0, parseFloat((subtotal - discount + deliveryFee).toFixed(2)));
+
+      // Coordenadas
+      const baseLat = tenant.lat || -23.55052;
+      const baseLng = tenant.lng || -46.633308;
+      const orderLat = deliveryMode === 'DELIVERY' ? (baseLat + (Math.random() - 0.5) * 0.02) : baseLat;
+      const orderLng = deliveryMode === 'DELIVERY' ? (baseLng + (Math.random() - 0.5) * 0.02) : baseLng;
+
+      const paymentMethod = data.payment_method || 'DINHEIRO';
+      const paymentStatus = data.payment_status || (data.is_paid ? 'PAID' : 'PENDING_ON_DELIVERY');
+      const initialStatus = data.initial_status || 'PREPARING'; // No PDV, já nasce em preparo ou confirmado
+      const orderSource = data.order_source || (deliveryMode === 'DINE_IN' ? 'POS_TABLE' : (deliveryMode === 'PICKUP' ? 'POS_COUNTER' : 'POS_PHONE'));
+      const customerName = data.customer_name ? data.customer_name.trim() : (deliveryMode === 'DINE_IN' ? `Mesa ${data.table_number || 'Balcão'}` : 'Cliente Balcão');
+      const customerPhone = data.customer_phone ? data.customer_phone.trim() : 'Balcão';
+      const customerAddress = deliveryMode === 'DELIVERY' ? (data.customer_address || 'Endereço não informado') : (deliveryMode === 'DINE_IN' ? `Consumo Local - Mesa ${data.table_number || 'Salão'}` : 'Retirada no Balcão da Loja');
+      const neighborhood = deliveryMode === 'DELIVERY' ? (data.neighborhood || 'Centro') : 'Balcão';
+
+      db.prepare(`
+        INSERT INTO orders (
+          id, tenant_slug, order_number, customer_name, customer_phone, customer_address, 
+          neighborhood, items_json, subtotal, delivery_fee, total, 
+          payment_method, payment_status, status, pin_code, lat, lng,
+          delivery_mode, discount, coupon_code, order_source, table_number, change_for, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        orderId,
+        slug,
+        nextNum,
+        customerName,
+        customerPhone,
+        customerAddress,
+        neighborhood,
+        JSON.stringify(data.items),
+        subtotal,
+        deliveryFee,
+        total,
+        paymentMethod,
+        paymentStatus,
+        initialStatus,
+        pinCode,
+        orderLat,
+        orderLng,
+        deliveryMode,
+        discount,
+        data.coupon_code || null,
+        orderSource,
+        data.table_number || null,
+        data.change_for ? parseFloat(data.change_for) : null,
+        data.notes || null
+      );
+
+      const createdOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+      createdOrder.items = data.items;
+
+      // Notificar KDS em tempo real
+      broadcastEvent('NEW_ORDER', createdOrder, slug);
+      dispatchWebhook(slug, 'order.created', createdOrder);
+
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, order: createdOrder }));
+    } catch (err) {
+      console.error('Erro no PDV:', err);
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+  // WEBHOOK OFICIAL DO ASAAS (Recebe confirmações em tempo real do banco)
+  if (pathname === '/api/webhooks/asaas' && method === 'POST') {
+    try {
+      const data = await parseJsonBody(req);
+      console.log('🔔 [WEBHOOK ASAAS RECEBIDO]:', data.event, data.payment?.id || data.id);
+
+      if (data.event === 'PAYMENT_RECEIVED' || data.event === 'PAYMENT_CONFIRMED') {
+        const paymentId = data.payment?.id || data.id;
+        const order = db.prepare('SELECT * FROM orders WHERE payment_id = ?').get(paymentId);
+        
+        if (order) {
+          db.prepare("UPDATE orders SET payment_status = 'PAID', status = 'NEW' WHERE id = ?").run(order.id);
+          const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id);
+          const formatted = { ...updated, items: JSON.parse(updated.items_json || '[]') };
+
+          broadcastEvent('PAYMENT_CONFIRMED', { orderId: order.id, paymentId }, order.tenant_slug);
+          broadcastEvent('ORDER_CREATED', formatted, order.tenant_slug);
+          
+          // Disparar WhatsApp de confirmação de pagamento
+          const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(order.tenant_slug);
+          whatsapp.notifyPaymentApproved(tenant, formatted).then(log => {
+            broadcastEvent('WHATSAPP_SENT', log, order.tenant_slug);
+          }).catch(() => {});
+
+          console.log(`✅ [ASAAS] Pedido #${order.order_number} PAGO via PIX! Alarme disparado no KDS.`);
+        }
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ received: true }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  // SIMULADOR DE WEBHOOK DO ASAAS (Para Testes no Navegador / Sandbox sem precisar de conta de banco)
+  if (pathname === '/api/asaas/simulate-webhook' && method === 'POST') {
+    try {
+      const { paymentId, orderId } = await parseJsonBody(req);
+      let order = null;
+      if (orderId) {
+        order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+      } else if (paymentId) {
+        order = db.prepare('SELECT * FROM orders WHERE payment_id = ?').get(paymentId);
+      }
+
+      if (!order) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Pedido ou cobrança PIX não encontrada' }));
+        return;
+      }
+
+      db.prepare("UPDATE orders SET payment_status = 'PAID', status = 'NEW' WHERE id = ?").run(order.id);
+      const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id);
+      const formatted = { ...updated, items: JSON.parse(updated.items_json || '[]') };
+
+      broadcastEvent('PAYMENT_CONFIRMED', { orderId: order.id, paymentId: order.payment_id }, order.tenant_slug);
+      broadcastEvent('ORDER_CREATED', formatted, order.tenant_slug);
+
+      // Disparar WhatsApp de confirmação de pagamento
+      const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(order.tenant_slug);
+      whatsapp.notifyPaymentApproved(tenant, formatted).then(log => {
+        broadcastEvent('WHATSAPP_SENT', log, order.tenant_slug);
+      }).catch(() => {});
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        message: 'Pagamento aprovado com sucesso via Asaas Sandbox!',
+        order: formatted
+      }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  // GET /api/asaas/config (Status da Conexão Asaas)
+  if (pathname === '/api/asaas/config' && method === 'GET') {
+    const hasKey = !!process.env.ASAAS_API_KEY;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      configured: hasKey,
+      environment: asaas.ASAAS_ENV,
+      baseUrl: asaas.ASAAS_BASE_URL,
+      webhookEndpoint: `http://${req.headers.host}/api/webhooks/asaas`
+    }));
+    return;
+  }
+
+  
+
+  // PATCH /api/orders/:id/status
+  if (pathname.includes('/orders/') && pathname.endsWith('/status') && method === 'PATCH') {
+    const parts = pathname.split('/');
+    const orderId = parts[parts.indexOf('orders') + 1];
+    try {
+      const { status } = await parseJsonBody(req);
+      let normalizedStatus = status;
+      if (status === 'IN_PREP') normalizedStatus = 'PREPARING';
+      if (status === 'READY') normalizedStatus = 'READY_FOR_PICKUP';
+
+      db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(normalizedStatus, orderId);
+      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+      broadcastEvent('ORDER_STATUS_CHANGED', { orderId, status: normalizedStatus }, order ? order.tenant_slug : null);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, orderId, status: normalizedStatus }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  // POST /api/:slug/orders/dispatch-route ou /api/routes/dispatch
+  if ((pathname.endsWith('/dispatch-route') || pathname === '/api/routes/dispatch') && method === 'POST') {
+    try {
+      const body = await parseJsonBody(req);
+      const driver_id = body.driver_id || body.driverId;
+      const order_ids = body.order_ids || body.orderIds;
+
+      if (!driver_id || !order_ids || order_ids.length === 0) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Motoboy e pedidos são obrigatórios' }));
+        return;
+      }
+
+      const driver = db.prepare('SELECT * FROM drivers WHERE id = ?').get(driver_id);
+      if (!driver) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Motoboy não encontrado' }));
+        return;
+      }
+
+      db.prepare("UPDATE drivers SET status = 'BUSY' WHERE id = ?").run(driver_id);
+
+      order_ids.forEach((ordId, index) => {
+        db.prepare(`
+          UPDATE orders 
+          SET driver_id = ?, status = 'IN_TRANSIT', route_stop = ?
+          WHERE id = ?
+        `).run(driver_id, index + 1, ordId);
+      });
+
+      const dispatchedOrders = order_ids.map(id => ({
+        ...db.prepare('SELECT * FROM orders WHERE id = ?').get(id),
+        items: JSON.parse(db.prepare('SELECT items_json FROM orders WHERE id = ?').get(id).items_json || '[]')
+      }));
+
+      broadcastEvent('ROUTE_DISPATCHED', {
+        driver,
+        orders: dispatchedOrders,
+        stopCount: order_ids.length
+      }, driver.tenant_slug);
+
+      // Disparar WhatsApp com PIN e dados do motoboy para cada cliente
+      dispatchedOrders.forEach(ord => {
+        const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(ord.tenant_slug);
+        whatsapp.notifyOrderDispatched(tenant, ord, driver, `http://${req.headers.host}`).then(log => {
+          broadcastEvent('WHATSAPP_SENT', log, ord.tenant_slug);
+        }).catch(() => {});
+      });
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, driver, orders: dispatchedOrders }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  // POST /api/orders/:id/verify-pin
+  if (pathname.includes('/orders/') && pathname.endsWith('/verify-pin') && method === 'POST') {
+    const parts = pathname.split('/');
+    const orderId = parts[parts.indexOf('orders') + 1];
+    try {
+      const { pin } = await parseJsonBody(req);
+      const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+      if (!order) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Pedido não encontrado' }));
+        return;
+      }
+
+      if (order.pin_code !== pin) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Código PIN incorreto' }));
+        return;
+      }
+
+      db.prepare("UPDATE orders SET status = 'DELIVERED' WHERE id = ?").run(orderId);
+      
+      const remaining = db.prepare("SELECT COUNT(*) as count FROM orders WHERE driver_id = ? AND status = 'IN_TRANSIT'").get(order.driver_id).count;
+      if (remaining === 0 && order.driver_id) {
+        db.prepare("UPDATE drivers SET status = 'AVAILABLE' WHERE id = ?").run(order.driver_id);
+      }
+
+      broadcastEvent('ORDER_DELIVERED', { orderId, driverId: order.driver_id, remainingStops: remaining }, order.tenant_slug);
+
+      // Disparar WhatsApp de agradecimento e confirmação de entrega
+      const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(order.tenant_slug);
+      whatsapp.notifyOrderDelivered(tenant, order).then(log => {
+        broadcastEvent('WHATSAPP_SENT', log, order.tenant_slug);
+      }).catch(() => {});
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, message: 'Entrega finalizada com sucesso!' }));
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
+
+
+  
+
+  // GET /api/:slug/whatsapp-logs
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/whatsapp-logs$/) && method === 'GET') {
+    const slug = pathname.split('/')[2];
+    const logs = whatsapp.getLogs().filter(l => l.tenantSlug === slug || l.tenantSlug === 'global');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(logs));
+    return;
+  }
+
+  
+
+  // ==========================================
+  // SERVIR AS APLICAÇÕES WEB COM ROTEAMENTO
+  // ==========================================
+  const ROOT_DIR = path.resolve(__dirname, '..');
+
+  // Manifesto PWA do App do Motoboy
+  if (pathname.endsWith('/manifest.json')) {
+    fs.readFile(path.join(ROOT_DIR, 'driver-app', 'manifest.json'), (err, content) => {
+      if (err) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('Manifest não encontrado');
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/manifest+json; charset=utf-8' });
+        res.end(content);
+      }
+    });
+    return;
+  }
+
+  
+
+  const serveHtml = (filePath) => {
+    fs.readFile(filePath, (err, content) => {
+      if (err) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Arquivo não encontrado: ' + filePath);
+      } else {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(content);
+      }
+    });
+  };
+
+  if (pathname === '/login' || pathname === '/entrar') {
+    serveHtml(path.join(ROOT_DIR, 'public', 'login.html'));
+    return;
+  }
+
+  if (pathname === '/cadastrar' || pathname === '/onboarding' || pathname === '/criar-conta') {
+    serveHtml(path.join(ROOT_DIR, 'public', 'cadastrar.html'));
+    return;
+  }
+
+  
+
+  if (pathname === '/superadmin' || pathname === '/admin') {
+    serveHtml(path.join(ROOT_DIR, 'superadmin', 'index.html'));
+    return;
+  }
+
+  
+
+  const lojaMatch = pathname.match(/^\/loja\/([a-z0-9-]+)(\/.*)?$/);
+  if (lojaMatch) {
+    const subRoute = lojaMatch[2] || '';
+    if (subRoute === '' || subRoute === '/') {
+      serveHtml(path.join(ROOT_DIR, 'customer-pwa', 'index.html'));
+    } else if (subRoute === '/kds') {
+      serveHtml(path.join(ROOT_DIR, 'restaurant-kds', 'index.html'));
+    } else if (subRoute === '/cardapio') {
+      serveHtml(path.join(ROOT_DIR, 'restaurant-admin', 'cardapio.html'));
+    } else if (subRoute === '/driver') {
+      serveHtml(path.join(ROOT_DIR, 'driver-app', 'index.html'));
+    } else {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Sub-rota da loja não encontrada');
+    }
+    return;
+  }
+
+
+
+  
+
+  if (pathname === '/' || pathname === '/pwa') {
+    serveHtml(path.join(ROOT_DIR, 'customer-pwa', 'index.html'));
+  } else if (pathname === '/kds') {
+    serveHtml(path.join(ROOT_DIR, 'restaurant-kds', 'index.html'));
+  } else if (pathname === '/driver') {
+    serveHtml(path.join(ROOT_DIR, 'driver-app', 'index.html'));
+  } else if (pathname === '/cardapio') {
+    serveHtml(path.join(ROOT_DIR, 'restaurant-admin', 'cardapio.html'));
+  } else {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Rota não encontrada' }));
+  }
+});
+
+server.listen(PORT, () => {
+  console.log(`\n======================================================`);
+  console.log(`  🚀 SERVIDOR MULTI-TENANT DE DELIVERY SAAS ATIVO!`);
+  console.log(`======================================================`);
+  console.log(`📡 Porta: http://localhost:${PORT}`);
+  console.log(`💳 Motor Asaas: ${asaas.ASAAS_ENV.toUpperCase()} (${asaas.ASAAS_BASE_URL})`);
+  console.log(`👑 Painel SuperAdmin (Você):   http://localhost:${PORT}/superadmin`);
+  console.log(`🏪 Loja 1 (Pizzaria Bella):     http://localhost:${PORT}/loja/bella-italia`);
+  console.log(`🍔 Loja 2 (Top Burger):         http://localhost:${PORT}/loja/top-burger`);
+  console.log(`======================================================\n`);
+});

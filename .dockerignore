@@ -1,0 +1,36 @@
+# Dependências locais e temporários
+node_modules
+npm-debug.log
+yarn-error.log
+.pnpm-debug.log
+
+# Controle de versão e IDEs
+.git
+.gitignore
+.vscode
+.idea
+
+# Arquivos de ambiente locais
+.env
+.env.local
+.env.production
+!.env.example
+
+# Bancos de dados temporários e de desenvolvimento
+server/delivery.db
+server/delivery.db-journal
+server/delivery.db-wal
+server/delivery.db-shm
+*.sqlite
+*.sqlite3
+
+# Scripts utilitários de Windows
+abrir-chrome-olhos.bat
+iniciar-servidor.bat
+simular-pedidos.bat
+
+# Pastas de trabalho temporário e relatórios do agente
+scratch
+tests
+coverage
+*.log

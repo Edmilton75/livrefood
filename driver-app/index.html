@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>App do Entregador - Rota & PIN</title>
+  
+  <!-- Configurações PWA (Aplicativo Instalável no Android / iOS) -->
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="apple-touch-icon" href="https://cdn-icons-png.flaticon.com/512/3063/3063823.png">
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- Font Awesome & Google Fonts (Inter) -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+
+  <!-- React 18, ReactDOM, Babel Standalone, Confetti e Framer Motion -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.4/dist/confetti.browser.min.js"></script>
+  <script src="https://unpkg.com/framer-motion@10.16.4/dist/framer-motion.js"></script>
+
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col antialiased">
+
+  <div id="root"></div>
+
+  <!-- APLICAÇÃO REACT COMPLETA COM FRAMER MOTION -->
+  <script type="text/babel">
+    const { useState, useEffect, useMemo, useRef } = React;
+    const { motion, AnimatePresence } = window.Motion || window.framerMotion || {
+      motion: { div: 'div', button: 'button', header: 'header' },
+      AnimatePresence: ({ children }) => children
+    };
+
+    function getTenantSlug() {
+      const parts = window.location.pathname.split('/').filter(Boolean);
+      if (parts[0] === 'loja' && parts[1]) return parts[1];
+      const params = new URLSearchParams(window.location.search);
+      return params.get('tenant') || 'bella-italia';
+    }
+
+    function App() {
+      const tenantSlug = getTenantSlug();
+      const [store, setStore] = useState(null);
+      const [drivers, setDrivers] = useState([]);
+      const [selectedDriverId, setSelectedDriverId] = useState('');
+      const [orders, setOrders] = useState([]);
+      const [isOnline, setIsOnline] = useState(true);
+
+      // Estado do Modal de Validação de PIN
+      const [pinModalOrder, setPinModalOrder] = useState(null);
+      const [pinInput, setPinInput] = useState('');
+      const [pinError, setPinError] = useState('');
+      const [isVerifying, setIsVerifying] = useState(false);
+
+      // Estado PWA & WakeLock (Tela sempre acesa na moto)
+      const [deferredPrompt, setDeferredPrompt] = useState(null);
+      const [wakeLockActive, setWakeLockActive] = useState(false);
+
+      // Toast Notification
+      const [toast, setToast] = useState(null);
+      const showToast = (message, type = 'info') => {
+        setToast({ message, type });
+        setTimeout(() => setToast(null), 3500);
+      };
+
+      // Salvar motoboy selecionado
+      const handleSelectDriver = (id) => {
+        setSelectedDriverId(id);
+        try { localStorage.setItem('last_driver_id', id); } catch (e) {}
+      };
+
+      const currentDriver = useMemo(() => {
+        return (drivers || []).find(d => d.id === selectedDriverId) || (drivers || [])[0] || null;
+      }, [drivers, selectedDriverId]);
+
+      // Pedidos atribuídos a este motoboy em trânsito
+      const activeRouteOrders = useMemo(() => {
+        if (!currentDriver) return [];
+        return (orders || []).filter(o => o && o.driver_id === currentDriver.id && o.status === 'IN_TRANSIT')
+                     .sort((a, b) => (a.route_stop || 0) - (b.route_stop || 0));
+      }, [orders, currentDriver]);
+
+      // Entregas já concluídas por este motoboy hoje
+      const completedToday = useMemo(() => {
+        if (!currentDriver) return [];
+        return (orders || []).filter(o => o && o.driver_id === currentDriver.id && o.status === 'DELIVERED');
+      }, [orders, currentDriver]);
+
+      const totalEarnings = ((completedToday || []).length * (currentDriver?.fee_per_delivery || 6.00));
+
+      // Capturar evento PWA de instalação no celular
+      useEffect(() => {
+        const handlePrompt = (e) => {
+          e.preventDefault();
+          setDeferredPrompt(e);
+        };
+        window.addEventListener('beforeinstallprompt', handlePrompt);
+        return () => window.removeEventListener('beforeinstallprompt', handlePrompt);
+      }, []);
+
+      const handleInstallPwa = async () => {
+        if (!deferredPrompt) return;
+        deferredPrompt.prompt();
+        const { outcome } = await deferredPrompt.userChoice;
+        if (outcome === 'accepted') {
+          setDeferredPrompt(null);
+          showToast("📲 Aplicativo instalado na tela inicial!", "success");
+        }
+      };
+
+      // Carregar dados
+      const loadData = async () => {
+        try {
+          const [storeRes, driversRes, ordersRes] = await Promise.all([
+            fetch(`/api/${tenantSlug}/info`),
+            fetch(`/api/${tenantSlug}/drivers`),
+            fetch(`/api/${tenantSlug}/orders`)
+          ]);
+
+          if (storeRes.ok) {
+            const sData = await storeRes.json();
+            if (sData && !sData.error) setStore(sData);
+          }
+          if (driversRes.ok) {
+            const drvs = await driversRes.json();
+            const valid = Array.isArray(drvs) ? drvs : [];
+            setDrivers(valid);
+            if (valid.length > 0 && !selectedDriverId) {
+              // Tentar recuperar do localStorage ou usar o primeiro
+              const savedId = localStorage.getItem('last_driver_id');
+              const found = valid.find(d => d.id === savedId);
+              setSelectedDriverId(found ? found.id : valid[0].id);
+            }
+          }
+          if (ordersRes.ok) {
+            const oData = await ordersRes.json();
+            setOrders(Array.isArray(oData) ? oData : []);
+          }
+        } catch (e) {
+          console.error("Erro ao carregar dados do entregador:", e);
+        }
+      };
+
+      useEffect(() => {
+        loadData();
+
+        const sse = new EventSource('/api/events');
+        sse.onmessage = (event) => {
+          try {
+            const { type, data, targetSlug } = JSON.parse(event.data);
+            if (targetSlug && targetSlug !== tenantSlug) return;
+            if (type === 'ROUTE_DISPATCHED') {
+              loadData();
+              showToast("🔔 Nova rota atribuída a você!", "warning");
+              // Vibração física tátil no celular do motoboy
+              if (navigator.vibrate) {
+                navigator.vibrate([300, 150, 300, 150, 500]);
+              }
+            } else if (type === 'ORDER_DELIVERED') {
+              loadData();
+            }
+          } catch (e) {}
+        };
+        return () => sse.close();
+      }, [tenantSlug]);
+
+      // Manter a tela do celular sempre acesa (Wake Lock) durante rotas ativas
+      useEffect(() => {
+        let sentinel = null;
+        const requestWake = async () => {
+          try {
+            if ('wakeLock' in navigator && isOnline) {
+              sentinel = await navigator.wakeLock.request('screen');
+              setWakeLockActive(true);
+            }
+          } catch (err) {}
+        };
+
+        if ((activeRouteOrders || []).length > 0) {
+          requestWake();
+        } else {
+          setWakeLockActive(false);
+        }
+
+        return () => {
+          if (sentinel) sentinel.release().catch(() => {});
+        };
+      }, [(activeRouteOrders || []).length, isOnline]);
+
+      // Enviar GPS periódico do motoboy (se em rota)
+      useEffect(() => {
+        if (!currentDriver || (activeRouteOrders || []).length === 0) return;
+
+        const interval = setInterval(async () => {
+          if (navigator.geolocation) {
+            navigator.geolocation.getCurrentPosition(
+              async (pos) => {
+                try {
+                  await fetch(`/api/drivers/${currentDriver.id}/location`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ lat: pos.coords.latitude, lng: pos.coords.longitude })
+                  });
+                } catch (e) {}
+              },
+              () => {
+                // Fallback de simulação sutil se sem GPS nativo
+                if (currentDriver.lat && currentDriver.lng) {
+                  const newLat = currentDriver.lat + (Math.random() - 0.5) * 0.001;
+                  const newLng = currentDriver.lng + (Math.random() - 0.5) * 0.001;
+                  fetch(`/api/drivers/${currentDriver.id}/location`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ lat: newLat, lng: newLng })
+                  }).catch(() => {});
+                }
+              }
+            );
+          }
+        }, 8000);
+
+        return () => clearInterval(interval);
+      }, [currentDriver, activeRouteOrders]);
+
+      // Abrir Modal de PIN
+      const handleOpenPinModal = (order) => {
+        setPinModalOrder(order);
+        setPinInput('');
+        setPinError('');
+      };
+
+      // Confirmar PIN
+      const handleVerifyPin = async (e) => {
+        e.preventDefault();
+        if (!pinInput || pinInput.length !== 4) {
+          setPinError("Digite o código PIN de 4 números.");
+          return;
+        }
+
+        setIsVerifying(true);
+        setPinError('');
+
+        try {
+          const res = await fetch(`/api/orders/${pinModalOrder.id}/verify-pin`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: pinInput })
+          });
+
+          const data = await res.json();
+          if (res.ok && data.success) {
+            // Disparar confetes de sucesso
+            if (window.confetti) {
+              window.confetti({ particleCount: 80, spread: 70, origin: { y: 0.6 } });
+            }
+            showToast("🎉 Entrega concluída com sucesso!", "success");
+            setPinModalOrder(null);
+            loadData();
+          } else {
+            setPinError(data.error || "PIN incorreto. Peça ao cliente para conferir na tela dele.");
+          }
+        } catch (e) {
+          setPinError("Erro ao comunicar com o servidor.");
+        } finally {
+          setIsVerifying(false);
+        }
+      };
+
+      // Digitar no teclado numérico virtual
+      const handleKeypadPress = (num) => {
+        if (pinInput.length < 4) {
+          setPinInput(prev => prev + num);
+        }
+      };
+      const handleKeypadDelete = () => {
+        setPinInput(prev => prev.slice(0, -1));
+      };
+
+      return (
+        <div className="flex flex-col min-h-screen max-w-md mx-auto w-full shadow-2xl bg-slate-950 border-x border-slate-900">
+          
+          {/* BANNER INSTALAR APLICATIVO PWA NO CELULAR */}
+          {deferredPrompt && (
+            <div className="bg-gradient-to-r from-red-600 to-orange-500 p-2.5 px-4 text-xs font-bold text-white flex items-center justify-between shadow-md sticky top-0 z-30">
+              <div className="flex items-center gap-2">
+                <span>📲</span>
+                <span>Instalar App na Tela Inicial</span>
+              </div>
+              <button 
+                onClick={handleInstallPwa}
+                className="bg-white text-slate-950 px-3 py-1 rounded-xl font-extrabold text-[11px] shadow hover:bg-slate-100 transition"
+              >
+                Instalar
+              </button>
+            </div>
+          )}
+
+          {/* HEADER DO ENTREGADOR */}
+          <header className="bg-slate-900 border-b border-slate-800 p-4 sticky top-0 z-20 shadow-md">
+            
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-red-600 text-white flex items-center justify-center font-black text-xl shadow-md shadow-red-950/40">
+                  🛵
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={selectedDriverId}
+                      onChange={e => handleSelectDriver(e.target.value)}
+                      className="bg-transparent text-white font-extrabold text-sm focus:outline-none cursor-pointer border-b border-dashed border-slate-700 pb-0.5"
+                    >
+                      {drivers.map(d => (
+                        <option key={d.id} value={d.id} className="bg-slate-900 text-white">
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5 font-medium">
+                    {store?.name || 'Carregando Loja...'}
+                  </p>
+                </div>
+              </div>
+
+              {/* Status Online */}
+              <button
+                onClick={() => setIsOnline(!isOnline)}
+                className={`px-3 py-1.5 rounded-full text-xs font-black flex items-center gap-1.5 transition ${
+                  isOnline
+                    ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                    : 'bg-slate-800 text-slate-400 border border-slate-700'
+                }`}
+              >
+                <span className={`w-2 h-2 rounded-full ${isOnline ? 'bg-emerald-400 animate-ping' : 'bg-slate-600'}`}></span>
+                <span>{isOnline ? 'ONLINE' : 'PAUSA'}</span>
+              </button>
+            </div>
+
+            {/* Resumo da Noite */}
+            <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-800/80 text-center">
+              <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-800">
+                <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">Entregas Hoje</span>
+                <span className="text-lg font-black text-white">{completedToday.length}</span>
+              </div>
+              <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-800">
+                <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">Ganhos Acumulados</span>
+                <span className="text-lg font-black text-emerald-400">R$ {totalEarnings.toFixed(2)}</span>
+              </div>
+            </div>
+
+          </header>
+
+          {/* CONTEÚDO PRINCIPAL */}
+          <main className="flex-1 p-4 flex flex-col justify-start space-y-4">
+            
+            {activeRouteOrders.length === 0 ? (
+              // ESTADO LIVRE / AGUARDANDO DESPACHO
+              <motion.div
+                initial={{ opacity: 0, y: 15 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="flex-1 flex flex-col items-center justify-center text-center py-16 px-6"
+              >
+                <div className="w-20 h-20 rounded-3xl bg-slate-900 border border-slate-800 flex items-center justify-center text-3xl text-slate-500 mb-4 shadow-inner">
+                  <i className="fa-solid fa-satellite-dish animate-pulse text-red-500"></i>
+                </div>
+                <h3 className="font-extrabold text-base text-white">Aguardando novos despachos...</h3>
+                <p className="text-xs text-slate-400 mt-2 max-w-xs leading-relaxed">
+                  Você está conectado à <strong>{store?.name}</strong>. Quando a cozinha colocar pedidos na sua rota, eles tocarão aqui na hora.
+                </p>
+
+                <div className="mt-8 p-3 rounded-2xl bg-slate-900/60 border border-slate-800/80 text-left w-full text-xs text-slate-400 space-y-1.5">
+                  <div className="flex justify-between">
+                    <span>Veículo:</span>
+                    <strong className="text-slate-200">{currentDriver?.vehicle || 'Moto'}</strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Taxa da sua corrida:</span>
+                    <strong className="text-emerald-400">R$ {(currentDriver?.fee_per_delivery || 6).toFixed(2)} / entrega</strong>
+                  </div>
+                </div>
+              </motion.div>
+            ) : (
+              // ESTADO COM ROTA ATIVA (MÚLTIPLAS PARADAS)
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                className="space-y-4"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="bg-red-600/20 text-red-400 border border-red-500/30 text-xs font-black px-3 py-1 rounded-full uppercase tracking-wider flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-full bg-red-500 animate-ping"></span>
+                    <span>Rota Ativa ({activeRouteOrders.length} Parada{activeRouteOrders.length > 1 ? 's' : ''})</span>
+                  </span>
+                  <span className="text-xs text-slate-400 font-bold">Ordem de Entrega</span>
+                </div>
+
+                {/* LISTA DAS PARADAS */}
+                <div className="space-y-4">
+                  {activeRouteOrders.map((order, idx) => (
+                    <motion.div
+                      key={order.id}
+                      layout
+                      initial={{ opacity: 0, scale: 0.95 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      className="bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-lg relative overflow-hidden"
+                    >
+                      {/* Badge da Parada */}
+                      <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-800">
+                        <div className="flex items-center gap-2">
+                          <span className="w-6 h-6 rounded-full bg-red-600 text-white font-black text-xs flex items-center justify-center shadow">
+                            {idx + 1}
+                          </span>
+                          <span className="font-black text-sm text-white">
+                            Pedido #{order.order_number || order.id.slice(-4)}
+                          </span>
+                        </div>
+                        <span className="text-xs font-black text-emerald-400">
+                          R$ {order.total?.toFixed(2)}
+                        </span>
+                      </div>
+
+                      {/* Dados do Cliente e Endereço */}
+                      <div className="space-y-2 mb-4">
+                        <div>
+                          <span className="text-xs font-bold text-slate-200 block">{order.customer_name}</span>
+                          <p className="text-xs text-slate-400 flex items-start gap-1.5 mt-0.5">
+                            <i className="fa-solid fa-location-dot text-red-500 mt-0.5 text-xs"></i>
+                            <span>{order.customer_address} - <strong>{order.neighborhood}</strong></span>
+                          </p>
+                        </div>
+
+                        <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800 text-xs text-slate-300">
+                          <span className="text-slate-500 block text-[10px] uppercase font-bold mb-0.5">Forma de Pagamento</span>
+                          <div className="flex items-center justify-between">
+                            <strong>{order.payment_method}</strong>
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              order.payment_status === 'PAID' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-amber-500/20 text-amber-400'
+                            }`}>
+                              {order.payment_status === 'PAID' ? 'JÁ PAGO (SÓ ENTREGAR)' : `COBRAR R$ ${order.total?.toFixed(2)}`}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* ATALHOS DE NAVEGAÇÃO GPS */}
+                      <div className="grid grid-cols-2 gap-2 mb-4">
+                        <a
+                          href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(order.customer_address + ', ' + order.neighborhood)}`}
+                          target="_blank"
+                          className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs flex items-center justify-center gap-1.5 border border-slate-700 transition"
+                        >
+                          <i className="fa-brands fa-google text-blue-400"></i>
+                          <span>Google Maps</span>
+                        </a>
+
+                        <a
+                          href={`https://waze.com/ul?q=${encodeURIComponent(order.customer_address + ', ' + order.neighborhood)}&navigate=yes`}
+                          target="_blank"
+                          className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs flex items-center justify-center gap-1.5 border border-slate-700 transition"
+                        >
+                          <i className="fa-brands fa-waze text-cyan-400"></i>
+                          <span>Waze</span>
+                        </a>
+                      </div>
+
+                      {/* BOTÃO PRINCIPAL: FINALIZAR COM PIN */}
+                      <button
+                        onClick={() => handleOpenPinModal(order)}
+                        className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-red-600 to-orange-500 hover:from-red-500 hover:to-orange-400 text-white font-black text-sm shadow-xl shadow-red-950/60 flex items-center justify-center gap-2 transition"
+                      >
+                        <i className="fa-solid fa-key"></i>
+                        <span>Confirmar Entrega (Pedir PIN)</span>
+                      </button>
+
+                    </motion.div>
+                  ))}
+                </div>
+              </motion.div>
+            )}
+
+          </main>
+
+          {/* MODAL TECLADO PIN (ESTILO APLICATIVO NATIVO) */}
+          <AnimatePresence>
+            {pinModalOrder && (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex flex-col justify-end max-w-md mx-auto"
+              >
+                <motion.div
+                  initial={{ y: '100%' }}
+                  animate={{ y: 0 }}
+                  exit={{ y: '100%' }}
+                  transition={{ type: 'spring', damping: 25, stiffness: 220 }}
+                  className="bg-slate-900 border-t border-slate-800 rounded-t-3xl p-6 shadow-2xl text-center"
+                >
+                  <div className="w-12 h-1.5 bg-slate-800 rounded-full mx-auto mb-4"></div>
+
+                  <h3 className="font-extrabold text-base text-white">Validar Entrega do Pedido</h3>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Peça o <strong>Código PIN de 4 dígitos</strong> exibido na tela do cliente.
+                  </p>
+
+                  {/* DISPLAY DOS 4 DÍGITOS */}
+                  <div className="flex justify-center gap-3 my-6">
+                    {[0, 1, 2, 3].map(i => (
+                      <div
+                        key={i}
+                        className={`w-14 h-16 rounded-2xl border-2 flex items-center justify-center text-2xl font-black transition-all ${
+                          pinInput[i]
+                            ? 'bg-slate-950 border-red-500 text-white scale-105 shadow-md shadow-red-950/40'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-600'
+                        }`}
+                      >
+                        {pinInput[i] || '•'}
+                      </div>
+                    ))}
+                  </div>
+
+                  {pinError && (
+                    <p className="text-rose-400 text-xs font-bold mb-4 bg-rose-950/40 py-2 px-3 rounded-xl border border-rose-900/40">
+                      {pinError}
+                    </p>
+                  )}
+
+                  {/* TECLADO NUMÉRICO TÁTIL */}
+                  <div className="grid grid-cols-3 gap-2.5 max-w-xs mx-auto mb-4">
+                    {[1, 2, 3, 4, 5, 6, 7, 8, 9].map(num => (
+                      <button
+                        key={num}
+                        type="button"
+                        onClick={() => handleKeypadPress(num.toString())}
+                        className="py-3.5 rounded-2xl bg-slate-950 hover:bg-slate-800 text-white font-extrabold text-lg border border-slate-800 active:scale-95 transition"
+                      >
+                        {num}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setPinModalOrder(null)}
+                      className="py-3.5 rounded-2xl bg-slate-800 text-slate-400 font-bold text-xs active:scale-95 transition"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleKeypadPress('0')}
+                      className="py-3.5 rounded-2xl bg-slate-950 hover:bg-slate-800 text-white font-extrabold text-lg border border-slate-800 active:scale-95 transition"
+                    >
+                      0
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleKeypadDelete}
+                      className="py-3.5 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-lg active:scale-95 transition"
+                    >
+                      <i className="fa-solid fa-delete-left"></i>
+                    </button>
+                  </div>
+
+                  {/* BOTÃO FINALIZAR */}
+                  <button
+                    disabled={pinInput.length !== 4 || isVerifying}
+                    onClick={handleVerifyPin}
+                    className={`w-full py-3.5 rounded-2xl font-black text-sm transition flex items-center justify-center gap-2 shadow-lg ${
+                      pinInput.length === 4 && !isVerifying
+                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-950/50'
+                        : 'bg-slate-800 text-slate-600 cursor-not-allowed'
+                    }`}
+                  >
+                    <i className="fa-solid fa-circle-check"></i>
+                    <span>{isVerifying ? 'Verificando PIN...' : 'Confirmar & Finalizar'}</span>
+                  </button>
+
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* NOTIFICAÇÃO TOAST */}
+          <AnimatePresence>
+            {toast && (
+              <motion.div
+                initial={{ opacity: 0, y: 30, scale: 0.9 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 20, scale: 0.9 }}
+                className={`fixed bottom-6 inset-x-6 z-50 px-4 py-3 rounded-2xl shadow-2xl flex items-center justify-center gap-3 border text-xs font-bold ${
+                  toast.type === 'success' ? 'bg-emerald-600 text-white border-emerald-500' :
+                  toast.type === 'error' ? 'bg-rose-600 text-white border-rose-500' :
+                  toast.type === 'warning' ? 'bg-amber-500 text-slate-950 border-amber-400' :
+                  'bg-slate-800 text-white border-slate-700'
+                }`}
+              >
+                <span>{toast.message}</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+
+</body>
+</html>

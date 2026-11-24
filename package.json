@@ -1,0 +1,25 @@
+{
+  "name": "delivery-saas",
+  "version": "1.0.0",
+  "description": "Plataforma Multi-Tenant Delivery SaaS com Cardápio Digital PWA, KDS da Cozinha, App do Entregador e PDV Balcão",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node server/index.js",
+    "backup": "node scripts/backup.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "keywords": [
+    "delivery",
+    "saas",
+    "kds",
+    "pwa",
+    "pdv",
+    "restaurante",
+    "motoboy"
+  ],
+  "author": "",
+  "license": "ISC"
+}

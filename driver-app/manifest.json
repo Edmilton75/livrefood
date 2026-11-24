@@ -1,0 +1,22 @@
+{
+  "name": "Delivery Motoboy - App do Entregador",
+  "short_name": "Entregador",
+  "description": "Aplicativo de rotas, itinerários e validação de PIN de entrega para motoboys",
+  "start_url": "./driver",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#0f172a",
+  "background_color": "#020617",
+  "icons": [
+    {
+      "src": "https://cdn-icons-png.flaticon.com/512/3063/3063823.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "https://cdn-icons-png.flaticon.com/512/3063/3063823.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

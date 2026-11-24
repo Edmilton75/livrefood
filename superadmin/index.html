@@ -1,0 +1,908 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>SuperAdmin - Central do Dono do SaaS & Relatórios</title>
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- Font Awesome & Google Fonts (Inter) -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+
+  <!-- React 18, ReactDOM, Babel Standalone e Framer Motion -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://unpkg.com/framer-motion@10.16.4/dist/framer-motion.js"></script>
+
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    @media print {
+      header, .no-print { display: none !important; }
+      body { background: white !important; color: black !important; }
+      .print-area { display: block !important; }
+    }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col antialiased">
+
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo } = React;
+    const { motion, AnimatePresence } = window.Motion || window.framerMotion || {
+      motion: { div: 'div', button: 'button' },
+      AnimatePresence: ({ children }) => children
+    };
+
+    function App() {
+      const [activeTab, setActiveTab] = useState('stores'); // 'stores' | 'reports'
+      const [statusFilter, setStatusFilter] = useState('ALL'); // 'ALL' | 'ACTIVE' | 'TRIAL' | 'SUSPENDED'
+      const [tenants, setTenants] = useState([]);
+      const [topTenants, setTopTenants] = useState([]);
+      const [segmentDistribution, setSegmentDistribution] = useState({});
+      const [metrics, setMetrics] = useState({
+        totalStores: 0,
+        activeStores: 0,
+        trialStores: 0,
+        suspendedStores: 0,
+        mrr: 0,
+        totalOrders: 0,
+        totalGmv: 0,
+        ifoodSavings: 0,
+        averageTicket: 0
+      });
+
+      const [isModalOpen, setIsModalOpen] = useState(false);
+      const [searchQuery, setSearchQuery] = useState('');
+      
+      const [formData, setFormData] = useState({
+        name: '',
+        slug: '',
+        segment: 'Pizzaria',
+        phone: '',
+        plan_price: '149.00',
+        address: 'Centro da Cidade',
+        logo_url: '',
+        banner_url: ''
+      });
+
+      const [toast, setToast] = useState(null);
+      const showToast = (message, type = 'info') => {
+        setToast({ message, type });
+        setTimeout(() => setToast(null), 3500);
+      };
+
+      const loadTenants = async () => {
+        try {
+          const res = await fetch('/api/tenants');
+          if (res.ok) {
+            const data = await res.json();
+            setTenants(data.tenants || []);
+            setTopTenants(data.topTenants || []);
+            setSegmentDistribution(data.segmentDistribution || {});
+            setMetrics(data.metrics || {});
+          }
+        } catch (e) {
+          console.error("Erro ao carregar dados do superadmin:", e);
+        }
+      };
+
+      useEffect(() => {
+        loadTenants();
+
+        const sse = new EventSource('/api/events');
+        sse.onmessage = (event) => {
+          try {
+            const { type } = JSON.parse(event.data);
+            if (type === 'TENANT_CREATED' || type === 'TENANT_STATUS_CHANGED' || type === 'ORDER_CREATED') {
+              loadTenants();
+            }
+          } catch (e) {}
+        };
+        return () => sse.close();
+      }, []);
+
+      const handleNameChange = (name) => {
+        const slug = name.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "-").replace(/-+/g, "-");
+        setFormData(prev => ({ ...prev, name, slug }));
+      };
+
+      const handleCreateStore = async (e) => {
+        e.preventDefault();
+        if (!formData.name.trim() || !formData.slug.trim()) {
+          showToast("Preencha o nome e o link (slug) da loja", "warning");
+          return;
+        }
+
+        try {
+          const res = await fetch('/api/tenants', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(formData)
+          });
+
+          if (res.ok) {
+            showToast("🎉 Novo restaurante cadastrado com sucesso!", "success");
+            setIsModalOpen(false);
+            setFormData({
+              name: '',
+              slug: '',
+              segment: 'Pizzaria',
+              phone: '',
+              plan_price: '149.00',
+              address: 'Centro da Cidade',
+              logo_url: '',
+              banner_url: ''
+            });
+            loadTenants();
+          } else {
+            const err = await res.json();
+            showToast(err.error || "Erro ao cadastrar restaurante", "error");
+          }
+        } catch (e) {
+          showToast("Falha na requisição", "error");
+        }
+      };
+
+      const toggleStoreStatus = async (slug, currentStatus) => {
+        try {
+          const res = await fetch(`/api/tenants/${slug}/toggle-status`, { method: 'PATCH' });
+          if (res.ok) {
+            const data = await res.json();
+            setTenants(prev => prev.map(t => t.slug === slug ? { ...t, subscription_status: data.subscription_status } : t));
+            showToast(
+              data.subscription_status === 'ACTIVE'
+                ? `✅ Assinatura reativada! Cardápio liberado.`
+                : `⏸️ Assinatura suspensa. Cardápio bloqueado para pedidos.`,
+              data.subscription_status === 'ACTIVE' ? 'success' : 'warning'
+            );
+            loadTenants();
+          }
+        } catch (e) {
+          showToast("Erro ao alternar status da loja", "error");
+        }
+      };
+
+      // Exportar Dados das Empresas em CSV
+      const handleExportCsv = () => {
+        const headers = ['ID', 'Nome', 'Slug', 'Status', 'Segmento', 'Telefone', 'Mensalidade', 'Pedidos', 'GMV Total (R$)'];
+        const rows = tenants.map(t => [
+          t.id,
+          `"${t.name.replace(/"/g, '""')}"`,
+          t.slug,
+          t.subscription_status,
+          `"${t.segment || ''}"`,
+          `"${t.phone || ''}"`,
+          t.plan_price,
+          t.order_count || 0,
+          t.total_gmv || 0
+        ]);
+
+        const csvContent = 'data:text/csv;charset=utf-8,\uFEFF' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
+        const encodedUri = encodeURI(csvContent);
+        const link = document.createElement('a');
+        link.setAttribute('href', encodedUri);
+        link.setAttribute('download', `relatorio_empresas_saas_${new Date().toISOString().slice(0, 10)}.csv`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        showToast("📥 Relatório CSV exportado com sucesso!", "success");
+      };
+
+      // Filtro de Empresas
+      const filteredTenants = useMemo(() => {
+        return tenants.filter(t => {
+          // Filtro por status
+          if (statusFilter === 'ACTIVE' && t.subscription_status !== 'ACTIVE') return false;
+          if (statusFilter === 'TRIAL' && t.subscription_status !== 'TRIAL') return false;
+          if (statusFilter === 'SUSPENDED' && t.subscription_status !== 'SUSPENDED') return false;
+
+          // Filtro por busca
+          if (!searchQuery.trim()) return true;
+          const q = searchQuery.toLowerCase();
+          return t.name.toLowerCase().includes(q) || 
+                 t.slug.toLowerCase().includes(q) ||
+                 (t.segment && t.segment.toLowerCase().includes(q)) ||
+                 (t.phone && t.phone.includes(q));
+        });
+      }, [tenants, statusFilter, searchQuery]);
+
+      return (
+        <div className="flex flex-col min-h-screen">
+          
+          {/* HEADER SUPERADMIN */}
+          <header className="bg-slate-900 border-b border-slate-800 px-6 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4 sticky top-0 z-30 shadow-xl no-print">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-indigo-600 via-purple-600 to-pink-600 flex items-center justify-center font-black text-2xl text-white shadow-lg shadow-indigo-950/50">
+                👑
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h1 className="font-extrabold text-base tracking-tight text-white leading-tight">
+                    DeliverySaaS Master
+                  </h1>
+                  <span className="px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-400 border border-indigo-500/30 text-[10px] font-black uppercase">
+                    Painel do Dono
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 font-medium">
+                  Central de Verificação de Empresas Ativas & Relatórios Financeiros Globais
+                </p>
+              </div>
+            </div>
+
+            {/* SELETOR DE ABAS PRINCIPAIS */}
+            <div className="flex items-center bg-slate-950 p-1.5 rounded-2xl border border-slate-800">
+              <button
+                onClick={() => setActiveTab('stores')}
+                className={`px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition ${
+                  activeTab === 'stores'
+                    ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-950/50'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <i className="fa-solid fa-store"></i>
+                <span>Empresas & Lojas</span>
+                <span className="px-1.5 py-0.2 rounded-full bg-slate-800 text-[10px] text-slate-300">
+                  {tenants.length}
+                </span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab('reports')}
+                className={`px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition ${
+                  activeTab === 'reports'
+                    ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-950/50'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <i className="fa-solid fa-chart-line"></i>
+                <span>Relatórios & Faturamento</span>
+              </button>
+            </div>
+
+            {/* AÇÕES DE EXPORTAR E NOVO RESTAURANTE */}
+            <div className="flex items-center gap-2">
+              <button
+                onClick={handleExportCsv}
+                className="px-3.5 py-2.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition flex items-center gap-1.5"
+                title="Exportar base de empresas para Excel / CSV"
+              >
+                <i className="fa-solid fa-file-csv text-emerald-400"></i>
+                <span className="hidden sm:inline">Exportar CSV</span>
+              </button>
+
+              <button
+                onClick={() => setIsModalOpen(true)}
+                className="px-4 py-2.5 rounded-xl text-xs font-black bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white shadow-lg shadow-indigo-950/60 transition flex items-center gap-2"
+              >
+                <i className="fa-solid fa-plus"></i>
+                <span>Novo Restaurante</span>
+              </button>
+            </div>
+          </header>
+
+          {/* ======================================================== */}
+          {/* ABA 1: VERIFICAÇÃO DE EMPRESAS ATIVAS & GESTÃO DE LOJAS   */}
+          {/* ======================================================== */}
+          {activeTab === 'stores' && (
+            <div className="flex-1 flex flex-col">
+              
+              {/* CARDS RESUMO DO TOPO */}
+              <div className="max-w-6xl w-full mx-auto px-6 pt-6">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  
+                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-sm flex items-center gap-3">
+                    <div className="w-11 h-11 rounded-2xl bg-indigo-500/10 border border-indigo-500/30 text-indigo-400 flex items-center justify-center text-lg font-bold">
+                      <i className="fa-solid fa-store"></i>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Total de Empresas</span>
+                      <div className="text-xl font-black text-white mt-0.5">{metrics.totalStores}</div>
+                      <span className="text-[10px] text-slate-500">Cadastradas na base</span>
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-sm flex items-center gap-3">
+                    <div className="w-11 h-11 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 flex items-center justify-center text-lg font-bold">
+                      <i className="fa-solid fa-circle-check"></i>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Planos PRO Ativos</span>
+                      <div className="text-xl font-black text-emerald-400 mt-0.5">{metrics.activeStores}</div>
+                      <span className="text-[10px] text-slate-500">Mensalidade em dia</span>
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-sm flex items-center gap-3">
+                    <div className="w-11 h-11 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-400 flex items-center justify-center text-lg font-bold">
+                      <i className="fa-solid fa-hourglass-half"></i>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Em Trial (14 Dias)</span>
+                      <div className="text-xl font-black text-amber-400 mt-0.5">{metrics.trialStores}</div>
+                      <span className="text-[10px] text-slate-500">Testando a plataforma</span>
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-sm flex items-center gap-3">
+                    <div className="w-11 h-11 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-400 flex items-center justify-center text-lg font-bold">
+                      <i className="fa-solid fa-ban"></i>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Lojas Suspensas</span>
+                      <div className="text-xl font-black text-rose-400 mt-0.5">{metrics.suspendedStores}</div>
+                      <span className="text-[10px] text-slate-500">Bloqueadas para pedidos</span>
+                    </div>
+                  </div>
+
+                </div>
+              </div>
+
+              {/* FILTROS POR STATUS & BARRA DE BUSCA */}
+              <main className="max-w-6xl w-full mx-auto p-6 flex-1">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 mb-4 border-b border-slate-800">
+                  
+                  {/* Pílulas de Filtro de Status */}
+                  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                    <button
+                      onClick={() => setStatusFilter('ALL')}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition ${
+                        statusFilter === 'ALL'
+                          ? 'bg-slate-800 text-white border border-slate-700'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Todas ({metrics.totalStores})
+                    </button>
+                    <button
+                      onClick={() => setStatusFilter('ACTIVE')}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                        statusFilter === 'ACTIVE'
+                          ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
+                          : 'text-slate-400 hover:text-emerald-400'
+                      }`}
+                    >
+                      <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
+                      <span>Ativas ({metrics.activeStores})</span>
+                    </button>
+                    <button
+                      onClick={() => setStatusFilter('TRIAL')}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                        statusFilter === 'TRIAL'
+                          ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
+                          : 'text-slate-400 hover:text-amber-400'
+                      }`}
+                    >
+                      <span className="w-2 h-2 rounded-full bg-amber-400"></span>
+                      <span>Em Trial ({metrics.trialStores})</span>
+                    </button>
+                    <button
+                      onClick={() => setStatusFilter('SUSPENDED')}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 ${
+                        statusFilter === 'SUSPENDED'
+                          ? 'bg-rose-500/20 text-rose-400 border border-rose-500/40'
+                          : 'text-slate-400 hover:text-rose-400'
+                      }`}
+                    >
+                      <span className="w-2 h-2 rounded-full bg-rose-400"></span>
+                      <span>Suspensas ({metrics.suspendedStores})</span>
+                    </button>
+                  </div>
+
+                  {/* Input de Pesquisa */}
+                  <div className="relative">
+                    <i className="fa-solid fa-magnifying-glass absolute left-3 top-2.5 text-slate-500 text-xs"></i>
+                    <input
+                      type="text"
+                      placeholder="Buscar empresa, link ou telefone..."
+                      value={searchQuery}
+                      onChange={e => setSearchQuery(e.target.value)}
+                      className="bg-slate-900 border border-slate-800 rounded-xl pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 w-full sm:w-64"
+                    />
+                  </div>
+                </div>
+
+                {/* LISTAGEM DE RESTAURANTES */}
+                <div className="space-y-4">
+                  {filteredTenants.length === 0 ? (
+                    <div className="text-center py-12 text-slate-500 text-xs">
+                      Nenhuma empresa encontrada com os filtros selecionados.
+                    </div>
+                  ) : (
+                    filteredTenants.map(tenant => (
+                      <motion.div
+                        key={tenant.id}
+                        layout
+                        initial={{ opacity: 0, y: 10 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, scale: 0.98 }}
+                        className="bg-slate-900 border border-slate-800 hover:border-slate-700 rounded-3xl p-5 shadow-lg flex flex-col lg:flex-row lg:items-center justify-between gap-5 transition-all"
+                      >
+                        {/* Identidade da Empresa */}
+                        <div className="flex items-start sm:items-center gap-4">
+                          <img
+                            src={tenant.logo_url || 'https://images.unsplash.com/photo-1555396273-367ea4eb4db5?w=200&q=80'}
+                            alt={tenant.name}
+                            className="w-14 h-14 rounded-2xl object-cover border border-slate-800 shadow flex-shrink-0"
+                          />
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h3 className="font-extrabold text-base text-white">{tenant.name}</h3>
+                              
+                              {/* Badge do Status da Empresa */}
+                              {tenant.subscription_status === 'ACTIVE' ? (
+                                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
+                                  <i className="fa-solid fa-circle-check text-[9px]"></i>
+                                  <span>Plano PRO Ativo</span>
+                                </span>
+                              ) : tenant.subscription_status === 'TRIAL' ? (
+                                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center gap-1">
+                                  <i className="fa-solid fa-clock text-[9px]"></i>
+                                  <span>Trial 14 Dias</span>
+                                </span>
+                              ) : (
+                                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-rose-500/20 text-rose-400 border border-rose-500/30 flex items-center gap-1">
+                                  <i className="fa-solid fa-ban text-[9px]"></i>
+                                  <span>Suspenso</span>
+                                </span>
+                              )}
+                            </div>
+
+                            <p className="text-xs text-slate-400 mt-1">
+                              Segmento: <strong className="text-slate-300">{tenant.segment || 'Geral'}</strong> • 
+                              WhatsApp: <span className="text-slate-300">{tenant.phone || 'Sem contato'}</span> • 
+                              Mensalidade: <strong className="text-emerald-400">R$ {(tenant.plan_price || 149).toFixed(2)}/mês</strong>
+                            </p>
+                            
+                            <p className="text-[11px] text-slate-500 font-mono mt-0.5 flex items-center gap-1">
+                              <span>Link Oficial:</span>
+                              <span className="text-indigo-400 underline">/loja/{tenant.slug}</span>
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Métricas Próprias da Loja (Pedidos e Vendas) */}
+                        <div className="flex items-center gap-4 bg-slate-950/60 p-3 rounded-2xl border border-slate-800 text-center">
+                          <div className="px-2">
+                            <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider block">Pedidos</span>
+                            <span className="text-sm font-black text-white">{tenant.order_count || 0}</span>
+                          </div>
+                          <div className="w-px h-7 bg-slate-800"></div>
+                          <div className="px-2">
+                            <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider block">Faturamento (GMV)</span>
+                            <span className="text-sm font-black text-emerald-400">R$ {(tenant.total_gmv || 0).toFixed(2)}</span>
+                          </div>
+                          <div className="w-px h-7 bg-slate-800"></div>
+                          <div className="px-2">
+                            <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider block">Taxa do SaaS</span>
+                            <span className="text-sm font-black text-indigo-400">R$ 0,00 (0%)</span>
+                          </div>
+                        </div>
+
+                        {/* Ações e Atalhos Rápidos */}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <a
+                            href={`/loja/${tenant.slug}`}
+                            target="_blank"
+                            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition"
+                            title="Ver Cardápio do Cliente"
+                          >
+                            <i className="fa-solid fa-arrow-up-right-from-square text-slate-400"></i>
+                            <span>Cardápio</span>
+                          </a>
+
+                          <a
+                            href={`/loja/${tenant.slug}/kds`}
+                            target="_blank"
+                            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition"
+                            title="Abrir KDS Cozinha & Expedição"
+                          >
+                            <i className="fa-solid fa-table-columns text-slate-400"></i>
+                            <span>KDS</span>
+                          </a>
+
+                          <a
+                            href={`/loja/${tenant.slug}/cardapio`}
+                            target="_blank"
+                            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition"
+                            title="Gestor de Cardápio"
+                          >
+                            <i className="fa-solid fa-utensils text-slate-400"></i>
+                            <span>Produtos</span>
+                          </a>
+
+                          <a
+                            href={`/loja/${tenant.slug}/driver`}
+                            target="_blank"
+                            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition"
+                            title="App do Entregador"
+                          >
+                            <i className="fa-solid fa-motorcycle text-slate-400"></i>
+                            <span>Motoboy</span>
+                          </a>
+
+                          {/* Botão Suspender / Ativar Assinatura */}
+                          <button
+                            onClick={() => toggleStoreStatus(tenant.slug, tenant.subscription_status)}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 border ${
+                              tenant.subscription_status === 'ACTIVE'
+                                ? 'bg-rose-950/40 text-rose-300 border-rose-900/50 hover:bg-rose-900/40'
+                                : 'bg-emerald-950/40 text-emerald-300 border-emerald-900/50 hover:bg-emerald-900/40'
+                            }`}
+                            title={tenant.subscription_status === 'ACTIVE' ? "Bloquear se atrasou pagamento" : "Reativar loja"}
+                          >
+                            <i className={`fa-solid ${tenant.subscription_status === 'ACTIVE' ? 'fa-ban' : 'fa-check'}`}></i>
+                            <span>{tenant.subscription_status === 'ACTIVE' ? 'Suspender' : 'Reativar'}</span>
+                          </button>
+                        </div>
+
+                      </motion.div>
+                    ))
+                  )}
+                </div>
+
+              </main>
+
+            </div>
+          )}
+
+          {/* ======================================================== */}
+          {/* ABA 2: RELATÓRIOS & FATURAMENTO GLOBAL DO SAAS           */}
+          {/* ======================================================== */}
+          {activeTab === 'reports' && (
+            <div className="flex-1 max-w-6xl w-full mx-auto p-6 space-y-6">
+              
+              {/* HEADER DE RELATÓRIO COM BOTÃO IMPRIMIR */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-800">
+                <div>
+                  <h2 className="font-extrabold text-lg text-white">Relatório Executivo & Métricas Globais</h2>
+                  <p className="text-xs text-slate-400">Consolidado de receita recorrente (MRR), volume de vendas (GMV) e impacto financeiro</p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => window.print()}
+                    className="px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition"
+                  >
+                    <i className="fa-solid fa-print"></i>
+                    <span>Imprimir Relatório</span>
+                  </button>
+                  <button
+                    onClick={handleExportCsv}
+                    className="px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white shadow-md transition flex items-center gap-1.5"
+                  >
+                    <i className="fa-solid fa-download"></i>
+                    <span>Baixar Dados (CSV)</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 4 HERO CARDS DE DESEMPENHO MASTER */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                
+                {/* 1. GMV TOTAL */}
+                <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-lg relative overflow-hidden">
+                  <div className="flex justify-between items-start">
+                    <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">Volume Transacionado (GMV)</span>
+                    <span className="w-8 h-8 rounded-xl bg-emerald-500/10 text-emerald-400 flex items-center justify-center text-sm">
+                      <i className="fa-solid fa-money-bill-trend-up"></i>
+                    </span>
+                  </div>
+                  <div className="text-2xl font-black text-white mt-2">
+                    R$ {metrics.totalGmv?.toFixed(2)}
+                  </div>
+                  <p className="text-[11px] text-emerald-400 mt-1 font-semibold flex items-center gap-1">
+                    <i className="fa-solid fa-percent text-[10px]"></i>
+                    <span>0% de comissão retida pelo seu SaaS</span>
+                  </p>
+                </div>
+
+                {/* 2. ECONOMIA VS IFOOD */}
+                <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-lg relative overflow-hidden">
+                  <div className="flex justify-between items-start">
+                    <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">Economia Gerada vs iFood</span>
+                    <span className="w-8 h-8 rounded-xl bg-indigo-500/10 text-indigo-400 flex items-center justify-center text-sm">
+                      <i className="fa-solid fa-shield-halved"></i>
+                    </span>
+                  </div>
+                  <div className="text-2xl font-black text-indigo-400 mt-2">
+                    R$ {metrics.ifoodSavings?.toFixed(2)}
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1 font-medium">
+                    Estimativa de 20% que ficou no bolso dos lojistas
+                  </p>
+                </div>
+
+                {/* 3. MRR RECORRENTE DO SAAS */}
+                <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-lg relative overflow-hidden">
+                  <div className="flex justify-between items-start">
+                    <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">Faturamento Mensal (MRR)</span>
+                    <span className="w-8 h-8 rounded-xl bg-purple-500/10 text-purple-400 flex items-center justify-center text-sm">
+                      <i className="fa-solid fa-sack-dollar"></i>
+                    </span>
+                  </div>
+                  <div className="text-2xl font-black text-purple-400 mt-2">
+                    R$ {metrics.mrr?.toFixed(2)}
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1 font-medium">
+                    {metrics.activeStores} assinaturas ativas no Asaas
+                  </p>
+                </div>
+
+                {/* 4. TOTAL DE PEDIDOS & TICKET MÉDIO */}
+                <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-lg relative overflow-hidden">
+                  <div className="flex justify-between items-start">
+                    <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">Pedidos & Ticket Médio</span>
+                    <span className="w-8 h-8 rounded-xl bg-amber-500/10 text-amber-400 flex items-center justify-center text-sm">
+                      <i className="fa-solid fa-receipt"></i>
+                    </span>
+                  </div>
+                  <div className="text-2xl font-black text-amber-400 mt-2">
+                    {metrics.totalOrders} pedidos
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1 font-medium">
+                    Ticket Médio: <strong className="text-white">R$ {metrics.averageTicket?.toFixed(2)}</strong>
+                  </p>
+                </div>
+
+              </div>
+
+              {/* SEÇÃO 2: RANKING TOP 10 RESTAURANTES QUE MAIS FATURAM */}
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl">
+                <div className="flex items-center justify-between mb-4">
+                  <div>
+                    <h3 className="font-extrabold text-base text-white flex items-center gap-2">
+                      <span>🏆 Top 10 Restaurantes que Mais Faturam na Plataforma</span>
+                    </h3>
+                    <p className="text-xs text-slate-400">Classificação por volume de vendas (GMV) processado sem intermediários</p>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-800 text-slate-400 font-bold uppercase text-[10px] tracking-wider">
+                        <th className="py-3 px-3">#</th>
+                        <th className="py-3 px-3">Restaurante</th>
+                        <th className="py-3 px-3">Segmento</th>
+                        <th className="py-3 px-3 text-center">Pedidos</th>
+                        <th className="py-3 px-3 text-right">Faturamento (GMV)</th>
+                        <th className="py-3 px-3 text-right">Economia vs iFood</th>
+                        <th className="py-3 px-3 text-center">Ações</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {topTenants.map((tenant, idx) => (
+                        <tr key={tenant.id} className="hover:bg-slate-800/40 transition">
+                          <td className="py-3 px-3 font-black text-sm text-slate-300">
+                            {idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `${idx + 1}º`}
+                          </td>
+                          <td className="py-3 px-3">
+                            <strong className="text-white block text-sm">{tenant.name}</strong>
+                            <span className="text-[11px] text-slate-400 font-mono">/loja/{tenant.slug}</span>
+                          </td>
+                          <td className="py-3 px-3 text-slate-300 font-medium">
+                            {tenant.segment || 'Geral'}
+                          </td>
+                          <td className="py-3 px-3 text-center font-bold text-white">
+                            {tenant.order_count}
+                          </td>
+                          <td className="py-3 px-3 text-right font-black text-sm text-emerald-400">
+                            R$ {tenant.total_gmv?.toFixed(2)}
+                          </td>
+                          <td className="py-3 px-3 text-right font-bold text-indigo-400">
+                            R$ {(tenant.total_gmv * 0.20).toFixed(2)}
+                          </td>
+                          <td className="py-3 px-3 text-center">
+                            <a
+                              href={`/loja/${tenant.slug}/kds`}
+                              target="_blank"
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-bold inline-flex items-center gap-1 transition"
+                            >
+                              <span>Ver KDS</span>
+                              <i className="fa-solid fa-arrow-up-right-from-square text-[9px] text-slate-400"></i>
+                            </a>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* SEÇÃO 3: DISTRIBUIÇÃO POR SEGMENTO */}
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl">
+                <h3 className="font-extrabold text-base text-white mb-1">
+                  🍕 Faturamento por Nicho & Segmento Gastronômico
+                </h3>
+                <p className="text-xs text-slate-400 mb-5">Participação de cada categoria nas vendas totais da plataforma</p>
+
+                <div className="space-y-3">
+                  {Object.entries(segmentDistribution).map(([seg, data]) => {
+                    const pct = metrics.totalGmv > 0 ? ((data.gmv / metrics.totalGmv) * 100).toFixed(1) : 0;
+                    return (
+                      <div key={seg} className="bg-slate-950/60 p-3.5 rounded-2xl border border-slate-800">
+                        <div className="flex justify-between items-center text-xs mb-1.5">
+                          <div className="flex items-center gap-2">
+                            <strong className="text-white">{seg}</strong>
+                            <span className="text-[10px] text-slate-500">({data.count} restaurantes • {data.orders} pedidos)</span>
+                          </div>
+                          <div className="text-right">
+                            <span className="font-black text-emerald-400">R$ {data.gmv.toFixed(2)}</span>
+                            <span className="text-[11px] text-slate-400 ml-2 font-bold">{pct}%</span>
+                          </div>
+                        </div>
+
+                        {/* Barra de progresso */}
+                        <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full bg-gradient-to-r from-indigo-500 to-emerald-500 transition-all duration-500"
+                            style={{ width: `${pct}%` }}
+                          ></div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+            </div>
+          )}
+
+          {/* MODAL: CADASTRAR NOVO RESTAURANTE */}
+          <AnimatePresence>
+            {isModalOpen && (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+              >
+                <motion.div
+                  initial={{ scale: 0.95, y: 20 }}
+                  animate={{ scale: 1, y: 0 }}
+                  exit={{ scale: 0.95, y: 20 }}
+                  className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-lg p-6 shadow-2xl text-slate-100"
+                >
+                  <div className="flex items-center justify-between pb-4 border-b border-slate-800">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-indigo-600/20 text-indigo-400 border border-indigo-500/30 flex items-center justify-center text-lg">
+                        <i className="fa-solid fa-store"></i>
+                      </div>
+                      <div>
+                        <h3 className="font-extrabold text-base">Cadastrar Novo Restaurante</h3>
+                        <p className="text-xs text-slate-400">Onboarding manual de novo parceiro</p>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => setIsModalOpen(false)}
+                      className="w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition"
+                    >
+                      <i className="fa-solid fa-xmark"></i>
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleCreateStore} className="space-y-4 mt-5 text-xs">
+                    <div>
+                      <label className="block font-bold text-slate-400 mb-1">Nome Fantasia do Restaurante *</label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="Ex: Cantina da Mama"
+                        value={formData.name}
+                        onChange={e => handleNameChange(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-white focus:outline-none focus:border-indigo-500"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block font-bold text-slate-400 mb-1">Link Único (Slug) *</label>
+                        <input
+                          type="text"
+                          required
+                          placeholder="ex: cantina-da-mama"
+                          value={formData.slug}
+                          onChange={e => setFormData({ ...formData, slug: e.target.value })}
+                          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-indigo-400 font-mono focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-bold text-slate-400 mb-1">Segmento</label>
+                        <select
+                          value={formData.segment}
+                          onChange={e => setFormData({ ...formData, segment: e.target.value })}
+                          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-white focus:outline-none focus:border-indigo-500"
+                        >
+                          <option value="Pizzaria">Pizzaria</option>
+                          <option value="Hambúrgueres">Hambúrgueres</option>
+                          <option value="Japonesa / Sushi">Japonesa / Sushi</option>
+                          <option value="Açaí & Sobremesas">Açaí & Sobremesas</option>
+                          <option value="Marmitaria">Marmitaria</option>
+                          <option value="Outros">Outros</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block font-bold text-slate-400 mb-1">WhatsApp de Contato</label>
+                        <input
+                          type="text"
+                          placeholder="(11) 99999-8888"
+                          value={formData.phone}
+                          onChange={e => setFormData({ ...formData, phone: e.target.value })}
+                          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-white focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-bold text-slate-400 mb-1">Mensalidade do SaaS (R$)</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={formData.plan_price}
+                          onChange={e => setFormData({ ...formData, plan_price: e.target.value })}
+                          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2 text-emerald-400 font-bold focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="pt-3 border-t border-slate-800 flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsModalOpen(false)}
+                        className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold transition"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-black shadow-lg shadow-indigo-950/60 transition"
+                      >
+                        Criar Restaurante
+                      </button>
+                    </div>
+                  </form>
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* TOAST NOTIFICATION */}
+          <AnimatePresence>
+            {toast && (
+              <motion.div
+                initial={{ opacity: 0, y: 20 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 20 }}
+                className={`fixed bottom-6 right-6 z-50 px-4 py-3 rounded-2xl shadow-2xl border text-xs font-bold flex items-center gap-2 ${
+                  toast.type === 'success' ? 'bg-emerald-950/90 border-emerald-500/50 text-emerald-200' :
+                  toast.type === 'warning' ? 'bg-amber-950/90 border-amber-500/50 text-amber-200' :
+                  toast.type === 'error' ? 'bg-rose-950/90 border-rose-500/50 text-rose-200' :
+                  'bg-slate-900 border-slate-700 text-white'
+                }`}
+              >
+                <span>{toast.message}</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>

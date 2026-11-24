@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Gestor de Cardápio - Painel do Restaurante</title>
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- Font Awesome & Google Fonts (Inter) -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+
+  <!-- React 18, ReactDOM, Babel Standalone e Framer Motion -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://unpkg.com/framer-motion@10.16.4/dist/framer-motion.js"></script>
+
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col select-none antialiased">
+
+  <div id="root"></div>
+
+  <!-- APLICAÇÃO REACT COMPLETA COM FRAMER MOTION E SLIDE-OVER DRAWER -->
+  <script type="text/babel">
+    const { useState, useEffect, useMemo } = React;
+    const { motion, AnimatePresence } = window.Motion || window.framerMotion || {
+      motion: { div: 'div', button: 'button' },
+      AnimatePresence: ({ children }) => children
+    };
+
+    function getTenantSlug() {
+      const parts = window.location.pathname.split('/').filter(Boolean);
+      if (parts[0] === 'loja' && parts[1]) return parts[1];
+      const params = new URLSearchParams(window.location.search);
+      return params.get('tenant') || 'bella-italia';
+    }
+
+    function App() {
+      const tenantSlug = getTenantSlug();
+      const [store, setStore] = useState(null);
+      const [products, setProducts] = useState([]);
+      const [selectedCategory, setSelectedCategory] = useState('todas');
+      const [searchQuery, setSearchQuery] = useState('');
+      
+      // Drawer / Modal State
+      const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+      const [editingProduct, setEditingProduct] = useState(null);
+      const [formData, setFormData] = useState({
+        name: '',
+        category: 'pizzas',
+        price: '',
+        description: '',
+        image_url: ''
+      });
+
+      // Toast Notification
+      const [toast, setToast] = useState(null);
+      const showToast = (message, type = 'info') => {
+        setToast({ message, type });
+        setTimeout(() => setToast(null), 3500);
+      };
+
+      // Carregar produtos e dados da loja
+      const loadData = async () => {
+        try {
+          const [storeRes, prodsRes] = await Promise.all([
+            fetch(`/api/${tenantSlug}/info`),
+            fetch(`/api/${tenantSlug}/products`)
+          ]);
+          if (storeRes.ok) {
+            const s = await storeRes.json();
+            if (s && !s.error) setStore(s);
+          }
+          if (prodsRes.ok) {
+            const p = await prodsRes.json();
+            setProducts(Array.isArray(p) ? p : []);
+          }
+        } catch (e) {
+          console.error("Erro ao carregar cardápio:", e);
+        }
+      };
+
+      useEffect(() => {
+        loadData();
+
+        // Conectar SSE para refletir atualizações automáticas
+        const sse = new EventSource('/api/events');
+        sse.onmessage = (event) => {
+          try {
+            const { type, targetSlug } = JSON.parse(event.data);
+            if (targetSlug && targetSlug !== tenantSlug) return;
+            if (type === 'PRODUCT_PAUSED_CHANGED' || type === 'PRODUCT_UPDATED') {
+              loadData();
+            }
+          } catch (e) {}
+        };
+        return () => sse.close();
+      }, [tenantSlug]);
+
+      // Categorias Dinâmicas
+      const categories = useMemo(() => {
+        const set = new Set();
+        (products || []).forEach(p => { if (p && p.category) set.add(p.category.toLowerCase().trim()); });
+        return ['todas', ...Array.from(set)];
+      }, [products]);
+
+      // Produtos Filtrados
+      const filteredProducts = useMemo(() => {
+        return (products || []).filter(p => {
+          if (!p) return false;
+          const matchesCat = selectedCategory === 'todas' || p.category?.toLowerCase() === selectedCategory;
+          const matchesSearch = !searchQuery.trim() || 
+            p.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
+            (p.description && p.description.toLowerCase().includes(searchQuery.toLowerCase()));
+          return matchesCat && matchesSearch;
+        });
+      }, [products, selectedCategory, searchQuery]);
+
+      // Pausar / Despausar Item (1 Clique)
+      const togglePause = async (product) => {
+        try {
+          const res = await fetch(`/api/products/${product.id}/toggle-pause`, { method: 'PATCH' });
+          if (res.ok) {
+            const updated = await res.json();
+            setProducts(prev => prev.map(p => p.id === product.id ? { ...p, is_paused: updated.is_paused } : p));
+            showToast(
+              updated.is_paused ? `⏸️ ${product.name} pausado hoje!` : `▶️ ${product.name} disponível no cardápio!`,
+              updated.is_paused ? 'warning' : 'success'
+            );
+          }
+        } catch (e) {
+          showToast("Erro ao alterar status do produto", "error");
+        }
+      };
+
+      // Abrir Drawer para Criar
+      const handleOpenCreate = () => {
+        setEditingProduct(null);
+        setFormData({
+          name: '',
+          category: selectedCategory !== 'todas' ? selectedCategory : 'pizzas',
+          price: '',
+          description: '',
+          image_url: ''
+        });
+        setIsDrawerOpen(true);
+      };
+
+      // Abrir Drawer para Editar
+      const handleOpenEdit = (product) => {
+        setEditingProduct(product);
+        setFormData({
+          name: product.name,
+          category: product.category,
+          price: product.price.toString(),
+          description: product.description || '',
+          image_url: product.image_url || ''
+        });
+        setIsDrawerOpen(true);
+      };
+
+      // Salvar Produto (Criar / Editar)
+      const handleSubmit = async (e) => {
+        e.preventDefault();
+        if (!formData.name.trim() || !formData.price) {
+          showToast("Preencha o nome e preço do item", "warning");
+          return;
+        }
+
+        try {
+          const payload = {
+            id: editingProduct ? editingProduct.id : undefined,
+            name: formData.name.trim(),
+            category: formData.category.trim().toLowerCase(),
+            price: parseFloat(formData.price),
+            description: formData.description.trim(),
+            image_url: formData.image_url.trim() || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80'
+          };
+
+          const res = await fetch(`/api/${tenantSlug}/products`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+
+          if (res.ok) {
+            showToast(editingProduct ? "Produto atualizado com sucesso!" : "Produto cadastrado com sucesso!", "success");
+            setIsDrawerOpen(false);
+            loadData();
+          } else {
+            showToast("Erro ao salvar produto", "error");
+          }
+        } catch (e) {
+          showToast("Falha na requisição", "error");
+        }
+      };
+
+      // Remover Produto
+      const handleDelete = async (product) => {
+        if (!confirm(`Deseja realmente excluir "${product.name}" do cardápio?`)) return;
+        try {
+          const res = await fetch(`/api/products/${product.id}`, { method: 'DELETE' });
+          if (res.ok) {
+            showToast("Produto excluído com sucesso", "info");
+            setProducts(prev => prev.filter(p => p.id !== product.id));
+          }
+        } catch (e) {
+          showToast("Erro ao excluir produto", "error");
+        }
+      };
+
+      const pausedCount = (products || []).filter(p => p && p.is_paused === 1).length;
+
+      return (
+        <div className="flex flex-col min-h-screen">
+          
+          {/* HEADER PRINCIPAL */}
+          <header className="bg-slate-900 border-b border-slate-800 px-6 py-3.5 flex items-center justify-between sticky top-0 z-30 shadow-md">
+            
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-red-600 to-orange-500 flex items-center justify-center font-black text-xl text-white shadow-md shadow-red-950/40">
+                📋
+              </div>
+              <div>
+                <h1 className="font-extrabold text-base tracking-tight text-white leading-none">
+                  {store?.name || 'Carregando Loja...'}
+                </h1>
+                <p className="text-xs text-slate-400 mt-1 font-medium">
+                  Gestor de Cardápio & Estoque Rápido
+                </p>
+              </div>
+            </div>
+
+            {/* AÇÕES DE CABEÇALHO */}
+            <div className="flex items-center gap-3">
+              <a
+                href={`/loja/${tenantSlug}/kds`}
+                className="px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-2 transition"
+              >
+                <i className="fa-solid fa-table-columns text-slate-400"></i>
+                <span>Painel KDS</span>
+              </a>
+
+              <a
+                href={`/loja/${tenantSlug}`}
+                target="_blank"
+                className="px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-2 transition"
+              >
+                <i className="fa-solid fa-arrow-up-right-from-square text-slate-400"></i>
+                <span>Ver Loja</span>
+              </a>
+
+              <button
+                onClick={handleOpenCreate}
+                className="px-4 py-2 rounded-xl text-xs font-black bg-red-600 hover:bg-red-500 text-white shadow-lg shadow-red-950/50 transition flex items-center gap-2"
+              >
+                <i className="fa-solid fa-plus"></i>
+                <span>Novo Produto</span>
+              </button>
+            </div>
+
+          </header>
+
+          {/* BARRA DE FILTROS, BUSCA E STATUS */}
+          <div className="bg-slate-900/60 border-b border-slate-800 px-6 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            
+            {/* Categorias (Pills com Layout Animation) */}
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+              <span className="text-xs font-bold text-slate-500 flex-shrink-0">Categorias:</span>
+              {categories.map(cat => (
+                <button
+                  key={cat}
+                  onClick={() => setSelectedCategory(cat)}
+                  className={`relative px-3 py-1.5 rounded-full text-xs font-bold capitalize transition flex-shrink-0 ${
+                    selectedCategory === cat ? 'text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {selectedCategory === cat && (
+                    <motion.div
+                      layoutId="catPill"
+                      className="absolute inset-0 bg-red-600 rounded-full"
+                      transition={{ type: "spring", bounce: 0.2, duration: 0.4 }}
+                    />
+                  )}
+                  <span className="relative z-10">{cat}</span>
+                </button>
+              ))}
+            </div>
+
+            {/* Campo de Busca & Resumo */}
+            <div className="flex items-center gap-4">
+              <div className="relative">
+                <i className="fa-solid fa-magnifying-glass absolute left-3 top-2.5 text-slate-500 text-xs"></i>
+                <input
+                  type="text"
+                  placeholder="Buscar produto..."
+                  value={searchQuery}
+                  onChange={e => setSearchQuery(e.target.value)}
+                  className="bg-slate-950 border border-slate-800 rounded-xl pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-red-500 w-48 md:w-56"
+                />
+              </div>
+
+              <div className="flex items-center gap-3 text-xs flex-shrink-0">
+                <span className="text-slate-400">Total: <strong className="text-white">{(products || []).length}</strong></span>
+                <span className="text-slate-400">Pausados: <strong className="text-rose-400">{pausedCount}</strong></span>
+              </div>
+            </div>
+
+          </div>
+
+          {/* GRID DE PRODUTOS */}
+          <main className="flex-1 max-w-7xl w-full mx-auto p-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+              <AnimatePresence>
+                {filteredProducts.map(product => (
+                  <motion.div
+                    key={product.id}
+                    layout
+                    initial={{ opacity: 0, scale: 0.95 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={{ opacity: 0, scale: 0.95 }}
+                    className={`bg-slate-900 border rounded-2xl overflow-hidden shadow-md flex flex-col justify-between transition-all ${
+                      product.is_paused ? 'border-rose-900/40 opacity-75' : 'border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    <div>
+                      {/* Foto do Produto com Badge de Status */}
+                      <div className="relative h-44 bg-slate-950 overflow-hidden">
+                        <img
+                          src={product.image_url || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80'}
+                          alt={product.name}
+                          className="w-full h-full object-cover transition duration-300 hover:scale-105"
+                        />
+                        <div className="absolute top-2.5 right-2.5 flex gap-1.5">
+                          {product.is_paused === 1 ? (
+                            <span className="bg-rose-600 text-white text-[10px] font-black px-2 py-0.5 rounded-full shadow-md uppercase tracking-wide">
+                              Pausado Hoje
+                            </span>
+                          ) : (
+                            <span className="bg-emerald-600 text-white text-[10px] font-black px-2 py-0.5 rounded-full shadow-md uppercase tracking-wide">
+                              Disponível
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="absolute bottom-2.5 left-2.5">
+                          <span className="bg-black/80 backdrop-blur-md text-slate-300 text-[10px] font-bold px-2 py-0.5 rounded-lg border border-white/10 uppercase tracking-wider">
+                            {product.category}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Informações */}
+                      <div className="p-4">
+                        <div className="flex items-start justify-between gap-2 mb-1">
+                          <h3 className="font-extrabold text-sm text-white line-clamp-1">{product.name}</h3>
+                          <span className="font-black text-emerald-400 text-sm whitespace-nowrap">
+                            R$ {product.price?.toFixed(2)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
+                          {product.description || 'Sem descrição cadastrada.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Barra de Ações Rápidas (1-Clique) */}
+                    <div className="p-3 bg-slate-950/70 border-t border-slate-800/80 flex items-center justify-between gap-2">
+                      
+                      {/* Botão de Pausar / Ativar */}
+                      <button
+                        onClick={() => togglePause(product)}
+                        className={`flex-1 py-1.5 px-2 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 border ${
+                          product.is_paused
+                            ? 'bg-emerald-950/40 text-emerald-300 border-emerald-500/40 hover:bg-emerald-900/40'
+                            : 'bg-rose-950/40 text-rose-300 border-rose-500/40 hover:bg-rose-900/40'
+                        }`}
+                        title={product.is_paused ? "Reativar item no cardápio" : "Pausar item se acabou o ingrediente"}
+                      >
+                        <i className={`fa-solid ${product.is_paused ? 'fa-play' : 'fa-pause'}`}></i>
+                        <span>{product.is_paused ? 'Reativar' : 'Pausar Hoje'}</span>
+                      </button>
+
+                      {/* Botão Editar */}
+                      <button
+                        onClick={() => handleOpenEdit(product)}
+                        className="w-8 h-8 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center text-xs transition"
+                        title="Editar Detalhes"
+                      >
+                        <i className="fa-solid fa-pen"></i>
+                      </button>
+
+                      {/* Botão Excluir */}
+                      <button
+                        onClick={() => handleDelete(product)}
+                        className="w-8 h-8 rounded-xl bg-slate-800 hover:bg-rose-900/50 text-slate-400 hover:text-rose-300 flex items-center justify-center text-xs transition"
+                        title="Excluir Produto"
+                      >
+                        <i className="fa-solid fa-trash"></i>
+                      </button>
+
+                    </div>
+
+                  </motion.div>
+                ))}
+              </AnimatePresence>
+            </div>
+          </main>
+
+          {/* SLIDE-OVER DRAWER (SHADCN STYLE COM FRAMER MOTION) */}
+          <AnimatePresence>
+            {isDrawerOpen && (
+              <div className="fixed inset-0 z-50 overflow-hidden">
+                {/* Backdrop escuro */}
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  onClick={() => setIsDrawerOpen(false)}
+                  className="absolute inset-0 bg-black/70 backdrop-blur-sm transition-opacity"
+                />
+
+                <div className="fixed inset-y-0 right-0 max-w-full flex pl-10">
+                  <motion.div
+                    initial={{ x: '100%' }}
+                    animate={{ x: 0 }}
+                    exit={{ x: '100%' }}
+                    transition={{ type: 'spring', damping: 25, stiffness: 200 }}
+                    className="w-screen max-w-md bg-slate-900 border-l border-slate-800 p-6 flex flex-col justify-between shadow-2xl text-slate-100"
+                  >
+                    <div>
+                      {/* Topo do Drawer */}
+                      <div className="flex items-center justify-between pb-4 border-b border-slate-800">
+                        <div>
+                          <h2 className="font-extrabold text-base text-white">
+                            {editingProduct ? 'Editar Produto' : 'Novo Produto'}
+                          </h2>
+                          <p className="text-xs text-slate-400">
+                            {editingProduct ? 'Altere preço, foto e detalhes' : 'Cadastre um novo item no cardápio'}
+                          </p>
+                        </div>
+                        <button
+                          onClick={() => setIsDrawerOpen(false)}
+                          className="w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition"
+                        >
+                          <i className="fa-solid fa-xmark"></i>
+                        </button>
+                      </div>
+
+                      {/* Formulário */}
+                      <form id="productForm" onSubmit={handleSubmit} className="space-y-4 mt-5 text-xs">
+                        <div>
+                          <label className="block font-bold text-slate-300 mb-1">Nome do Produto *</label>
+                          <input
+                            type="text"
+                            required
+                            placeholder="Ex: Pizza Calabresa Especial"
+                            value={formData.name}
+                            onChange={e => setFormData({ ...formData, name: e.target.value })}
+                            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-red-500"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="block font-bold text-slate-300 mb-1">Categoria *</label>
+                            <input
+                              type="text"
+                              required
+                              placeholder="pizzas, lanches..."
+                              value={formData.category}
+                              onChange={e => setFormData({ ...formData, category: e.target.value })}
+                              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-red-500 lowercase"
+                            />
+                          </div>
+
+                          <div>
+                            <label className="block font-bold text-slate-300 mb-1">Preço de Venda (R$) *</label>
+                            <input
+                              type="number"
+                              step="0.50"
+                              required
+                              placeholder="49.90"
+                              value={formData.price}
+                              onChange={e => setFormData({ ...formData, price: e.target.value })}
+                              className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-red-500"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block font-bold text-slate-300 mb-1">Descrição / Ingredientes</label>
+                          <textarea
+                            rows="3"
+                            placeholder="Ex: Molho artesanal, mussarela, calabresa fatiada e cebola..."
+                            value={formData.description}
+                            onChange={e => setFormData({ ...formData, description: e.target.value })}
+                            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-red-500"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block font-bold text-slate-300 mb-1">URL da Foto</label>
+                          <input
+                            type="url"
+                            placeholder="https://images.unsplash.com/..."
+                            value={formData.image_url}
+                            onChange={e => setFormData({ ...formData, image_url: e.target.value })}
+                            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-red-500"
+                          />
+                        </div>
+
+                        {formData.image_url && (
+                          <div className="mt-2">
+                            <span className="block font-bold text-slate-500 mb-1 text-[10px]">Prévia da Imagem:</span>
+                            <img
+                              src={formData.image_url}
+                              alt="Preview"
+                              className="w-full h-32 object-cover rounded-xl border border-slate-800"
+                            />
+                          </div>
+                        )}
+                      </form>
+                    </div>
+
+                    {/* Botões do Rodapé */}
+                    <div className="pt-4 border-t border-slate-800 flex gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setIsDrawerOpen(false)}
+                        className="flex-1 py-3 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-300 transition"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="submit"
+                        form="productForm"
+                        className="flex-1 py-3 rounded-xl text-xs font-bold bg-red-600 hover:bg-red-500 text-white shadow-lg shadow-red-950/50 transition flex items-center justify-center gap-2"
+                      >
+                        <i className="fa-solid fa-check"></i>
+                        <span>{editingProduct ? 'Atualizar Item' : 'Criar Item'}</span>
+                      </button>
+                    </div>
+
+                  </motion.div>
+                </div>
+              </div>
+            )}
+          </AnimatePresence>
+
+          {/* NOTIFICAÇÃO TOAST */}
+          <AnimatePresence>
+            {toast && (
+              <motion.div
+                initial={{ opacity: 0, y: 30, scale: 0.9 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 20, scale: 0.9 }}
+                className={`fixed bottom-6 right-6 z-50 px-4 py-3 rounded-2xl shadow-2xl flex items-center gap-3 border text-sm font-bold ${
+                  toast.type === 'success' ? 'bg-emerald-600 text-white border-emerald-500' :
+                  toast.type === 'error' ? 'bg-rose-600 text-white border-rose-500' :
+                  toast.type === 'warning' ? 'bg-amber-500 text-slate-950 border-amber-400' :
+                  'bg-slate-800 text-white border-slate-700'
+                }`}
+              >
+                <span>{toast.message}</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+
+</body>
+</html>

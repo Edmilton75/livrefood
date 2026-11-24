@@ -1,0 +1,74 @@
+# ========================================================
+# Orquestração Docker Compose para Produção (VPS)
+# Plataforma Multi-Tenant Delivery SaaS
+# ========================================================
+
+services:
+  # 🚀 Aplicação Principal Delivery SaaS (Node.js 22 LTS)
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: delivery-saas-app
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - DB_PATH=/app/data/delivery.db
+      - DOMAIN=${DOMAIN:-localhost}
+      - ASAAS_ENV=${ASAAS_ENV:-SANDBOX}
+      - ASAAS_API_KEY=${ASAAS_API_KEY:-}
+      - ASAAS_WALLET_ID=${ASAAS_WALLET_ID:-}
+      - SUPERADMIN_EMAIL=${SUPERADMIN_EMAIL:-admin@delivery.com.br}
+      - SUPERADMIN_PASSWORD=${SUPERADMIN_PASSWORD:-123456}
+    volumes:
+      # Volume persistente para o banco SQLite (WAL) e arquivos enviados
+      - delivery_data:/app/data
+      - delivery_backups:/app/backups
+    ports:
+      # Porta local mapeada (útil para desenvolvimento ou proxy externo)
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - delivery-network
+
+  # 🔒 Proxy Reverso com SSL Automático Let's Encrypt (Caddy Server)
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: delivery-saas-proxy
+    restart: unless-stopped
+    ports:
+      - "80:80"     # Redirecionamento automático HTTP -> HTTPS
+      - "443:443"   # HTTPS com HTTP/2 e HTTP/3 automáticos
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data      # Armazena os certificados SSL renovados automaticamente
+      - caddy_config:/config
+    environment:
+      - DOMAIN=${DOMAIN:-localhost}
+      - LETSENCRYPT_EMAIL=${LETSENCRYPT_EMAIL:-admin@localhost}
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - delivery-network
+
+volumes:
+  delivery_data:
+    name: delivery_saas_data
+  delivery_backups:
+    name: delivery_saas_backups
+  caddy_data:
+    name: delivery_caddy_ssl_data
+  caddy_config:
+    name: delivery_caddy_config
+
+networks:
+  delivery-network:
+    name: delivery_saas_network
+    driver: bridge

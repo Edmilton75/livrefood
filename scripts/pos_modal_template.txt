@@ -1,0 +1,857 @@
+    // =========================================================================
+    // COMPONENTE: FRENTE DE CAIXA PDV (BALCÃO, TELEFONE E MESAS)
+    // =========================================================================
+    function POSModal({ isOpen, onClose, store, tenantSlug, products = [], zones = [], showToast, onOrderCreated, onPrintOrder }) {
+      if (!isOpen) return null;
+
+      // Estado do Atendimento
+      const [deliveryMode, setDeliveryMode] = useState('DELIVERY'); // 'DELIVERY' | 'PICKUP' | 'DINE_IN'
+      const [tableNumber, setTableNumber] = useState('');
+      const [customerName, setCustomerName] = useState('');
+      const [customerPhone, setCustomerPhone] = useState('');
+      const [customerAddress, setCustomerAddress] = useState('');
+      const [selectedZone, setSelectedZone] = useState(zones[0]?.name || 'Centro');
+      const [customDeliveryFee, setCustomDeliveryFee] = useState(null);
+      const [orderNotes, setOrderNotes] = useState('');
+
+      // Carrinho do PDV
+      const [cart, setCart] = useState([]);
+      const [searchTerm, setSearchTerm] = useState('');
+      const [selectedCategory, setSelectedCategory] = useState('ALL');
+
+      // Pagamento
+      const [paymentMethod, setPaymentMethod] = useState('PIX'); // 'PIX', 'DINHEIRO', 'CARTAO_CREDITO', 'CARTAO_DEBITO'
+      const [isPaid, setIsPaid] = useState(true);
+      const [changeFor, setChangeFor] = useState('');
+      const [initialStatus, setInitialStatus] = useState('PREPARING'); // 'PREPARING' | 'READY' | 'NEW'
+      const [autoPrintOrder, setAutoPrintOrder] = useState(true);
+      const [isSubmitting, setIsSubmitting] = useState(false);
+
+      // Modal de Adicionais / Opções do Item
+      const [activeItemForOptions, setActiveItemForOptions] = useState(null);
+      const [selectedAddons, setSelectedAddons] = useState([]);
+      const [itemNotes, setItemNotes] = useState('');
+
+      // Categorias únicas dos produtos
+      const categories = useMemo(() => {
+        const cats = new Set((products || []).map(p => p.category || 'Geral'));
+        return ['ALL', ...Array.from(cats)];
+      }, [products]);
+
+      // Produtos filtrados por busca e categoria
+      const filteredProducts = useMemo(() => {
+        return (products || []).filter(p => {
+          if (p.is_paused === 1) return false;
+          const matchCat = selectedCategory === 'ALL' || p.category === selectedCategory;
+          const matchSearch = !searchTerm || p.name.toLowerCase().includes(searchTerm.toLowerCase()) || (p.description && p.description.toLowerCase().includes(searchTerm.toLowerCase()));
+          return matchCat && matchSearch;
+        });
+      }, [products, selectedCategory, searchTerm]);
+
+      // Taxa de entrega calculada
+      const deliveryFee = useMemo(() => {
+        if (deliveryMode !== 'DELIVERY') return 0;
+        if (customDeliveryFee !== null && customDeliveryFee !== '') return parseFloat(customDeliveryFee) || 0;
+        const zone = zones.find(z => z.name === selectedZone);
+        return zone ? (parseFloat(zone.fee) || 0) : 6.00;
+      }, [deliveryMode, selectedZone, customDeliveryFee, zones]);
+
+      // Subtotal dos itens
+      const subtotal = useMemo(() => {
+        return cart.reduce((acc, item) => {
+          const itemBase = Number(item.price) || 0;
+          const addonsTotal = (item.addons || []).reduce((s, a) => s + (Number(a.price) || 0), 0);
+          return acc + ((itemBase + addonsTotal) * item.qty);
+        }, 0);
+      }, [cart]);
+
+      // Total final do pedido
+      const total = useMemo(() => {
+        return Math.max(0, subtotal + deliveryFee);
+      }, [subtotal, deliveryFee]);
+
+      // Cálculo de troco
+      const changeAmount = useMemo(() => {
+        if (paymentMethod !== 'DINHEIRO' || !changeFor) return 0;
+        const val = parseFloat(changeFor.replace(',', '.')) || 0;
+        return Math.max(0, val - total);
+      }, [paymentMethod, changeFor, total]);
+
+      // Abrir seleção de item (com ou sem adicionais)
+      const handleProductClick = (product) => {
+        let options = [];
+        try {
+          if (product.options_json) {
+            options = typeof product.options_json === 'string' ? JSON.parse(product.options_json) : product.options_json;
+          }
+        } catch (e) {
+          options = [];
+        }
+
+        if (Array.isArray(options) && options.length > 0) {
+          setActiveItemForOptions(product);
+          setSelectedAddons([]);
+          setItemNotes('');
+        } else {
+          // Sem adicionais, adiciona direto
+          addItemToCart(product, [], '');
+        }
+      };
+
+      const addItemToCart = (product, addons = [], notes = '') => {
+        setCart(prev => {
+          // Se tiver os mesmos adicionais e notas, agrupa
+          const existingIndex = prev.findIndex(item => 
+            item.id === product.id && 
+            JSON.stringify(item.addons) === JSON.stringify(addons) && 
+            (item.notes || '') === (notes || '')
+          );
+
+          if (existingIndex > -1) {
+            const next = [...prev];
+            next[existingIndex].qty += 1;
+            return next;
+          } else {
+            return [...prev, {
+              cartItemId: 'c_' + Date.now() + Math.random(),
+              id: product.id,
+              name: product.name,
+              price: product.price,
+              addons: addons,
+              notes: notes,
+              qty: 1
+            }];
+          }
+        });
+        showToast(`+ ${product.name} adicionado`, 'success');
+      };
+
+      const handleConfirmAddons = () => {
+        if (!activeItemForOptions) return;
+        addItemToCart(activeItemForOptions, selectedAddons, itemNotes);
+        setActiveItemForOptions(null);
+        setSelectedAddons([]);
+        setItemNotes('');
+      };
+
+      const handleUpdateQty = (cartItemId, delta) => {
+        setCart(prev => {
+          return prev.map(item => {
+            if (item.cartItemId === cartItemId) {
+              const newQty = item.qty + delta;
+              return newQty > 0 ? { ...item, qty: newQty } : null;
+            }
+            return item;
+          }).filter(Boolean);
+        });
+      };
+
+      const handleRemoveItem = (cartItemId) => {
+        setCart(prev => prev.filter(item => item.cartItemId !== cartItemId));
+      };
+
+      // Enviar Pedido PDV para a API
+      const handleSubmitOrder = async () => {
+        if (cart.length === 0) {
+          showToast('Adicione produtos ao pedido antes de finalizar.', 'error');
+          return;
+        }
+
+        if (deliveryMode === 'DELIVERY' && !customerName.trim()) {
+          showToast('Informe o nome do cliente para a entrega.', 'error');
+          return;
+        }
+
+        if (deliveryMode === 'DELIVERY' && !customerAddress.trim()) {
+          showToast('Informe o endereço de entrega do cliente.', 'error');
+          return;
+        }
+
+        setIsSubmitting(true);
+        try {
+          const payload = {
+            delivery_mode: deliveryMode,
+            table_number: deliveryMode === 'DINE_IN' ? (tableNumber || 'Balcão') : null,
+            customer_name: customerName.trim() || (deliveryMode === 'DINE_IN' ? `Mesa ${tableNumber || 'Salão'}` : 'Cliente Balcão'),
+            customer_phone: customerPhone.trim() || 'Balcão',
+            customer_address: deliveryMode === 'DELIVERY' ? customerAddress.trim() : (deliveryMode === 'DINE_IN' ? `Consumo Local - Mesa ${tableNumber || 'Salão'}` : 'Retirada no Balcão'),
+            neighborhood: deliveryMode === 'DELIVERY' ? selectedZone : 'Balcão',
+            delivery_fee: deliveryFee,
+            discount: 0,
+            payment_method: paymentMethod,
+            payment_status: isPaid ? 'PAID' : 'PENDING_ON_DELIVERY',
+            is_paid: isPaid,
+            change_for: paymentMethod === 'DINHEIRO' && changeFor ? parseFloat(changeFor.replace(',', '.')) : null,
+            initial_status: initialStatus,
+            order_source: deliveryMode === 'DINE_IN' ? 'POS_TABLE' : (deliveryMode === 'PICKUP' ? 'POS_COUNTER' : 'POS_PHONE'),
+            notes: orderNotes.trim() || null,
+            items: cart.map(item => ({
+              id: item.id,
+              name: item.name,
+              price: item.price,
+              qty: item.qty,
+              notes: item.notes || null,
+              addons: item.addons || []
+            }))
+          };
+
+          const res = await fetch(`/api/${tenantSlug}/pos/order`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+
+          const data = await res.json();
+          if (data.success && data.order) {
+            if (window.confetti) {
+              window.confetti({ particleCount: 120, spread: 80, origin: { y: 0.5 } });
+            }
+            showToast(`🎉 Pedido #${data.order.order_number} lançado com sucesso!`, 'success');
+            
+            if (onOrderCreated) {
+              onOrderCreated(data.order);
+            }
+
+            if (autoPrintOrder && onPrintOrder) {
+              onPrintOrder(data.order);
+            }
+
+            onClose();
+          } else {
+            showToast(data.error || 'Erro ao lançar pedido no PDV.', 'error');
+          }
+        } catch (err) {
+          console.error(err);
+          showToast('Erro de conexão ao lançar pedido no PDV.', 'error');
+        } finally {
+          setIsSubmitting(false);
+        }
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-200">
+          <div className="bg-slate-900 border border-slate-700/80 rounded-3xl shadow-2xl shadow-black/90 w-full max-w-7xl h-[92vh] flex flex-col overflow-hidden text-slate-100">
+            
+            {/* CABEÇALHO DO PDV */}
+            <div className="bg-slate-950/80 border-b border-slate-800 px-6 py-3 flex items-center justify-between flex-shrink-0">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center text-white shadow-md shadow-emerald-950/50">
+                  <i className="fa-solid fa-cash-register text-base"></i>
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-base font-black text-white tracking-tight">Frente de Caixa (PDV)</h2>
+                    <span className="bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase">
+                      Lançamento Rápido
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Balcão, Telefone e Mesas • {store?.name || 'Restaurante'} <span className="text-slate-600">| Atalho: F2</span>
+                  </p>
+                </div>
+              </div>
+
+              {/* Botão Fechar */}
+              <button 
+                onClick={onClose}
+                className="w-9 h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition border border-slate-700/60"
+                title="Fechar (ESC)"
+              >
+                <i className="fa-solid fa-xmark text-sm"></i>
+              </button>
+            </div>
+
+            {/* CORPO PRINCIPAL COM DIVISÃO DE COLUNAS */}
+            <div className="flex-1 flex overflow-hidden">
+              
+              {/* COLUNA ESQUERDA: DADOS DO CLIENTE & CATÁLOGO DE ITENS (62%) */}
+              <div className="flex-1 flex flex-col border-r border-slate-800 overflow-hidden bg-slate-900/60">
+                
+                {/* 1. SELEÇÃO DE MODALIDADE (DELIVERY / BALCÃO / MESA) */}
+                <div className="p-3.5 border-b border-slate-800/80 bg-slate-950/40 flex-shrink-0 space-y-3">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryMode('DELIVERY')}
+                      className={`flex-1 py-2 px-3 rounded-xl font-black text-xs transition flex items-center justify-center gap-2 border ${
+                        deliveryMode === 'DELIVERY'
+                          ? 'bg-red-600 text-white border-red-500 shadow-md shadow-red-950/40'
+                          : 'bg-slate-800/80 text-slate-400 border-slate-700/60 hover:text-white'
+                      }`}
+                    >
+                      <i className="fa-solid fa-motorcycle"></i>
+                      <span>Entrega (Delivery)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryMode('PICKUP')}
+                      className={`flex-1 py-2 px-3 rounded-xl font-black text-xs transition flex items-center justify-center gap-2 border ${
+                        deliveryMode === 'PICKUP'
+                          ? 'bg-amber-600 text-white border-amber-500 shadow-md shadow-amber-950/40'
+                          : 'bg-slate-800/80 text-slate-400 border-slate-700/60 hover:text-white'
+                      }`}
+                    >
+                      <i className="fa-solid fa-bag-shopping"></i>
+                      <span>Retirada Balcão</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setDeliveryMode('DINE_IN')}
+                      className={`flex-1 py-2 px-3 rounded-xl font-black text-xs transition flex items-center justify-center gap-2 border ${
+                        deliveryMode === 'DINE_IN'
+                          ? 'bg-blue-600 text-white border-blue-500 shadow-md shadow-blue-950/40'
+                          : 'bg-slate-800/80 text-slate-400 border-slate-700/60 hover:text-white'
+                      }`}
+                    >
+                      <i className="fa-solid fa-utensils"></i>
+                      <span>Mesa / Consumo Local</span>
+                    </button>
+                  </div>
+
+                  {/* CAMPOS CONFORME A MODALIDADE */}
+                  {deliveryMode === 'DELIVERY' && (
+                    <div className="grid grid-cols-12 gap-2 text-xs">
+                      <div className="col-span-4">
+                        <input
+                          type="text"
+                          placeholder="Nome do Cliente *"
+                          value={customerName}
+                          onChange={e => setCustomerName(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-white placeholder-slate-500 focus:outline-none focus:border-red-500 font-medium"
+                        />
+                      </div>
+                      <div className="col-span-3">
+                        <input
+                          type="text"
+                          placeholder="Telefone / Whats"
+                          value={customerPhone}
+                          onChange={e => setCustomerPhone(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-white placeholder-slate-500 focus:outline-none focus:border-red-500 font-mono"
+                        />
+                      </div>
+                      <div className="col-span-3">
+                        <select
+                          value={selectedZone}
+                          onChange={e => {
+                            setSelectedZone(e.target.value);
+                            setCustomDeliveryFee(null);
+                          }}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-white focus:outline-none focus:border-red-500 font-medium"
+                        >
+                          {(zones || []).map(z => (
+                            <option key={z.id} value={z.name}>
+                              {z.name} (R$ {(parseFloat(z.fee) || 0).toFixed(2).replace('.', ',')})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="col-span-2">
+                        <input
+                          type="number"
+                          step="0.50"
+                          placeholder="Taxa R$"
+                          value={customDeliveryFee !== null ? customDeliveryFee : deliveryFee}
+                          onChange={e => setCustomDeliveryFee(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2 py-1.5 text-white text-right font-mono focus:outline-none focus:border-red-500"
+                          title="Taxa de Entrega (R$)"
+                        />
+                      </div>
+                      <div className="col-span-12">
+                        <input
+                          type="text"
+                          placeholder="Endereço Completo: Rua, Número, Apto/Bloco, Referência *"
+                          value={customerAddress}
+                          onChange={e => setCustomerAddress(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-white placeholder-slate-500 focus:outline-none focus:border-red-500 font-medium"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {deliveryMode === 'PICKUP' && (
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <input
+                        type="text"
+                        placeholder="Nome do Cliente para Retirada (ex: Carlos) *"
+                        value={customerName}
+                        onChange={e => setCustomerName(e.target.value)}
+                        className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 font-medium"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Telefone / WhatsApp (Opcional)"
+                        value={customerPhone}
+                        onChange={e => setCustomerPhone(e.target.value)}
+                        className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 font-mono"
+                      />
+                    </div>
+                  )}
+
+                  {deliveryMode === 'DINE_IN' && (
+                    <div className="grid grid-cols-3 gap-2 text-xs">
+                      <input
+                        type="text"
+                        placeholder="Nº da Mesa / Comanda *"
+                        value={tableNumber}
+                        onChange={e => setTableNumber(e.target.value)}
+                        className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 font-black text-sm"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Nome do Cliente (Opcional)"
+                        value={customerName}
+                        onChange={e => setCustomerName(e.target.value)}
+                        className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 font-medium"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Garçom / Atendente"
+                        value={customerPhone}
+                        onChange={e => setCustomerPhone(e.target.value)}
+                        className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* 2. BARRA DE BUSCA E FILTROS DE CATEGORIA */}
+                <div className="p-3 border-b border-slate-800 flex items-center gap-3 bg-slate-900/90 flex-shrink-0">
+                  <div className="relative flex-1">
+                    <i className="fa-solid fa-search absolute left-3.5 top-3 text-slate-500 text-xs"></i>
+                    <input
+                      type="text"
+                      placeholder="Buscar produto por nome, pizza, bebida..."
+                      value={searchTerm}
+                      onChange={e => setSearchTerm(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-slate-600"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-1.5 overflow-x-auto max-w-md py-0.5">
+                    {categories.map(cat => (
+                      <button
+                        key={cat}
+                        onClick={() => setSelectedCategory(cat)}
+                        className={`px-3 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap transition ${
+                          selectedCategory === cat 
+                            ? 'bg-slate-200 text-slate-950 shadow-sm' 
+                            : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                        }`}
+                      >
+                        {cat === 'ALL' ? 'Todos' : cat}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 3. GRID VISUAL DE PRODUTOS */}
+                <div className="flex-1 overflow-y-auto p-4 grid grid-cols-2 lg:grid-cols-3 gap-3">
+                  {filteredProducts.map(p => (
+                    <div
+                      key={p.id}
+                      onClick={() => handleProductClick(p)}
+                      className="bg-slate-950/70 border border-slate-800/80 hover:border-slate-600 rounded-2xl p-3 flex flex-col justify-between cursor-pointer transition hover:scale-[1.01] active:scale-[0.99] group shadow-sm hover:shadow-md"
+                    >
+                      <div className="flex gap-2.5">
+                        {p.image_url ? (
+                          <img src={p.image_url} alt={p.name} className="w-12 h-12 rounded-xl object-cover bg-slate-800 flex-shrink-0" />
+                        ) : (
+                          <div className="w-12 h-12 rounded-xl bg-slate-800/80 flex items-center justify-center text-xl flex-shrink-0">
+                            🍕
+                          </div>
+                        )}
+                        <div className="flex-1 min-w-0">
+                          <h4 className="font-extrabold text-xs text-white group-hover:text-amber-400 transition truncate">
+                            {p.name}
+                          </h4>
+                          <p className="text-[10px] text-slate-400 line-clamp-2 mt-0.5 leading-snug">
+                            {p.description || 'Item do cardápio'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="mt-2.5 pt-2 border-t border-slate-800/60 flex items-center justify-between">
+                        <span className="font-black text-xs text-emerald-400 font-mono">
+                          R$ {(parseFloat(p.price) || 0).toFixed(2).replace('.', ',')}
+                        </span>
+                        <span className="text-[10px] font-black bg-slate-800 group-hover:bg-red-600 group-hover:text-white text-slate-300 px-2 py-1 rounded-lg transition">
+                          + Adicionar
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+              </div>
+
+              {/* COLUNA DIREITA: COMANDA / CARRINHO DO CAIXA & PAGAMENTO (38%) */}
+              <div className="w-[420px] xl:w-[460px] flex flex-col bg-slate-950 overflow-hidden">
+                
+                {/* Header da Comanda */}
+                <div className="p-3.5 border-b border-slate-800 flex items-center justify-between bg-slate-900/50">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-black text-white uppercase tracking-wider flex items-center gap-1.5">
+                      <i className="fa-solid fa-receipt text-red-500"></i>
+                      <span>Comanda do Pedido</span>
+                    </span>
+                    <span className="bg-slate-800 text-slate-400 text-[10px] font-bold px-2 py-0.5 rounded-full">
+                      {cart.reduce((s, i) => s + i.qty, 0)} itens
+                    </span>
+                  </div>
+
+                  {cart.length > 0 && (
+                    <button
+                      onClick={() => setCart([])}
+                      className="text-[10px] text-red-400 hover:text-red-300 font-bold transition flex items-center gap-1"
+                    >
+                      <i className="fa-solid fa-trash-can"></i>
+                      <span>Limpar</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Lista de Itens no Carrinho */}
+                <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+                  {cart.length === 0 ? (
+                    <div className="h-full flex flex-col items-center justify-center text-slate-500 p-6 text-center space-y-2">
+                      <div className="w-12 h-12 rounded-2xl bg-slate-900 flex items-center justify-center text-xl text-slate-600">
+                        <i className="fa-solid fa-basket-shopping"></i>
+                      </div>
+                      <p className="text-xs font-bold text-slate-400">Nenhum produto adicionado</p>
+                      <p className="text-[11px] text-slate-600">Clique nos produtos do catálogo ao lado para montar a comanda.</p>
+                    </div>
+                  ) : (
+                    cart.map(item => {
+                      const itemBasePrice = Number(item.price) || 0;
+                      const addonsPrice = (item.addons || []).reduce((s, a) => s + (Number(a.price) || 0), 0);
+                      const unitTotal = itemBasePrice + addonsPrice;
+                      const lineTotal = unitTotal * item.qty;
+
+                      return (
+                        <div key={item.cartItemId} className="bg-slate-900/80 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex-1 min-w-0">
+                              <h5 className="font-extrabold text-xs text-white truncate">{item.name}</h5>
+                              
+                              {/* Adicionais selecionados */}
+                              {(item.addons || []).length > 0 && (
+                                <div className="mt-1 space-y-0.5">
+                                  {item.addons.map((add, idx) => (
+                                    <div key={idx} className="text-[10px] text-amber-400 font-medium flex items-center justify-between">
+                                      <span>• {add.name}</span>
+                                      {Number(add.price) > 0 && (
+                                        <span className="font-mono text-[9px]">+R$ {Number(add.price).toFixed(2).replace('.', ',')}</span>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {/* Observação do item */}
+                              {item.notes && (
+                                <p className="text-[10px] text-slate-400 italic mt-0.5">
+                                  📝 {item.notes}
+                                </p>
+                              )}
+                            </div>
+
+                            <button
+                              onClick={() => handleRemoveItem(item.cartItemId)}
+                              className="text-slate-600 hover:text-red-400 text-xs p-1 transition"
+                              title="Remover produto"
+                            >
+                              <i className="fa-solid fa-xmark"></i>
+                            </button>
+                          </div>
+
+                          <div className="flex items-center justify-between pt-1 border-t border-slate-800/50">
+                            <div className="flex items-center bg-slate-950 rounded-lg border border-slate-800 p-0.5">
+                              <button
+                                onClick={() => handleUpdateQty(item.cartItemId, -1)}
+                                className="w-5 h-5 rounded flex items-center justify-center text-xs text-slate-400 hover:text-white hover:bg-slate-800"
+                              >
+                                -
+                              </button>
+                              <span className="w-6 text-center text-xs font-bold font-mono text-white">
+                                {item.qty}
+                              </span>
+                              <button
+                                onClick={() => handleUpdateQty(item.cartItemId, 1)}
+                                className="w-5 h-5 rounded flex items-center justify-center text-xs text-slate-400 hover:text-white hover:bg-slate-800"
+                              >
+                                +
+                              </button>
+                            </div>
+
+                            <span className="font-black text-xs text-emerald-400 font-mono">
+                              R$ {lineTotal.toFixed(2).replace('.', ',')}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Observação Geral & Fechamento Financeiro */}
+                <div className="p-3.5 border-t border-slate-800 bg-slate-900/90 space-y-3 flex-shrink-0">
+                  
+                  {/* Observação Geral */}
+                  <div>
+                    <input
+                      type="text"
+                      placeholder="Observação geral da comanda (ex: enviar sachês, troco...)"
+                      value={orderNotes}
+                      onChange={e => setOrderNotes(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-300 placeholder-slate-600 focus:outline-none focus:border-slate-700"
+                    />
+                  </div>
+
+                  {/* Seleção de Pagamento */}
+                  <div>
+                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 block mb-1.5">
+                      Forma de Pagamento
+                    </span>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {[
+                        { id: 'PIX', label: 'PIX', icon: 'fa-qrcode', color: 'text-emerald-400' },
+                        { id: 'DINHEIRO', label: 'Dinheiro', icon: 'fa-money-bill', color: 'text-green-400' },
+                        { id: 'CARTAO_CREDITO', label: 'Crédito', icon: 'fa-credit-card', color: 'text-blue-400' },
+                        { id: 'CARTAO_DEBITO', label: 'Débito', icon: 'fa-credit-card', color: 'text-cyan-400' }
+                      ].map(m => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setPaymentMethod(m.id)}
+                          className={`py-1.5 px-1 rounded-xl text-[11px] font-bold border transition flex flex-col items-center gap-1 ${
+                            paymentMethod === m.id
+                              ? 'bg-red-600/20 text-white border-red-500 shadow-sm'
+                              : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
+                          }`}
+                        >
+                          <i className={`fa-solid ${m.icon} ${m.color} text-xs`}></i>
+                          <span className="truncate">{m.label}</span>
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Campo de Troco se Dinheiro */}
+                    {paymentMethod === 'DINHEIRO' && (
+                      <div className="mt-2 bg-slate-950 p-2 rounded-xl border border-slate-800 flex items-center justify-between text-xs">
+                        <div className="flex items-center gap-2">
+                          <span className="text-slate-400 font-bold">Troco p/: R$</span>
+                          <input
+                            type="text"
+                            placeholder="Ex: 100,00"
+                            value={changeFor}
+                            onChange={e => setChangeFor(e.target.value)}
+                            className="w-20 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-white font-mono font-bold focus:outline-none focus:border-red-500"
+                          />
+                        </div>
+                        {changeAmount > 0 && (
+                          <div className="text-right">
+                            <span className="text-[10px] text-slate-400 block">Devolver Troco:</span>
+                            <span className="font-black text-amber-400 font-mono">
+                              R$ {changeAmount.toFixed(2).replace('.', ',')}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Resumo de Valores */}
+                  <div className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80 space-y-1 text-xs font-medium">
+                    <div className="flex justify-between text-slate-400">
+                      <span>Subtotal dos Itens:</span>
+                      <span className="font-mono text-slate-200">R$ {subtotal.toFixed(2).replace('.', ',')}</span>
+                    </div>
+                    {deliveryMode === 'DELIVERY' && (
+                      <div className="flex justify-between text-slate-400">
+                        <span>Taxa de Entrega ({selectedZone}):</span>
+                        <span className="font-mono text-slate-200">R$ {deliveryFee.toFixed(2).replace('.', ',')}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between items-center pt-1 border-t border-slate-800 text-sm font-black">
+                      <span className="text-white">Total a Receber:</span>
+                      <span className="text-emerald-400 font-mono text-base">
+                        R$ {total.toFixed(2).replace('.', ',')}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Opções de Turno e Impressão */}
+                  <div className="flex items-center justify-between text-[11px] text-slate-400 pt-0.5">
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={isPaid}
+                        onChange={e => setIsPaid(e.target.checked)}
+                        className="rounded border-slate-700 bg-slate-900 text-emerald-600 focus:ring-0"
+                      />
+                      <span>{isPaid ? 'Pago no Caixa' : 'A Cobrar na Entrega'}</span>
+                    </label>
+
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoPrintOrder}
+                        onChange={e => setAutoPrintOrder(e.target.checked)}
+                        className="rounded border-slate-700 bg-slate-900 text-blue-600 focus:ring-0"
+                      />
+                      <span>🖨️ Imprimir Comanda</span>
+                    </label>
+                  </div>
+
+                  {/* Botão de Finalização do Pedido */}
+                  <button
+                    type="button"
+                    disabled={cart.length === 0 || isSubmitting}
+                    onClick={handleSubmitOrder}
+                    className={`w-full py-3 rounded-2xl font-black text-sm flex items-center justify-center gap-2 shadow-lg transition active:scale-[0.98] ${
+                      cart.length > 0 && !isSubmitting
+                        ? 'bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 text-white shadow-emerald-950/60'
+                        : 'bg-slate-800 text-slate-500 cursor-not-allowed shadow-none'
+                    }`}
+                  >
+                    {isSubmitting ? (
+                      <>
+                        <i className="fa-solid fa-circle-notch animate-spin"></i>
+                        <span>Lançando no KDS...</span>
+                      </>
+                    ) : (
+                      <>
+                        <i className="fa-solid fa-paper-plane"></i>
+                        <span>Lançar Pedido na Cozinha (R$ {total.toFixed(2).replace('.', ',')})</span>
+                      </>
+                    )}
+                  </button>
+
+                </div>
+
+              </div>
+
+            </div>
+
+          </div>
+
+          {/* MINI MODAL: ESCOLHA DE ADICIONAIS & OBSERVAÇÃO DO ITEM */}
+          {activeItemForOptions && (
+            <div className="fixed inset-0 z-60 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150">
+              <div className="bg-slate-900 border border-slate-700 rounded-3xl p-5 max-w-md w-full shadow-2xl space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                  <div>
+                    <h3 className="text-sm font-black text-white">{activeItemForOptions.name}</h3>
+                    <p className="text-[11px] text-slate-400">Personalize o item com adicionais ou observações</p>
+                  </div>
+                  <button 
+                    onClick={() => setActiveItemForOptions(null)}
+                    className="w-7 h-7 rounded-lg bg-slate-800 text-slate-400 hover:text-white flex items-center justify-center text-xs"
+                  >
+                    <i className="fa-solid fa-xmark"></i>
+                  </button>
+                </div>
+
+                {/* Listagem de Grupos de Opções */}
+                <div className="space-y-3 max-h-60 overflow-y-auto pr-1">
+                  {(() => {
+                    let groups = [];
+                    try {
+                      groups = typeof activeItemForOptions.options_json === 'string' 
+                        ? JSON.parse(activeItemForOptions.options_json) 
+                        : (activeItemForOptions.options_json || []);
+                    } catch (e) { groups = []; }
+
+                    return groups.map((grp, gIdx) => (
+                      <div key={gIdx} className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-800">
+                        <div className="flex justify-between items-center mb-1.5">
+                          <span className="text-xs font-bold text-slate-200">{grp.title}</span>
+                          <span className="text-[10px] text-slate-500 font-medium">
+                            {grp.required ? 'Obrigatório' : 'Opcional'}
+                          </span>
+                        </div>
+                        <div className="space-y-1">
+                          {(grp.items || []).map((opt, oIdx) => {
+                            const isSelected = selectedAddons.some(a => a.name === opt.name);
+                            return (
+                              <label
+                                key={oIdx}
+                                className={`flex items-center justify-between p-2 rounded-lg text-xs cursor-pointer border transition ${
+                                  isSelected 
+                                    ? 'bg-red-600/15 border-red-500/40 text-white' 
+                                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-850'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type={grp.max === 1 ? 'radio' : 'checkbox'}
+                                    name={`grp_${gIdx}`}
+                                    checked={isSelected}
+                                    onChange={() => {
+                                      if (grp.max === 1) {
+                                        // Substitui qualquer outro do mesmo grupo
+                                        const groupNames = grp.items.map(i => i.name);
+                                        const filtered = selectedAddons.filter(a => !groupNames.includes(a.name));
+                                        setSelectedAddons([...filtered, opt]);
+                                      } else {
+                                        if (isSelected) {
+                                          setSelectedAddons(selectedAddons.filter(a => a.name !== opt.name));
+                                        } else {
+                                          setSelectedAddons([...selectedAddons, opt]);
+                                        }
+                                      }
+                                    }}
+                                    className="text-red-600 focus:ring-0"
+                                  />
+                                  <span>{opt.name}</span>
+                                </div>
+                                {Number(opt.price) > 0 && (
+                                  <span className="text-emerald-400 font-mono font-bold">
+                                    +R$ {Number(opt.price).toFixed(2).replace('.', ',')}
+                                  </span>
+                                )}
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ));
+                  })()}
+
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-1">
+                      Observação deste Item
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Ex: Sem cebola, massa bem crocante..."
+                      value={itemNotes}
+                      onChange={e => setItemNotes(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-600 focus:outline-none focus:border-red-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="pt-2 border-t border-slate-800 flex gap-2">
+                  <button
+                    onClick={() => setActiveItemForOptions(null)}
+                    className="flex-1 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl font-bold text-xs"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    onClick={handleConfirmAddons}
+                    className="flex-1 py-2 bg-red-600 hover:bg-red-500 text-white rounded-xl font-black text-xs shadow-md shadow-red-950/50"
+                  >
+                    Confirmar Item
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+        </div>
+      );
+    }

@@ -1,0 +1,2287 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Cardápio Digital - Experiência React</title>
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- Font Awesome & Google Fonts (Inter) -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+
+    <!-- Leaflet CSS & JS para Rastreamento em Tempo Real do Motoboy no Mapa -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <!-- React 18, ReactDOM, Babel Standalone e Canvas Confetti -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.4/dist/confetti.browser.min.js"></script>
+  <!-- Framer Motion para animações físicas de gaveta e toque -->
+  <script src="https://unpkg.com/framer-motion@10.16.4/dist/framer-motion.js"></script>
+
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="bg-gray-100 text-gray-900 pb-36">
+
+  <div id="root"></div>
+
+  <!-- APLICAÇÃO REACT COMPLETA COM FRAMER MOTION E INTEGRAÇÃO ASAAS PIX -->
+  <script type="text/babel">
+    const { useState, useEffect, useMemo } = React;
+    const { motion, AnimatePresence } = window.Motion || window.framerMotion || {
+      motion: { div: 'div', button: 'button' },
+      AnimatePresence: ({ children }) => children
+    };
+
+    function getTenantSlug() {
+      const parts = window.location.pathname.split('/').filter(Boolean);
+      if (parts[0] === 'loja' && parts[1]) return parts[1];
+      const params = new URLSearchParams(window.location.search);
+      return params.get('tenant') || 'bella-italia';
+    }
+
+    function App() {
+      const tenantSlug = getTenantSlug();
+      const [store, setStore] = useState(null);
+      const [products, setProducts] = useState([]);
+      const [categories, setCategories] = useState(['todas']);
+      const [selectedCategory, setSelectedCategory] = useState('todas');
+      const [searchQuery, setSearchQuery] = useState('');
+      
+      const [cart, setCart] = useState([]);
+      const [activeProductModal, setActiveProductModal] = useState(null);
+      const [isCartOpen, setIsCartOpen] = useState(false);
+      const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+      const [activeOrder, setActiveOrder] = useState(null);
+      const [isSuccessOpen, setIsSuccessOpen] = useState(false);
+
+      // Estado do Cliente Autenticado por Telefone
+      const [customer, setCustomer] = useState(() => {
+        try { return JSON.parse(localStorage.getItem('customer_auth')) || null; } catch (e) { return null; }
+      });
+      const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+
+      // Função para deslogar cliente
+      const handleCustomerLogout = () => {
+        try { localStorage.removeItem('customer_auth'); } catch (e) {}
+        setCustomer(null);
+      };
+
+      // Estado do Pagamento PIX Asaas
+      const [isPixModalOpen, setIsPixModalOpen] = useState(false);
+      const [pixOrder, setPixOrder] = useState(null);
+
+      // Zonas de Entrega e Modalidade (Entrega em Domicílio vs Retirada no Balcão)
+      const [deliveryZones, setDeliveryZones] = useState([]);
+      const [deliveryMode, setDeliveryMode] = useState('DELIVERY'); // 'DELIVERY' | 'PICKUP'
+      const [selectedZone, setSelectedZone] = useState(null);
+      const [storeStatus, setStoreStatus] = useState({ is_open: true });
+
+      const loadStoreStatus = () => {
+        fetch(`/api/${tenantSlug}/store-status`)
+          .then(res => res.json())
+          .then(data => { if (data) setStoreStatus(data); })
+          .catch(() => {});
+      };
+
+      const loadDeliveryZones = () => {
+        fetch(`/api/${tenantSlug}/delivery-zones`)
+          .then(res => res.json())
+          .then(data => {
+            if (Array.isArray(data)) {
+              setDeliveryZones(data);
+              const active = data.filter(z => z.is_active);
+              if (active.length > 0) {
+                setSelectedZone(prev => prev || active[0]);
+              }
+            }
+          })
+          .catch(() => {});
+      };
+
+      // Carregar Loja e Cardápio
+      useEffect(() => {
+        fetch(`/api/${tenantSlug}/info`)
+          .then(res => res.json())
+          .then(data => setStore(data))
+          .catch(() => {});
+
+        loadProducts();
+        loadDeliveryZones();
+        loadStoreStatus();
+
+        // Recuperar Pedido Ativo do LocalStorage
+        try {
+          const stored = JSON.parse(localStorage.getItem(`orders_${tenantSlug}`) || '[]');
+          const pending = stored.find(o => o.status !== 'DELIVERED');
+          if (pending) setActiveOrder(pending);
+        } catch (e) {}
+
+        // SSE Realtime
+        const evtSource = new EventSource(`/api/events?tenant=${tenantSlug}`);
+        evtSource.onmessage = (e) => {
+          try {
+            const payload = JSON.parse(e.data);
+            if (payload.targetSlug && payload.targetSlug !== tenantSlug) return;
+            
+            if (payload.type === 'PRODUCT_UPDATED' || payload.type === 'PRODUCT_PAUSED_CHANGED') {
+              loadProducts();
+            }
+
+            if (payload.type === 'ZONE_UPDATED' || payload.type === 'ZONE_DELETED') {
+              loadDeliveryZones();
+            }
+
+            if (payload.type === 'STORE_TOGGLE' || payload.type === 'HOURS_UPDATED') {
+              loadStoreStatus();
+            }
+
+            if (payload.type === 'PAYMENT_CONFIRMED') {
+              handlePaymentConfirmedLive(payload.data.orderId);
+            }
+
+            if (payload.type === 'ORDER_STATUS_CHANGED') {
+              updateOrderLive(payload.data.orderId, payload.data.status);
+            }
+
+            if (payload.type === 'ROUTE_DISPATCHED') {
+              payload.data.orders.forEach(o => updateOrderLive(o.id, 'IN_TRANSIT', payload.data.driver.name));
+            }
+
+            if (payload.type === 'ORDER_DELIVERED') {
+              updateOrderLive(payload.data.orderId, 'DELIVERED');
+            }
+          } catch (err) {}
+        };
+        return () => evtSource.close();
+      }, [tenantSlug]);
+
+      const loadProducts = () => {
+        fetch(`/api/${tenantSlug}/products`)
+          .then(res => res.json())
+          .then(data => {
+            setProducts(data);
+            const cats = ['todas', ...new Set(data.map(p => p.category.toLowerCase()))];
+            setCategories(cats);
+          })
+          .catch(() => {});
+      };
+
+      const updateOrderLive = (orderId, newStatus, driverName) => {
+        try {
+          const stored = JSON.parse(localStorage.getItem(`orders_${tenantSlug}`) || '[]');
+          const found = stored.find(o => o.id === orderId);
+          if (found) {
+            found.status = newStatus;
+            if (driverName) found.driver_name = driverName;
+            localStorage.setItem(`orders_${tenantSlug}`, JSON.stringify(stored));
+            setActiveOrder({ ...found });
+          }
+        } catch (e) {}
+      };
+
+      const handlePaymentConfirmedLive = (orderId) => {
+        try {
+          const stored = JSON.parse(localStorage.getItem(`orders_${tenantSlug}`) || '[]');
+          const found = stored.find(o => o.id === orderId);
+          if (found) {
+            found.payment_status = 'PAID';
+            found.status = 'NEW';
+            localStorage.setItem(`orders_${tenantSlug}`, JSON.stringify(stored));
+            setActiveOrder({ ...found });
+          }
+        } catch (e) {}
+
+        if (pixOrder && pixOrder.id === orderId) {
+          if (window.confetti) {
+            window.confetti({ particleCount: 120, spread: 80, origin: { y: 0.6 } });
+          }
+          setTimeout(() => {
+            setIsPixModalOpen(false);
+            setIsSuccessOpen(true);
+          }, 1400);
+        }
+      };
+
+      // Cálculos da Sacola & Taxas Dinâmicas de Entrega
+      const cartCount = useMemo(() => cart.reduce((acc, i) => acc + i.qty, 0), [cart]);
+      const subtotal = useMemo(() => cart.reduce((acc, i) => acc + (i.price * i.qty), 0), [cart]);
+      
+      const activeZones = useMemo(() => (deliveryZones || []).filter(z => z.is_active), [deliveryZones]);
+      const currentZone = useMemo(() => {
+        if (selectedZone && activeZones.some(z => z.id === selectedZone.id)) {
+          return activeZones.find(z => z.id === selectedZone.id);
+        }
+        return activeZones[0] || null;
+      }, [selectedZone, activeZones]);
+
+      const deliveryFee = deliveryMode === 'PICKUP' ? 0.00 : (currentZone ? Number(currentZone.fee) : 7.00);
+      const totalOrder = subtotal + deliveryFee;
+      const minOrderRequired = deliveryMode === 'PICKUP' ? 0 : (currentZone ? Number(currentZone.min_order || 0) : 0);
+      const isMinOrderMet = subtotal >= minOrderRequired;
+
+      // Filtragem
+      const filteredProducts = useMemo(() => {
+        return products.filter(p => {
+          const matchesCat = selectedCategory === 'todas' || p.category.toLowerCase() === selectedCategory;
+          const matchesSearch = !searchQuery || p.name.toLowerCase().includes(searchQuery.toLowerCase());
+          return matchesCat && matchesSearch;
+        });
+      }, [products, selectedCategory, searchQuery]);
+
+      const handleAddToCart = (product, qty, selectedOptions = [], notes = '', finalUnitPrice = null) => {
+        const unitPrice = finalUnitPrice !== null ? finalUnitPrice : product.price;
+        setCart(prev => [
+          ...prev,
+          {
+            productId: product.id,
+            name: product.name,
+            price: unitPrice,
+            basePrice: product.price,
+            qty,
+            selectedOptions,
+            notes
+          }
+        ]);
+        setActiveProductModal(null);
+      };
+
+      const handleFinishOrder = async (custData) => {
+        try {
+          const res = await fetch(`/api/${tenantSlug}/orders`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              customer_name: custData.name,
+              customer_phone: custData.phone,
+              customer_address: deliveryMode === 'PICKUP' ? 'Retirada no Balcão' : custData.address,
+              neighborhood: deliveryMode === 'PICKUP' ? 'Retirada' : (currentZone ? currentZone.name : (custData.neighborhood || 'Centro')),
+              items: cart,
+              payment_method: custData.paymentMethod || 'PIX',
+              delivery_mode: deliveryMode,
+              delivery_fee: deliveryFee,
+              coupon_code: custData.coupon_code || null
+            })
+          });
+
+          if (!res.ok) {
+            const err = await res.json();
+            alert(err.error || 'Erro ao processar pedido');
+            return;
+          }
+
+          const created = await res.json();
+
+          // Salvar localmente
+          const stored = JSON.parse(localStorage.getItem(`orders_${tenantSlug}`) || '[]');
+          stored.unshift(created);
+          localStorage.setItem(`orders_${tenantSlug}`, JSON.stringify(stored));
+
+          setActiveOrder(created);
+          setCart([]);
+          setIsCartOpen(false);
+
+          if (created.payment_method === 'PIX' && created.status === 'AWAITING_PAYMENT') {
+            // Abrir gaveta do QR Code PIX Asaas
+            setPixOrder(created);
+            setIsPixModalOpen(true);
+          } else {
+            // Pedidos em dinheiro ou cartão na entrega abrem direto com sucesso
+            setIsSuccessOpen(true);
+            if (window.confetti) {
+              window.confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 } });
+            }
+          }
+        } catch (e) {
+          alert('Erro ao enviar pedido: ' + e.message);
+        }
+      };
+
+      return (
+        <div className="max-w-md mx-auto min-h-screen bg-gray-50 flex flex-col relative shadow-xl">
+          
+          {/* Header com Banner e Logo */}
+          <div className="relative">
+            <div className="h-44 w-full bg-gray-800 overflow-hidden relative">
+              <img src={store?.banner_url || "https://images.unsplash.com/photo-1513104890138-7c749659a591?w=800&q=80"} 
+                   className="w-full h-full object-cover opacity-80" alt="Banner" />
+              <div className="w-full h-full bg-gradient-to-b from-black/40 via-black/20 to-black/70"></div>
+            </div>
+
+            <div className="px-4 pb-4 -mt-12 flex items-end justify-between relative z-10">
+              <div className="flex items-end gap-3">
+                <motion.div 
+                  initial={{ scale: 0.8, opacity: 0 }}
+                  animate={{ scale: 1, opacity: 1 }}
+                  transition={{ type: 'spring', damping: 15 }}
+                  className="w-20 h-20 rounded-2xl bg-white p-1 shadow-xl border-2 border-white overflow-hidden flex-shrink-0"
+                >
+                  <img src={store?.logo_url || "https://images.unsplash.com/photo-1590846406792-0adc7f938f1d?w=200&q=80"} 
+                       className="w-full h-full object-cover rounded-xl" alt="Logo" />
+                </motion.div>
+                <div>
+                  <h1 className="text-xl font-extrabold text-white leading-tight drop-shadow-md">
+                    {store?.name || 'Carregando Loja...'}
+                  </h1>
+                  <div className="flex items-center gap-2 text-xs text-gray-200 mt-1">
+                    <span className="inline-flex items-center text-green-300 font-bold bg-green-900/60 backdrop-blur px-2 py-0.5 rounded-full border border-green-500/40">
+                      <span className="w-2 h-2 rounded-full bg-green-400 mr-1.5 animate-pulse"></span> Aberto
+                    </span>
+                    <span>• 35-45 min</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Botões do Topo: Perfil/Login do Cliente e Meus Pedidos */}
+              <div className="flex items-center gap-2">
+                <motion.button 
+                  whileTap={{ scale: 0.95 }}
+                  onClick={() => setIsAuthModalOpen(true)}
+                  className="bg-white/95 backdrop-blur text-slate-800 px-3 py-1.5 rounded-xl text-xs font-bold shadow-md hover:bg-white flex items-center gap-1.5 transition border border-gray-100"
+                  title={customer ? `Conectado como ${customer.name}` : 'Entrar com Celular'}
+                >
+                  <i className="fa-solid fa-user text-red-600"></i>
+                  <span>{customer ? (customer.name.split(' ')[0] || 'Perfil') : 'Entrar'}</span>
+                </motion.button>
+
+                <motion.button 
+                  whileTap={{ scale: 0.95 }}
+                  onClick={() => setIsHistoryOpen(true)}
+                  className="bg-white/95 backdrop-blur text-red-600 px-3 py-1.5 rounded-xl text-xs font-bold shadow-md hover:bg-white flex items-center gap-1.5 transition"
+                >
+                  <i className="fa-solid fa-clock-rotate-left"></i>
+                  <span>Pedidos</span>
+                </motion.button>
+              </div>
+            </div>
+          </div>
+
+          {/* Notificação Fixa: PEDIDO EM ANDAMENTO COM PIN */}
+          {activeOrder && activeOrder.status !== 'DELIVERED' && (
+            <motion.div 
+              initial={{ y: -20, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              className="px-4 mt-3"
+            >
+              <div 
+                onClick={() => {
+                  if (activeOrder.status === 'AWAITING_PAYMENT') {
+                    setPixOrder(activeOrder);
+                    setIsPixModalOpen(true);
+                  } else {
+                    setIsSuccessOpen(true);
+                  }
+                }}
+                className={`p-3.5 rounded-2xl shadow-lg flex items-center justify-between cursor-pointer border active:scale-98 transition ${
+                  activeOrder.status === 'AWAITING_PAYMENT'
+                    ? 'bg-gradient-to-r from-amber-600 to-orange-600 text-white border-amber-500'
+                    : 'bg-gradient-to-r from-red-600 via-red-600 to-rose-700 text-white border-red-500'
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-white/20 backdrop-blur flex items-center justify-center text-xl">
+                    {activeOrder.status === 'AWAITING_PAYMENT' ? '💳' : '🛵'}
+                  </div>
+                  <div>
+                    <p className="text-xs font-bold leading-tight flex items-center gap-1.5">
+                      <span>
+                        {activeOrder.status === 'AWAITING_PAYMENT' 
+                          ? `Pedido #${activeOrder.order_number} aguardando PIX` 
+                          : `Pedido #${activeOrder.order_number} a caminho`}
+                      </span>
+                      <span className="w-2 h-2 rounded-full bg-yellow-300 animate-ping"></span>
+                    </p>
+                    <p className="text-[11px] text-amber-100 mt-0.5">
+                      {activeOrder.status === 'AWAITING_PAYMENT'
+                        ? 'Toque para abrir o QR Code do PIX e pagar'
+                        : <>PIN: <strong className="text-yellow-300 font-black text-sm tracking-widest">{activeOrder.pin_code}</strong> • Toque para ver status</>}
+                    </p>
+                  </div>
+                </div>
+                <i className="fa-solid fa-chevron-right text-xs opacity-80"></i>
+              </div>
+            </motion.div>
+          )}
+
+          {/* Barra de Pesquisa */}
+          <div className="px-4 mt-4">
+            <div className="relative">
+              <i className="fa-solid fa-magnifying-glass absolute left-3.5 top-3.5 text-gray-400 text-sm"></i>
+              <input 
+                type="text" 
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="O que você quer comer hoje?" 
+                className="w-full pl-10 pr-4 py-2.5 bg-white rounded-2xl border border-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-red-500 shadow-sm"
+              />
+            </div>
+          </div>
+
+          {/* Categorias em Pílulas Deslizantes */}
+          <div className="px-4 mt-4">
+            <div className="flex gap-2 overflow-x-auto no-scrollbar py-1">
+              {categories.map(cat => {
+                const isSelected = selectedCategory === cat;
+                return (
+                  <motion.button
+                    key={cat}
+                    whileTap={{ scale: 0.95 }}
+                    onClick={() => setSelectedCategory(cat)}
+                    className={`px-4 py-1.5 rounded-full text-xs font-bold whitespace-nowrap capitalize transition ${
+                      isSelected 
+                        ? 'bg-red-600 text-white shadow-md' 
+                        : 'bg-white text-gray-700 border border-gray-200 shadow-sm'
+                    }`}
+                  >
+                    {cat === 'todas' ? '🔥 Todas' : cat}
+                  </motion.button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Lista de Produtos (Cards Estilo iFood) */}
+          <div className="px-4 mt-4 space-y-3 flex-1">
+            {filteredProducts.map(product => (
+              <motion.div
+                key={product.id}
+                whileTap={{ scale: product.is_paused ? 1 : 0.98 }}
+                onClick={() => {
+                  if (!product.is_paused) setActiveProductModal(product);
+                }}
+                className={`bg-white rounded-2xl p-3.5 border shadow-sm flex gap-3 relative transition ${
+                  product.is_paused 
+                    ? 'opacity-60 border-gray-200 cursor-not-allowed' 
+                    : 'border-gray-100 hover:shadow-md cursor-pointer'
+                }`}
+              >
+                <div className="flex-1">
+                  <h3 className="font-extrabold text-sm text-gray-900 leading-tight">{product.name}</h3>
+                  <p className="text-xs text-gray-500 line-clamp-2 mt-1 leading-relaxed">
+                    {product.description || 'Sem descrição cadastrada.'}
+                  </p>
+                  <div className="mt-2.5 flex items-baseline gap-2">
+                    <span className="font-black text-gray-900 text-sm">
+                      R$ {product.price.toFixed(2).replace('.', ',')}
+                    </span>
+                    {product.is_paused === 1 && (
+                      <span className="text-[10px] font-bold text-red-600 bg-red-50 px-2 py-0.5 rounded-md border border-red-200">
+                        Esgotado Hoje
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="w-24 h-24 rounded-2xl bg-gray-100 flex-shrink-0 overflow-hidden relative border border-gray-100 shadow-inner">
+                  <img src={product.image_url || "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80"} 
+                       className="w-full h-full object-cover" alt={product.name} />
+                </div>
+              </motion.div>
+            ))}
+          </div>
+
+          {/* BARRA FIXA INFERIOR DA SACOLA */}
+          <AnimatePresence>
+            {cartCount > 0 && (
+              <motion.div 
+                initial={{ y: 50, opacity: 0 }}
+                animate={{ y: 0, opacity: 1 }}
+                exit={{ y: 50, opacity: 0 }}
+                transition={{ type: 'spring', damping: 20 }}
+                className="fixed bottom-0 left-0 right-0 p-4 bg-gradient-to-t from-white via-white/95 to-transparent z-40 max-w-md mx-auto"
+              >
+                <motion.button 
+                  whileTap={{ scale: 0.98 }}
+                  onClick={() => setIsCartOpen(true)}
+                  className="w-full bg-red-600 text-white py-4 px-5 rounded-2xl shadow-2xl flex items-center justify-between font-extrabold text-sm hover:bg-red-700 transition border border-red-500"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <span className="w-6 h-6 rounded-full bg-red-800 text-xs flex items-center justify-center font-black">
+                      {cartCount}
+                    </span>
+                    <span>Ver Sacola</span>
+                  </div>
+                  <span className="text-base font-black">R$ {subtotal.toFixed(2).replace('.', ',')}</span>
+                </motion.button>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* GAVETA DO PRODUTO (DRAWER DESLIZANTE COM ANIMAÇÃO FÍSICA) */}
+          <AnimatePresence>
+            {activeProductModal && (
+              <ProductDrawer 
+                product={activeProductModal}
+                onClose={() => setActiveProductModal(null)}
+                onAdd={handleAddToCart}
+              />
+            )}
+          </AnimatePresence>
+
+          {/* GAVETA DA SACOLA / CHECKOUT */}
+          <AnimatePresence>
+            {isCartOpen && (
+              <CartDrawer 
+                customer={customer}
+                tenantSlug={tenantSlug}
+                storeStatus={storeStatus}
+                cart={cart}
+                subtotal={subtotal}
+                deliveryFee={deliveryFee}
+                total={totalOrder}
+                deliveryMode={deliveryMode}
+                onSetDeliveryMode={setDeliveryMode}
+                deliveryZones={activeZones}
+                selectedZone={currentZone}
+                onSelectZone={setSelectedZone}
+                isMinOrderMet={isMinOrderMet}
+                minOrderRequired={minOrderRequired}
+                storeAddress={store?.address || 'Rua Augusta, 1200 - Consolação, São Paulo - SP'}
+                onClose={() => setIsCartOpen(false)}
+                onRemoveItem={(idx) => setCart(prev => prev.filter((_, i) => i !== idx))}
+                onConfirm={handleFinishOrder}
+              />
+            )}
+          </AnimatePresence>
+
+          {/* GAVETA DO PAGAMENTO PIX ASAAS (QR CODE DINÂMICO & WEBHOOK) */}
+          <AnimatePresence>
+            {isPixModalOpen && pixOrder && (
+              <PixPaymentDrawer
+                order={pixOrder}
+                onClose={() => setIsPixModalOpen(false)}
+                onPaymentApproved={() => {
+                  handlePaymentConfirmedLive(pixOrder.id);
+                }}
+              />
+            )}
+          </AnimatePresence>
+
+          {/* GAVETA HISTÓRICO DE PEDIDOS */}
+          <AnimatePresence>
+            {isHistoryOpen && (
+              <HistoryDrawer 
+                tenantSlug={tenantSlug}
+                onClose={() => setIsHistoryOpen(false)}
+                onSelectOrder={(order) => {
+                  setActiveOrder(order);
+                  setIsHistoryOpen(false);
+                  if (order.status === 'AWAITING_PAYMENT') {
+                    setPixOrder(order);
+                    setIsPixModalOpen(true);
+                  } else {
+                    setIsSuccessOpen(true);
+                  }
+                }}
+              />
+            )}
+          </AnimatePresence>
+
+          {/* MODAL DE LOGIN COM TELEFONE (SMS / WHATSAPP FAKE) */}
+          <AnimatePresence>
+            {isAuthModalOpen && (
+              <CustomerAuthModal
+                tenantSlug={tenantSlug}
+                customer={customer}
+                onLogout={handleCustomerLogout}
+                onClose={() => setIsAuthModalOpen(false)}
+                onSuccess={(cust) => {
+                  setCustomer(cust);
+                  setIsAuthModalOpen(false);
+                  // Carrega pedidos vinculados a este telefone
+                  fetch(`/api/${tenantSlug}/customer/orders?phone=${cust.phone}`)
+                    .then(r => r.json())
+                    .then(data => {
+                      if (Array.isArray(data) && data.length > 0) {
+                        try {
+                          localStorage.setItem(`orders_${tenantSlug}`, JSON.stringify(data));
+                        } catch (e) {}
+                        const pending = data.find(o => o.status !== 'DELIVERED');
+                        if (pending) setActiveOrder(pending);
+                      }
+                    }).catch(() => {});
+                }}
+              />
+            )}
+          </AnimatePresence>
+
+          {/* MODAL DE STATUS DO PEDIDO / CÓDIGO PIN */}
+          <AnimatePresence>
+            {isSuccessOpen && activeOrder && (
+              <OrderStatusModal 
+                store={store}
+                order={activeOrder}
+                onClose={() => setIsSuccessOpen(false)}
+              />
+            )}
+          </AnimatePresence>
+
+        </div>
+      );
+    }
+
+    // Componente: Gaveta Deslizante do Produto com Opcionais & Adicionais Avançados
+    function ProductDrawer({ product, onClose, onAdd }) {
+      const [qty, setQty] = useState(1);
+      const [notes, setNotes] = useState('');
+      const [selectedOptions, setSelectedOptions] = useState({}); // { [groupId]: [item, ...] }
+
+      // Obter ou gerar grupos de opções dinâmicos
+      const optionGroups = useMemo(() => {
+        if (product.options_json) {
+          try {
+            const parsed = typeof product.options_json === 'string' ? JSON.parse(product.options_json) : product.options_json;
+            if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+          } catch (e) {}
+        }
+
+        const cat = (product.category || '').toLowerCase();
+        if (cat.includes('burger') || cat.includes('hambur') || cat.includes('lanche')) {
+          return [
+            {
+              id: 'meat_point',
+              name: 'Ponto da Carne',
+              required: true,
+              min: 1,
+              max: 1,
+              items: [
+                { id: 'mp_1', name: 'Ao Ponto (Suculento)', price: 0 },
+                { id: 'mp_2', name: 'Bem Passado', price: 0 },
+                { id: 'mp_3', name: 'Mal Passado', price: 0 }
+              ]
+            },
+            {
+              id: 'addons',
+              name: 'Turbine seu Lanche (Adicionais)',
+              required: false,
+              min: 0,
+              max: 4,
+              items: [
+                { id: 'ad_1', name: 'Bacon Crocante Extra', price: 5.00 },
+                { id: 'ad_2', name: 'Queijo Cheddar Extra', price: 4.50 },
+                { id: 'ad_3', name: 'Maionese Verde da Casa', price: 3.00 },
+                { id: 'ad_4', name: 'Cebola Caramelizada', price: 3.50 }
+              ]
+            }
+          ];
+        }
+
+        if (cat.includes('pizza')) {
+          return [
+            {
+              id: 'borda',
+              name: 'Borda Recheada',
+              required: false,
+              min: 0,
+              max: 1,
+              items: [
+                { id: 'b_0', name: 'Sem borda recheada', price: 0 },
+                { id: 'b_1', name: 'Borda de Catupiry Original', price: 10.00 },
+                { id: 'b_2', name: 'Borda de Cheddar Cremoso', price: 10.00 },
+                { id: 'b_3', name: 'Borda de Chocolate ao Leite', price: 12.00 }
+              ]
+            },
+            {
+              id: 'adicionais_pizza',
+              name: 'Adicionais Especiais',
+              required: false,
+              min: 0,
+              max: 3,
+              items: [
+                { id: 'ap_1', name: 'Bacon Fatiado Extra', price: 6.00 },
+                { id: 'ap_2', name: 'Alho Frito Dourado', price: 4.00 },
+                { id: 'ap_3', name: 'Mussarela Dupla', price: 8.00 }
+              ]
+            }
+          ];
+        }
+
+        if (cat.includes('açaí') || cat.includes('acai')) {
+          return [
+            {
+              id: 'frutas',
+              name: 'Escolha suas Frutas',
+              required: true,
+              min: 1,
+              max: 2,
+              items: [
+                { id: 'f_1', name: 'Banana Fatiada', price: 0 },
+                { id: 'f_2', name: 'Morango Fresco', price: 3.00 },
+                { id: 'f_3', name: 'Kiwi', price: 3.00 }
+              ]
+            },
+            {
+              id: 'caldas',
+              name: 'Acompanhamentos & Caldas',
+              required: false,
+              min: 0,
+              max: 3,
+              items: [
+                { id: 'c_1', name: 'Leite Ninho em Pó', price: 0 },
+                { id: 'c_2', name: 'Leite Condensado', price: 0 },
+                { id: 'c_3', name: 'Nutella Pura Extra', price: 5.00 },
+                { id: 'c_4', name: 'Paçoca Rolha', price: 0 }
+              ]
+            }
+          ];
+        }
+
+        // Padrão genérico
+        return [
+          {
+            id: 'obs_extras',
+            name: 'Acompanhamentos Opcionais',
+            required: false,
+            min: 0,
+            max: 2,
+            items: [
+              { id: 'ge_1', name: 'Talheres e Guardanapos', price: 0 },
+              { id: 'ge_2', name: 'Sachês de Molho Extra', price: 1.50 }
+            ]
+          }
+        ];
+      }, [product]);
+
+      // Inicializar escolhas obrigatórias com valores padrão
+      useEffect(() => {
+        const initial = {};
+        optionGroups.forEach(group => {
+          if (group.required && group.items && group.items.length > 0) {
+            initial[group.id] = [group.items[0]];
+          } else {
+            initial[group.id] = [];
+          }
+        });
+        setSelectedOptions(initial);
+      }, [optionGroups]);
+
+      // Alternar opção em grupo de escolha única ou múltipla
+      const toggleOption = (group, item) => {
+        setSelectedOptions(prev => {
+          const current = prev[group.id] || [];
+          if (group.max === 1) {
+            return { ...prev, [group.id]: [item] };
+          }
+          const exists = current.some(i => i.id === item.id);
+          if (exists) {
+            return { ...prev, [group.id]: current.filter(i => i.id !== item.id) };
+          } else {
+            if (current.length >= (group.max || 99)) return prev;
+            return { ...prev, [group.id]: [...current, item] };
+          }
+        });
+      };
+
+      // Calcular soma dos adicionais
+      const addonsTotal = useMemo(() => {
+        let total = 0;
+        Object.values(selectedOptions).forEach(items => {
+          (items || []).forEach(it => {
+            total += (it.price || 0);
+          });
+        });
+        return total;
+      }, [selectedOptions]);
+
+      const unitPriceWithAddons = product.price + addonsTotal;
+      const totalItem = unitPriceWithAddons * qty;
+
+      // Validação de grupos obrigatórios
+      const isReadyToAdd = useMemo(() => {
+        for (const group of optionGroups) {
+          if (group.required) {
+            const count = (selectedOptions[group.id] || []).length;
+            if (count < (group.min || 1)) return false;
+          }
+        }
+        return true;
+      }, [optionGroups, selectedOptions]);
+
+      // Formatar lista de opcionais para enviar
+      const handleConfirmAdd = () => {
+        if (!isReadyToAdd) return;
+        const optionsList = [];
+        Object.entries(selectedOptions).forEach(([groupId, items]) => {
+          const group = optionGroups.find(g => g.id === groupId);
+          (items || []).forEach(it => {
+            optionsList.push({
+              group: group?.name || 'Opcional',
+              name: it.name,
+              price: it.price || 0
+            });
+          });
+        });
+        onAdd(product, qty, optionsList, notes, unitPriceWithAddons);
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm">
+          <motion.div 
+            initial={{ y: '100%' }}
+            animate={{ y: 0 }}
+            exit={{ y: '100%' }}
+            transition={{ type: 'spring', damping: 28, stiffness: 300 }}
+            className="bg-white w-full max-w-md rounded-t-3xl max-h-[90vh] overflow-y-auto p-5 shadow-2xl relative"
+          >
+            <div className="w-12 h-1.5 bg-gray-300 rounded-full mx-auto mb-4"></div>
+
+            <div className="flex justify-between items-start mb-2">
+              <div className="flex-1 pr-3">
+                <h2 className="text-lg font-black text-gray-900 leading-tight">{product.name}</h2>
+                <p className="text-xs text-gray-500 mt-1 leading-relaxed">{product.description}</p>
+                <div className="text-base font-black text-red-600 mt-2">
+                  A partir de R$ {product.price.toFixed(2).replace('.', ',')}
+                </div>
+              </div>
+              <img 
+                src={product.image_url || "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80"} 
+                className="w-24 h-24 rounded-2xl object-cover border shadow-sm shrink-0" 
+                alt={product.name} 
+              />
+            </div>
+
+            {/* GRUPOS DE OPCIONAIS E ADICIONAIS */}
+            <div className="space-y-4 mt-4">
+              {optionGroups.map(group => {
+                const selectedInGroup = selectedOptions[group.id] || [];
+                const isSingle = group.max === 1;
+
+                return (
+                  <div key={group.id} className="border-t pt-4">
+                    <div className="flex items-center justify-between mb-2">
+                      <div>
+                        <h4 className="text-xs font-black text-gray-800 uppercase tracking-wider">{group.name}</h4>
+                        <p className="text-[11px] text-gray-400">
+                          {isSingle ? 'Escolha 1 opção' : `Escolha até ${group.max} opções`}
+                        </p>
+                      </div>
+                      <span className={`text-[10px] font-black px-2 py-0.5 rounded-full uppercase ${
+                        group.required 
+                          ? (selectedInGroup.length >= group.min ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800 animate-pulse')
+                          : 'bg-gray-100 text-gray-600'
+                      }`}>
+                        {group.required ? 'Obrigatório' : 'Opcional'}
+                      </span>
+                    </div>
+
+                    <div className="space-y-2 mt-2">
+                      {group.items.map(item => {
+                        const isChecked = selectedInGroup.some(i => i.id === item.id);
+                        return (
+                          <label
+                            key={item.id}
+                            onClick={(e) => { e.preventDefault(); toggleOption(group, item); }}
+                            className={`flex items-center justify-between p-3 rounded-2xl border text-xs font-bold cursor-pointer transition select-none ${
+                              isChecked 
+                                ? 'bg-red-50/70 border-red-500 text-gray-900 shadow-sm' 
+                                : 'border-gray-200 text-gray-700 hover:bg-gray-50'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5">
+                              <div className={`w-4 h-4 rounded-${isSingle ? 'full' : 'md'} border flex items-center justify-center transition ${
+                                isChecked ? 'bg-red-600 border-red-600 text-white' : 'border-gray-300 bg-white'
+                              }`}>
+                                {isChecked && <i className="fa-solid fa-check text-[9px]"></i>}
+                              </div>
+                              <span>{item.name}</span>
+                            </div>
+                            <span className={`text-xs ${item.price > 0 ? 'text-red-600 font-black' : 'text-gray-400 font-medium'}`}>
+                              {item.price > 0 ? `+ R$ ${item.price.toFixed(2).replace('.', ',')}` : 'Grátis'}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Observações */}
+            <div className="mt-4 border-t pt-4">
+              <span className="text-xs font-bold text-gray-700 uppercase tracking-wider">Alguma observação?</span>
+              <textarea 
+                value={notes} 
+                onChange={e => setNotes(e.target.value)}
+                placeholder="Ex: Sem cebola, molho à parte, bem quente..." 
+                className="w-full mt-2 p-3 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-red-500" 
+                rows="2"
+              ></textarea>
+            </div>
+
+            {/* Controles de Quantidade e Botão Adicionar */}
+            <div className="mt-5 flex items-center gap-3 sticky bottom-0 bg-white pt-2 border-t">
+              <div className="flex items-center border border-gray-200 rounded-2xl p-1 bg-gray-50">
+                <button onClick={() => setQty(Math.max(1, qty - 1))} className="w-10 h-10 rounded-xl bg-white shadow-sm font-black text-gray-700 flex items-center justify-center">-</button>
+                <span className="w-10 text-center font-extrabold text-sm">{qty}</span>
+                <button onClick={() => setQty(qty + 1)} className="w-10 h-10 rounded-xl bg-white shadow-sm font-black text-gray-700 flex items-center justify-center">+</button>
+              </div>
+
+              <motion.button 
+                whileTap={{ scale: 0.97 }}
+                disabled={!isReadyToAdd}
+                onClick={handleConfirmAdd}
+                className={`flex-1 py-3.5 px-4 rounded-2xl font-black text-sm shadow-xl flex justify-between items-center transition ${
+                  isReadyToAdd
+                    ? 'bg-red-600 text-white hover:bg-red-700 shadow-red-600/30'
+                    : 'bg-gray-300 text-gray-500 cursor-not-allowed'
+                }`}
+              >
+                <span>{isReadyToAdd ? 'Adicionar' : 'Selecione as opções'}</span>
+                <span>R$ {totalItem.toFixed(2).replace('.', ',')}</span>
+              </motion.button>
+            </div>
+          </motion.div>
+        </div>
+      );
+    }
+
+    // Componente: Gaveta da Sacola e Checkout com Taxa Dinâmica e Retirada no Balcão
+    function CartDrawer({ 
+      customer,
+      tenantSlug,
+      storeStatus,
+      cart, 
+      subtotal, 
+      deliveryFee, 
+      total, 
+      deliveryMode, 
+      onSetDeliveryMode, 
+      deliveryZones = [], 
+      selectedZone, 
+      onSelectZone, 
+      isMinOrderMet, 
+      minOrderRequired, 
+      storeAddress, 
+      onClose, 
+      onRemoveItem, 
+      onConfirm 
+    }) {
+      const [name, setName] = useState(() => customer?.name || '');
+      const [phone, setPhone] = useState(() => customer?.phone || '');
+      const [address, setAddress] = useState('');
+      const [paymentMethod, setPaymentMethod] = useState('PIX');
+
+      // Cupom de Desconto
+      const [couponInput, setCouponInput] = useState('');
+      const [appliedCoupon, setAppliedCoupon] = useState(null);
+      const [couponDiscount, setCouponDiscount] = useState(0);
+      const [couponMsg, setCouponMsg] = useState(null);
+      const [isValidatingCoupon, setIsValidatingCoupon] = useState(false);
+
+      const handleApplyCoupon = async () => {
+        if (!couponInput.trim()) return;
+        setIsValidatingCoupon(true);
+        setCouponMsg(null);
+        try {
+          const res = await fetch(`/api/${tenantSlug}/coupons/validate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: couponInput.trim(), subtotal })
+          });
+          const data = await res.json();
+          if (res.ok && data.valid) {
+            setAppliedCoupon(data.coupon);
+            setCouponDiscount(data.discount);
+            setCouponMsg({ type: 'success', text: `Cupom aplicado: - R$ ${data.discount.toFixed(2).replace('.', ',')}` });
+          } else {
+            setCouponMsg({ type: 'error', text: data.error || 'Cupom inválido' });
+          }
+        } catch (e) {
+          setCouponMsg({ type: 'error', text: 'Erro ao validar cupom' });
+        }
+        setIsValidatingCoupon(false);
+      };
+
+      const handleRemoveCoupon = () => {
+        setAppliedCoupon(null);
+        setCouponDiscount(0);
+        setCouponInput('');
+        setCouponMsg(null);
+      };
+
+      const finalTotal = Math.max(0, total - couponDiscount);
+
+      const handleValidateAndConfirm = () => {
+        if (storeStatus && storeStatus.is_open === false) {
+          alert('Esta loja está fechada no momento e não está aceitando novos pedidos.');
+          return;
+        }
+        if (!name.trim()) {
+          alert('Por favor, informe seu nome.');
+          return;
+        }
+        if (!phone.trim()) {
+          alert('Por favor, informe seu WhatsApp para receber as atualizações da entrega.');
+          return;
+        }
+        if (deliveryMode === 'DELIVERY') {
+          if (!address.trim()) {
+            alert('Por favor, informe a rua e número para entrega.');
+            return;
+          }
+          if (!isMinOrderMet) {
+            alert(`O valor mínimo para entrega em ${selectedZone?.name || 'sua região'} é de R$ ${minOrderRequired.toFixed(2).replace('.', ',')}.`);
+            return;
+          }
+        }
+        onConfirm({ 
+          name, 
+          phone, 
+          address: deliveryMode === 'PICKUP' ? 'Retirada no Balcão' : address, 
+          neighborhood: selectedZone ? selectedZone.name : 'Centro', 
+          paymentMethod,
+          coupon_code: appliedCoupon ? appliedCoupon.code : null
+        });
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm">
+          <motion.div 
+            initial={{ y: '100%' }}
+            animate={{ y: 0 }}
+            exit={{ y: '100%' }}
+            transition={{ type: 'spring', damping: 28, stiffness: 300 }}
+            className="bg-white w-full max-w-md rounded-t-3xl max-h-[92vh] overflow-y-auto p-5 shadow-2xl relative"
+          >
+            <div className="w-12 h-1.5 bg-gray-300 rounded-full mx-auto mb-4"></div>
+
+            <div className="flex justify-between items-center border-b pb-3">
+              <h2 className="text-base font-extrabold text-gray-900">Sua Sacola</h2>
+              <button onClick={onClose} className="w-8 h-8 rounded-full bg-gray-100 text-gray-500 font-bold flex items-center justify-center hover:bg-gray-200">✕</button>
+            </div>
+
+            {/* SELETOR DE MODALIDADE: ENTREGA VS RETIRADA NO BALCÃO */}
+            <div className="mt-3 grid grid-cols-2 gap-2 bg-gray-100 p-1 rounded-2xl">
+              <button
+                type="button"
+                onClick={() => onSetDeliveryMode('DELIVERY')}
+                className={`py-2 px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 ${
+                  deliveryMode === 'DELIVERY' 
+                    ? 'bg-white text-gray-900 shadow-sm' 
+                    : 'text-gray-500 hover:text-gray-800'
+                }`}
+              >
+                <span>🛵 Entrega em Casa</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onSetDeliveryMode('PICKUP')}
+                className={`py-2 px-3 rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 ${
+                  deliveryMode === 'PICKUP' 
+                    ? 'bg-white text-gray-900 shadow-sm' 
+                    : 'text-gray-500 hover:text-gray-800'
+                }`}
+              >
+                <span>🛍️ Retirar no Balcão</span>
+                <span className="text-[9px] bg-emerald-100 text-emerald-700 font-black px-1 rounded">Grátis</span>
+              </button>
+            </div>
+
+            {/* Lista de Itens */}
+            <div className="divide-y text-xs my-3">
+              {cart.map((item, idx) => (
+                <div key={idx} className="py-2.5 flex justify-between items-center">
+                  <div>
+                    <p className="font-bold text-gray-900">{item.qty}x {item.name}</p>
+                    {item.borda && item.borda !== 'Sem borda' && <p className="text-[10px] text-gray-500">+ {item.borda}</p>}
+                    {item.notes && <p className="text-[10px] text-red-500 italic font-semibold">{item.notes}</p>}
+                  </div>
+                  <div className="text-right">
+                    <span className="font-black text-gray-900">R$ {(item.price * item.qty).toFixed(2).replace('.', ',')}</span>
+                    <button onClick={() => onRemoveItem(idx)} className="block text-[10px] text-red-600 font-bold hover:underline">Remover</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* DADOS DO CLIENTE / ENDEREÇO OU RETIRADA */}
+            {deliveryMode === 'DELIVERY' ? (
+              <div className="border-t pt-3 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-gray-700 uppercase tracking-wider">Endereço de Entrega</span>
+                  {selectedZone && (
+                    <span className="text-[11px] font-bold text-amber-600 bg-amber-50 px-2 py-0.5 rounded-md">
+                      Taxa: R$ {Number(selectedZone.fee).toFixed(2).replace('.', ',')}
+                    </span>
+                  )}
+                </div>
+
+                {/* Seleção do Bairro / Região com Taxa Dinâmica */}
+                <div>
+                  <label className="block text-[11px] font-bold text-gray-500 mb-1">Selecione seu Bairro:</label>
+                  <select
+                    value={selectedZone ? selectedZone.id : ''}
+                    onChange={(e) => {
+                      const zone = deliveryZones.find(z => z.id === e.target.value);
+                      if (zone) onSelectZone(zone);
+                    }}
+                    className="w-full p-2.5 text-xs border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-red-500 font-medium"
+                  >
+                    {deliveryZones.length === 0 ? (
+                      <option value="">Centro - R$ 7,00</option>
+                    ) : (
+                      deliveryZones.map(zone => (
+                        <option key={zone.id} value={zone.id}>
+                          {zone.name} — Taxa: R$ {Number(zone.fee).toFixed(2).replace('.', ',')} (Mín. R$ {Number(zone.min_order).toFixed(2).replace('.', ',')})
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                <input 
+                  type="text" 
+                  value={name} 
+                  onChange={e => setName(e.target.value)} 
+                  placeholder="Seu Nome Completo *" 
+                  className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-red-500" 
+                />
+                <input 
+                  type="tel" 
+                  value={phone} 
+                  onChange={e => setPhone(e.target.value)} 
+                  placeholder="WhatsApp (ex: 11987654321) *" 
+                  className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-red-500" 
+                />
+                <input 
+                  type="text" 
+                  value={address} 
+                  onChange={e => setAddress(e.target.value)} 
+                  placeholder="Rua, Número e Apto/Bloco *" 
+                  className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-red-500" 
+                />
+
+                {/* ALERTA DE PEDIDO MÍNIMO SE NÃO ATINGIDO */}
+                {!isMinOrderMet && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800 flex items-start gap-2">
+                    <span className="text-base">⚠️</span>
+                    <div>
+                      <p className="font-bold">Pedido Mínimo não atingido</p>
+                      <p className="text-[11px] text-amber-700">
+                        O pedido mínimo para <strong>{selectedZone?.name}</strong> é de <strong>R$ {minOrderRequired.toFixed(2).replace('.', ',')}</strong>. Adicione mais <strong>R$ {(minOrderRequired - subtotal).toFixed(2).replace('.', ',')}</strong> na sacola para liberar a entrega.
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="border-t pt-3 space-y-2.5">
+                <span className="text-xs font-bold text-gray-700 uppercase tracking-wider block">Retirada no Balcão</span>
+                
+                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-2xl space-y-1.5">
+                  <div className="flex items-center gap-2 text-emerald-800 font-bold text-xs">
+                    <i className="fa-solid fa-store text-emerald-600"></i>
+                    <span>Retirada Rápida e Grátis</span>
+                  </div>
+                  <p className="text-[11px] text-emerald-700">
+                    📍 <strong>Endereço da Loja:</strong> {storeAddress}
+                  </p>
+                  <p className="text-[10px] text-emerald-600">
+                    ⏱️ Tempo médio de preparo: 20 a 30 minutos.
+                  </p>
+                </div>
+
+                <input 
+                  type="text" 
+                  value={name} 
+                  onChange={e => setName(e.target.value)} 
+                  placeholder="Nome de quem vai retirar *" 
+                  className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-red-500" 
+                />
+                <input 
+                  type="tel" 
+                  value={phone} 
+                  onChange={e => setPhone(e.target.value)} 
+                  placeholder="WhatsApp para avisar quando estiver pronto *" 
+                  className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-red-500" 
+                />
+              </div>
+            )}
+
+            {/* SELEÇÃO DO MÉTODO DE PAGAMENTO (ASAAS PIX / DINHEIRO / CARTÃO) */}
+            <div className="border-t pt-3 mt-3">
+              <span className="text-xs font-bold text-gray-700 uppercase tracking-wider block mb-2">Forma de Pagamento</span>
+              
+              <div className="space-y-2">
+                {/* Opção 1: PIX Asaas */}
+                <label 
+                  onClick={() => setPaymentMethod('PIX')}
+                  className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition ${
+                    paymentMethod === 'PIX' ? 'bg-red-50 border-red-500 shadow-sm' : 'border-gray-200'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <input type="radio" checked={paymentMethod === 'PIX'} onChange={() => {}} className="text-red-600" />
+                    <div>
+                      <p className="text-xs font-bold text-gray-900 flex items-center gap-1.5">
+                        <span>PIX Instantâneo (Asaas)</span>
+                        <span className="text-[10px] font-black text-emerald-600 bg-emerald-100 px-1.5 py-0.2 rounded">Aprovação em 2s</span>
+                      </p>
+                      <p className="text-[10px] text-gray-500">QR Code gerado na hora</p>
+                    </div>
+                  </div>
+                  <span className="text-lg">⚡</span>
+                </label>
+
+                {/* Opção 2: Dinheiro na Entrega / Balcão */}
+                <label 
+                  onClick={() => setPaymentMethod('DINHEIRO')}
+                  className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition ${
+                    paymentMethod === 'DINHEIRO' ? 'bg-red-50 border-red-500 shadow-sm' : 'border-gray-200'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <input type="radio" checked={paymentMethod === 'DINHEIRO'} onChange={() => {}} className="text-red-600" />
+                    <div>
+                      <p className="text-xs font-bold text-gray-900">
+                        {deliveryMode === 'PICKUP' ? 'Dinheiro no Balcão' : 'Dinheiro na Entrega'}
+                      </p>
+                      <p className="text-[10px] text-gray-500">Pague direto ao retirar ou receber</p>
+                    </div>
+                  </div>
+                  <span className="text-lg">💵</span>
+                </label>
+
+                {/* Opção 3: Cartão */}
+                <label 
+                  onClick={() => setPaymentMethod('CARTAO_ENTREGA')}
+                  className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition ${
+                    paymentMethod === 'CARTAO_ENTREGA' ? 'bg-red-50 border-red-500 shadow-sm' : 'border-gray-200'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <input type="radio" checked={paymentMethod === 'CARTAO_ENTREGA'} onChange={() => {}} className="text-red-600" />
+                    <div>
+                      <p className="text-xs font-bold text-gray-900">
+                        {deliveryMode === 'PICKUP' ? 'Cartão no Balcão' : 'Cartão na Entrega'}
+                      </p>
+                      <p className="text-[10px] text-gray-500">Maquininha de débito / crédito</p>
+                    </div>
+                  </div>
+                  <span className="text-lg">💳</span>
+                </label>
+              </div>
+            </div>
+
+            {/* CAMPO DE CUPOM DE DESCONTO */}
+            <div className="mt-4 pt-3 border-t">
+              <label className="text-xs font-bold text-gray-700 flex items-center gap-1.5 mb-2">
+                <i className="fa-solid fa-ticket text-emerald-600"></i> Cupom de Desconto
+              </label>
+              {!appliedCoupon ? (
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={couponInput}
+                    onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                    placeholder="Ex: PROMO10"
+                    className="flex-1 px-3 py-2 border rounded-xl text-xs uppercase font-bold focus:outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleApplyCoupon}
+                    disabled={isValidatingCoupon || !couponInput.trim()}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition disabled:opacity-50"
+                  >
+                    {isValidatingCoupon ? '...' : 'Aplicar'}
+                  </button>
+                </div>
+              ) : (
+                <div className="bg-emerald-50 border border-emerald-300 rounded-xl p-2.5 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                    <span className="font-extrabold text-xs text-emerald-900 tracking-wide">{appliedCoupon.code}</span>
+                    <span className="text-[11px] text-emerald-700">(- R$ {couponDiscount.toFixed(2).replace('.', ',')})</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRemoveCoupon}
+                    className="text-xs text-red-500 font-bold hover:underline"
+                  >
+                    Remover
+                  </button>
+                </div>
+              )}
+              {couponMsg && (
+                <p className={`text-[11px] mt-1.5 ${couponMsg.type === 'success' ? 'text-emerald-600 font-bold' : 'text-red-500'}`}>
+                  {couponMsg.text}
+                </p>
+              )}
+            </div>
+
+            {/* Resumo Financeiro */}
+            <div className="border-t pt-3 mt-4 space-y-1.5 text-xs text-gray-600">
+              <div className="flex justify-between"><span>Subtotal:</span><span>R$ {subtotal.toFixed(2).replace('.', ',')}</span></div>
+              {appliedCoupon && (
+                <div className="flex justify-between text-emerald-600 font-bold">
+                  <span>Desconto ({appliedCoupon.code}):</span>
+                  <span>- R$ {couponDiscount.toFixed(2).replace('.', ',')}</span>
+                </div>
+              )}
+              <div className="flex justify-between">
+                <span>Taxa de Entrega:</span>
+                {deliveryMode === 'PICKUP' ? (
+                  <span className="font-bold text-emerald-600">Grátis (R$ 0,00)</span>
+                ) : (
+                  <span>R$ {deliveryFee.toFixed(2).replace('.', ',')}</span>
+                )}
+              </div>
+              <div className="flex justify-between text-sm font-black text-gray-900 pt-1.5 border-t">
+                <span>Total:</span>
+                <span className="text-red-600">R$ {finalTotal.toFixed(2).replace('.', ',')}</span>
+              </div>
+            </div>
+
+            <motion.button 
+              whileTap={{ scale: 0.98 }}
+              disabled={deliveryMode === 'DELIVERY' && !isMinOrderMet}
+              onClick={handleValidateAndConfirm}
+              className={`w-full mt-5 py-4 rounded-2xl font-black text-sm shadow-xl transition flex items-center justify-center gap-2 ${
+                deliveryMode === 'DELIVERY' && !isMinOrderMet
+                  ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
+                  : 'bg-green-600 text-white hover:bg-green-700 shadow-green-600/30'
+              }`}
+            >
+              {deliveryMode === 'DELIVERY' && !isMinOrderMet ? (
+                <span>Mínimo de R$ {minOrderRequired.toFixed(2).replace('.', ',')} não atingido</span>
+              ) : paymentMethod === 'PIX' ? (
+                'Gerar PIX e Concluir Pedido'
+              ) : (
+                'Confirmar e Enviar Pedido'
+              )}
+            </motion.button>
+          </motion.div>
+        </div>
+      );
+    }
+
+    // Componente: GAVETA DO QR CODE PIX ASAAS COM SIMULADOR SANDBOX
+    function PixPaymentDrawer({ order, onClose, onPaymentApproved }) {
+      const [copied, setCopied] = useState(false);
+      const [timeLeft, setTimeLeft] = useState(15 * 60);
+      const [isSimulating, setIsSimulating] = useState(false);
+      const [paymentConfirmed, setPaymentConfirmed] = useState(false);
+
+      useEffect(() => {
+        const timer = setInterval(() => {
+          setTimeLeft(prev => (prev > 0 ? prev - 1 : 0));
+        }, 1000);
+        return () => clearInterval(timer);
+      }, []);
+
+      const formatTime = (secs) => {
+        const m = Math.floor(secs / 60);
+        const s = secs % 60;
+        return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+      };
+
+      const handleCopyPix = () => {
+        if (order.pix_payload) {
+          navigator.clipboard.writeText(order.pix_payload);
+          setCopied(true);
+          setTimeout(() => setCopied(false), 3000);
+        }
+      };
+
+      // Simulação do Webhook do Asaas (Aprovação Instantânea)
+      const handleSimulatePayment = async () => {
+        setIsSimulating(true);
+        try {
+          const res = await fetch('/api/asaas/simulate-webhook', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ orderId: order.id, paymentId: order.payment_id })
+          });
+
+          if (res.ok) {
+            setPaymentConfirmed(true);
+            onPaymentApproved();
+          }
+        } catch (e) {
+          alert('Erro ao simular webhook: ' + e.message);
+        } finally {
+          setIsSimulating(false);
+        }
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-sm">
+          <motion.div 
+            initial={{ y: '100%' }}
+            animate={{ y: 0 }}
+            exit={{ y: '100%' }}
+            transition={{ type: 'spring', damping: 28, stiffness: 300 }}
+            className="bg-white w-full max-w-md rounded-t-3xl max-h-[92vh] overflow-y-auto p-5 shadow-2xl relative text-center"
+          >
+            <div className="w-12 h-1.5 bg-gray-300 rounded-full mx-auto mb-3"></div>
+
+            <div className="flex justify-between items-center border-b pb-3 mb-3">
+              <div className="text-left">
+                <h3 className="font-extrabold text-base text-gray-900 leading-tight">Pagamento via PIX</h3>
+                <p className="text-[11px] text-gray-500">Pedido #{order.order_number} • Motor Asaas</p>
+              </div>
+              <button onClick={onClose} className="w-8 h-8 rounded-full bg-gray-100 text-gray-500 font-bold flex items-center justify-center">✕</button>
+            </div>
+
+            {paymentConfirmed ? (
+              <motion.div
+                initial={{ scale: 0.8, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                className="py-10"
+              >
+                <div className="w-20 h-20 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center text-4xl mx-auto shadow-inner mb-4">
+                  ✓
+                </div>
+                <h4 className="text-xl font-black text-gray-900">Pagamento Aprovado!</h4>
+                <p className="text-xs text-gray-500 mt-1">O restaurante já recebeu seu pedido na cozinha.</p>
+              </motion.div>
+            ) : (
+              <div>
+                {/* Valor em Destaque */}
+                <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 mb-4">
+                  <span className="text-[10px] text-emerald-800 font-bold uppercase tracking-wider block">Valor a Pagar:</span>
+                  <div className="text-2xl font-black text-emerald-700">R$ {order.total.toFixed(2).replace('.', ',')}</div>
+                  <div className="text-[11px] text-emerald-600 font-medium flex items-center justify-center gap-1.5 mt-1">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
+                    <span>Aguardando pagamento no banco ({formatTime(timeLeft)})</span>
+                  </div>
+                </div>
+
+                {/* IMAGEM DO QR CODE */}
+                <div className="w-56 h-56 mx-auto bg-white p-2 rounded-2xl border-2 border-gray-200 shadow-md flex items-center justify-center mb-4">
+                  {order.pix_qrcode_url ? (
+                    <img 
+                      src={order.pix_qrcode_url} 
+                      alt="QR Code PIX Asaas" 
+                      className="w-full h-full object-contain rounded-xl"
+                    />
+                  ) : (
+                    <div className="text-xs text-gray-400">Gerando QR Code...</div>
+                  )}
+                </div>
+
+                {/* BOTÃO COPIAR CÓDIGO PIX */}
+                <button
+                  onClick={handleCopyPix}
+                  className={`w-full py-3.5 rounded-2xl font-black text-xs transition flex items-center justify-center gap-2 shadow-lg mb-3 ${
+                    copied 
+                      ? 'bg-emerald-600 text-white shadow-emerald-200' 
+                      : 'bg-gray-900 hover:bg-gray-800 text-white'
+                  }`}
+                >
+                  <i className={`fa-solid ${copied ? 'fa-check' : 'fa-copy'}`}></i>
+                  <span>{copied ? '✓ Código Copiado! Cole no App do Banco' : 'Copiar Código PIX (Copia e Cola)'}</span>
+                </button>
+
+                {/* INSTRUÇÕES PASSO A PASSO */}
+                <div className="bg-gray-50 border border-gray-200 rounded-xl p-3 text-left text-xs text-gray-600 space-y-1 mb-4">
+                  <p className="font-bold text-gray-800 text-[11px] mb-1">Como Pagar:</p>
+                  <p>1. Abra o app do seu banco (Nubank, Inter, Itaú, Bradesco...).</p>
+                  <p>2. Selecione <strong>Área PIX &rarr; Copia e Cola</strong>.</p>
+                  <p>3. Cole o código e confirme. O restaurante recebe na mesma hora!</p>
+                </div>
+
+                {/* BOTÃO TESTE SANDBOX (SIMULAÇÃO REALISTA PARA TESTES SEM BANCO) */}
+                <div className="pt-2 border-t border-gray-200">
+                  <button
+                    disabled={isSimulating}
+                    onClick={handleSimulatePayment}
+                    className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs shadow-md transition flex items-center justify-center gap-2"
+                  >
+                    <i className="fa-solid fa-flask"></i>
+                    <span>{isSimulating ? 'Simulando Aprovação...' : '🧪 Simular Aprovação no Banco (Modo Teste)'}</span>
+                  </button>
+                  <p className="text-[10px] text-gray-400 mt-1">Dispara o Webhook do Asaas em tempo real para a cozinha.</p>
+                </div>
+              </div>
+            )}
+          </motion.div>
+        </div>
+      );
+    }
+
+    // Componente: Modal de Autenticação do Cliente via Telefone / WhatsApp com Código Fake
+    function CustomerAuthModal({ tenantSlug, customer, onLogout, onClose, onSuccess }) {
+      const [step, setStep] = useState(1); // 1 = Digitar telefone, 2 = Digitar código fake
+      const [phone, setPhone] = useState(customer?.phone || '');
+      const [name, setName] = useState(customer?.name || '');
+      const [code, setCode] = useState('');
+      const [testCodeHint, setTestCodeHint] = useState('1234');
+      const [error, setError] = useState('');
+      const [loading, setLoading] = useState(false);
+
+      // Preencher telefone de teste em 1 clique
+      const handleFillTestPhone = () => {
+        setPhone('11987654321');
+        setName('Dr. Fernando Vasconcelos');
+        setError('');
+      };
+
+      // Enviar código fake
+      const handleSendCode = async (e) => {
+        e?.preventDefault();
+        const cleanPhone = phone.replace(/\D/g, '');
+        if (!cleanPhone || cleanPhone.length < 8) {
+          setError('Digite um número de telefone celular válido.');
+          return;
+        }
+
+        setLoading(true);
+        setError('');
+        try {
+          const res = await fetch('/api/customer/send-otp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ phone: cleanPhone, name })
+          });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            setTestCodeHint(data.testCode || '1234');
+            setStep(2);
+          } else {
+            setError(data.error || 'Erro ao enviar código.');
+          }
+        } catch (err) {
+          setError('Erro de conexão com o servidor.');
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      // Verificar código fake
+      const handleVerifyCode = async (e) => {
+        e?.preventDefault();
+        const cleanPhone = phone.replace(/\D/g, '');
+        if (!code || code.trim().length !== 4) {
+          setError('Digite o código de 4 dígitos.');
+          return;
+        }
+
+        setLoading(true);
+        setError('');
+        try {
+          const res = await fetch('/api/customer/verify-otp', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ phone: cleanPhone, code: code.trim(), name })
+          });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            try {
+              localStorage.setItem('customer_auth', JSON.stringify(data.customer));
+            } catch (e) {}
+            onSuccess(data.customer);
+          } else {
+            setError(data.error || 'Código incorreto. Use 1234.');
+          }
+        } catch (err) {
+          setError('Erro de conexão ao verificar código.');
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+          <motion.div
+            initial={{ scale: 0.9, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
+            exit={{ scale: 0.9, opacity: 0 }}
+            className="bg-white rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-gray-100 text-gray-900 relative"
+          >
+            <div className="flex justify-between items-center pb-3 border-b border-gray-100 mb-4">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-full bg-red-100 text-red-600 flex items-center justify-center text-sm font-black">
+                  📱
+                </div>
+                <h3 className="font-extrabold text-base text-gray-900">
+                  {customer ? 'Sua Conta de Cliente' : step === 1 ? 'Entrar com Celular' : 'Código de Verificação'}
+                </h3>
+              </div>
+              <button onClick={onClose} className="w-7 h-7 rounded-full bg-gray-100 text-gray-400 hover:text-gray-700 flex items-center justify-center text-xs">
+                ✕
+              </button>
+            </div>
+
+            {/* SE JÁ ESTIVER LOGADO: TELA DE PERFIL */}
+            {customer ? (
+              <div className="space-y-4 text-center">
+                <div className="w-16 h-16 rounded-full bg-gradient-to-tr from-red-600 to-orange-500 text-white flex items-center justify-center text-2xl font-black mx-auto shadow-md">
+                  {customer.name ? customer.name.charAt(0).toUpperCase() : 'U'}
+                </div>
+                <div>
+                  <h4 className="font-black text-lg text-gray-900">{customer.name}</h4>
+                  <p className="text-xs text-gray-500 font-medium mt-0.5">{customer.phone}</p>
+                </div>
+                <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2 text-left">
+                  <i className="fa-solid fa-circle-check text-emerald-600 text-sm"></i>
+                  <span>Seus pedidos e endereço ficam salvos para pedir mais rápido!</span>
+                </div>
+                <div className="pt-2 flex gap-2">
+                  <button
+                    onClick={() => {
+                      onClose();
+                      window.location.reload();
+                    }}
+                    className="flex-1 py-2.5 rounded-xl bg-gray-900 text-white text-xs font-bold hover:bg-gray-800 transition"
+                  >
+                    Ver Pedidos
+                  </button>
+                  <button
+                    onClick={() => {
+                      onLogout();
+                      onClose();
+                    }}
+                    className="px-4 py-2.5 rounded-xl border border-red-200 text-red-600 text-xs font-bold hover:bg-red-50 transition"
+                  >
+                    Sair
+                  </button>
+                </div>
+              </div>
+            ) : step === 1 ? (
+              /* PASSO 1: INFORMAR TELEFONE E NOME */
+              <form onSubmit={handleSendCode} className="space-y-4">
+                <p className="text-xs text-gray-500 leading-relaxed">
+                  Acompanhe seus pedidos em tempo real estilo iFood e agilize o preenchimento na sacola.
+                </p>
+
+                {/* Botão de Preenchimento Rápido de Demonstração */}
+                <button
+                  type="button"
+                  onClick={handleFillTestPhone}
+                  className="w-full py-2 px-3 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-[11px] font-bold flex items-center justify-center gap-1.5 transition"
+                >
+                  <span>⚡ Usar Telefone de Teste (11 98765-4321)</span>
+                </button>
+
+                <div>
+                  <label className="text-[11px] font-bold text-gray-700 block mb-1">Seu Nome Completo:</label>
+                  <input
+                    type="text"
+                    required
+                    value={name}
+                    onChange={e => setName(e.target.value)}
+                    placeholder="Ex: Dr. Fernando Vasconcelos"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-xs focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-bold text-gray-700 block mb-1">WhatsApp / Celular com DDD:</label>
+                  <input
+                    type="tel"
+                    required
+                    value={phone}
+                    onChange={e => setPhone(e.target.value)}
+                    placeholder="(11) 98765-4321"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-xs font-semibold focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500"
+                  />
+                </div>
+
+                {error && (
+                  <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-600 text-xs font-medium">
+                    {error}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs shadow-md shadow-red-950/20 transition flex items-center justify-center gap-2"
+                >
+                  {loading ? 'Enviando Código...' : 'Enviar Código por SMS / WhatsApp'}
+                </button>
+              </form>
+            ) : (
+              /* PASSO 2: DIGITAR CÓDIGO FAKE (1234) */
+              <form onSubmit={handleVerifyCode} className="space-y-4">
+                <div className="text-center">
+                  <p className="text-xs text-gray-500">
+                    Enviamos um código de 4 dígitos para:
+                  </p>
+                  <strong className="text-sm text-gray-900 block mt-0.5">{phone}</strong>
+                </div>
+
+                {/* Box de Teste / Código Fake */}
+                <div className="p-3.5 bg-amber-50 rounded-2xl border border-amber-300 text-center shadow-inner">
+                  <span className="text-[10px] text-amber-800 font-extrabold uppercase tracking-wider block">
+                    🧪 Ambiente de Teste / Demonstração:
+                  </span>
+                  <div className="text-2xl font-black text-amber-900 tracking-widest my-1">
+                    {testCodeHint}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => { setCode(testCodeHint); setError(''); }}
+                    className="text-[11px] text-amber-700 font-bold underline hover:text-amber-900 transition"
+                  >
+                    Clique aqui para preencher 1234 automaticamente
+                  </button>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-bold text-gray-700 block mb-1 text-center">Código de 4 Dígitos:</label>
+                  <input
+                    type="text"
+                    maxLength={4}
+                    autoFocus
+                    required
+                    value={code}
+                    onChange={e => setCode(e.target.value.replace(/\D/g, ''))}
+                    placeholder="1234"
+                    className="w-36 mx-auto text-center tracking-[12px] font-black text-xl px-3 py-2.5 rounded-xl border border-gray-300 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 block"
+                  />
+                </div>
+
+                {error && (
+                  <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-600 text-xs font-medium text-center">
+                    {error}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs shadow-md shadow-emerald-950/20 transition flex items-center justify-center gap-2"
+                >
+                  {loading ? 'Validando...' : 'Confirmar e Entrar'}
+                </button>
+
+                <div className="text-center">
+                  <button
+                    type="button"
+                    onClick={() => { setStep(1); setError(''); }}
+                    className="text-xs text-gray-500 hover:text-gray-800 font-semibold underline"
+                  >
+                    Alterar número de telefone
+                  </button>
+                </div>
+              </form>
+            )}
+          </motion.div>
+        </div>
+      );
+    }
+
+    // Componente: Mapa ao Vivo do Trajeto do Motoboy (Estilo iFood / Uber Eats)
+    function CustomerTrackingMap({ order, store, driver }) {
+      const mapContainerRef = React.useRef(null);
+      const mapInstanceRef = React.useRef(null);
+
+      React.useEffect(() => {
+        if (!mapContainerRef.current || !window.L) return;
+
+        const storeLat = Number(store?.lat) || -23.55052;
+        const storeLng = Number(store?.lng) || -46.633308;
+
+        const orderLat = Number(order?.lat) || (storeLat - 0.0078);
+        const orderLng = Number(order?.lng) || (storeLng + 0.0021);
+
+        // Posição do motoboy: usa coordenadas reais ou interpola 65% do caminho até a casa
+        const driverLat = Number(driver?.lat) || (storeLat + (orderLat - storeLat) * 0.65);
+        const driverLng = Number(driver?.lng) || (storeLng + (orderLng - storeLng) * 0.65);
+
+        // Inicializar mapa se ainda não existir
+        if (!mapInstanceRef.current) {
+          const map = L.map(mapContainerRef.current, {
+            zoomControl: false,
+            attributionControl: false
+          }).setView([driverLat, driverLng], 14);
+
+          L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19
+          }).addTo(map);
+
+          mapInstanceRef.current = map;
+        }
+
+        const map = mapInstanceRef.current;
+
+        // Limpar marcadores e rotas anteriores
+        map.eachLayer(layer => {
+          if (layer instanceof L.Marker || layer instanceof L.Polyline) {
+            map.removeLayer(layer);
+          }
+        });
+
+        // 1. Marcador do Restaurante (🏪 Origem)
+        const storeIcon = L.divIcon({
+          className: 'store-marker-pin',
+          html: `
+            <div style="background:#dc2626; color:white; border-radius:50%; width:34px; height:34px; display:flex; align-items:center; justify-content:center; font-size:16px; box-shadow:0 3px 10px rgba(220,38,38,0.5); border:3px solid white;">
+              🏪
+            </div>
+          `,
+          iconSize: [34, 34],
+          iconAnchor: [17, 17]
+        });
+        L.marker([storeLat, storeLng], { icon: storeIcon })
+          .addTo(map)
+          .bindPopup(`<b>${store?.name || 'Pizzaria Bella Itália'}</b><br>Pedido saindo daqui`);
+
+        // 2. Marcador da Casa do Cliente (🏠 Destino)
+        const homeIcon = L.divIcon({
+          className: 'home-marker-pin',
+          html: `
+            <div style="background:#16a34a; color:white; border-radius:50%; width:34px; height:34px; display:flex; align-items:center; justify-content:center; font-size:16px; box-shadow:0 3px 10px rgba(22,163,74,0.5); border:3px solid white;">
+              🏠
+            </div>
+          `,
+          iconSize: [34, 34],
+          iconAnchor: [17, 17]
+        });
+        L.marker([orderLat, orderLng], { icon: homeIcon })
+          .addTo(map)
+          .bindPopup(`<b>Seu Endereço</b><br>${order?.customer_address || ''}`);
+
+        // 3. Marcador do Motoboy com pulso dinâmico (🛵)
+        const isTransit = order?.status === 'IN_TRANSIT';
+        const driverIcon = L.divIcon({
+          className: 'driver-live-pin',
+          html: `
+            <div style="position:relative; width:44px; height:44px; display:flex; align-items:center; justify-content:center;">
+              <div style="position:absolute; inset:0; border-radius:50%; background:rgba(37,99,235,0.4); animation:ping 1.5s cubic-bezier(0,0,0.2,1) infinite;"></div>
+              <div style="background:#2563eb; color:white; border-radius:50%; width:36px; height:36px; display:flex; align-items:center; justify-content:center; font-size:18px; box-shadow:0 4px 14px rgba(37,99,235,0.7); border:3px solid white; position:relative; z-index:2;">
+                🛵
+              </div>
+            </div>
+          `,
+          iconSize: [44, 44],
+          iconAnchor: [22, 22]
+        });
+
+        if (isTransit) {
+          L.marker([driverLat, driverLng], { icon: driverIcon, zIndexOffset: 1000 })
+            .addTo(map)
+            .bindPopup(`<b>🛵 ${driver?.name || 'Carlos Eduardo'}</b><br>Em trânsito até você!`);
+        }
+
+        // 4. Linha da Rota com pontos intermediários
+        const midPoint1 = [storeLat + (driverLat - storeLat) * 0.5 + 0.001, storeLng + (driverLng - storeLng) * 0.5 - 0.0006];
+        const midPoint2 = [driverLat + (orderLat - driverLat) * 0.5 - 0.0008, driverLng + (orderLng - driverLng) * 0.5 + 0.0007];
+
+        const routeCoords = isTransit
+          ? [
+              [storeLat, storeLng],
+              midPoint1,
+              [driverLat, driverLng],
+              midPoint2,
+              [orderLat, orderLng]
+            ]
+          : [
+              [storeLat, storeLng],
+              [orderLat, orderLng]
+            ];
+
+        // Rota pontilhada em destaque vermelho iFood
+        L.polyline(routeCoords, {
+          color: '#dc2626',
+          weight: 5,
+          opacity: 0.85,
+          dashArray: '8, 8',
+          lineCap: 'round',
+          lineJoin: 'round'
+        }).addTo(map);
+
+        // Enquadrar perfeitamente a visão do trajeto
+        const bounds = L.latLngBounds([
+          [storeLat, storeLng],
+          [orderLat, orderLng],
+          [driverLat, driverLng]
+        ]);
+        map.fitBounds(bounds, { padding: [35, 35], maxZoom: 16 });
+
+        setTimeout(() => {
+          map.invalidateSize();
+        }, 300);
+
+      }, [order, store, driver]);
+
+      return (
+        <div className="relative rounded-3xl overflow-hidden border border-gray-200 shadow-md bg-slate-100 my-2">
+          <div ref={mapContainerRef} style={{ height: '220px', width: '100%', zIndex: 10 }}></div>
+
+          {/* Card Flutuante com Status do Trajeto */}
+          <div className="absolute top-2.5 left-2.5 right-2.5 z-20 bg-white/95 backdrop-blur-md px-3 py-2 rounded-2xl shadow-lg border border-gray-100 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <div className="w-7 h-7 rounded-full bg-blue-50 text-blue-600 flex items-center justify-center text-xs font-black">
+                🛵
+              </div>
+              <div>
+                <div className="text-[11px] font-black text-gray-900 leading-tight">
+                  {order?.status === 'IN_TRANSIT' ? `${driver?.name || 'Motoboy'} a caminho` : 'Rota de Entrega do Restaurante'}
+                </div>
+                <div className="text-[10px] text-gray-500 font-semibold">
+                  {order?.status === 'IN_TRANSIT' ? 'Chegando em aprox. 8 a 12 min' : 'Distância estimada: ~2,5 km'}
+                </div>
+              </div>
+            </div>
+
+            <span className="px-2 py-0.5 rounded-full bg-blue-100 text-blue-700 text-[10px] font-black uppercase tracking-wider flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-blue-600 animate-ping"></span>
+              <span>Ao Vivo</span>
+            </span>
+          </div>
+
+          {/* Legenda inferior do mapa */}
+          <div className="absolute bottom-2 left-2.5 right-2.5 z-20 flex justify-between items-center text-[10px] text-slate-700 font-bold bg-white/90 backdrop-blur px-3 py-1.5 rounded-xl border border-gray-200 shadow-sm">
+            <span className="flex items-center gap-1">🏪 Origem</span>
+            <span className="text-gray-400">┈┈┈ 🛵 ┈┈┈</span>
+            <span className="flex items-center gap-1">🏠 Destino (Você)</span>
+          </div>
+        </div>
+      );
+    }
+
+    // Componente: Modal de Status do Pedido estilo iFood com Linha do Tempo, Estimativa e PIN
+    function OrderStatusModal({ order, store, onClose }) {
+      const [tracking, setTracking] = useState(null);
+
+      // Carregar estimativa atualizada da API e atualizar coordenadas em rota
+      useEffect(() => {
+        if (!order || !order.id) return;
+        const fetchTrack = () => {
+          fetch(`/api/${order.tenant_slug || 'bella-italia'}/orders/${order.id}/track`)
+            .then(r => r.json())
+            .then(data => {
+              if (data && !data.error) setTracking(data);
+            })
+            .catch(() => {});
+        };
+
+        fetchTrack();
+        // Polling suave a cada 5s se estiver em trânsito para atualizar GPS do motoboy
+        const interval = setInterval(() => {
+          if (order?.status === 'IN_TRANSIT') {
+            fetchTrack();
+          }
+        }, 5000);
+
+        return () => clearInterval(interval);
+      }, [order?.id, order?.status]);
+
+      const currentOrder = tracking || order;
+      const status = currentOrder.status || 'NEW';
+
+      // Cálculo de Estimativa iFood (30-45 min a partir do created_at)
+      const createdAt = new Date(currentOrder.created_at || Date.now());
+      const estMin = new Date(createdAt.getTime() + 30 * 60000);
+      const estMax = new Date(createdAt.getTime() + 45 * 60000);
+      const fmtTime = (d) => d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+      const estWindow = currentOrder.estimated_delivery_window || `${fmtTime(estMin)} - ${fmtTime(estMax)}`;
+
+      // Etapas da Barra de Progresso iFood
+      const steps = [
+        { key: 'NEW', label: 'Confirmado', icon: 'fa-check' },
+        { key: 'PREPARING', label: 'Na Cozinha', icon: 'fa-fire-burner' },
+        { key: 'IN_TRANSIT', label: 'A Caminho', icon: 'fa-motorcycle' },
+        { key: 'DELIVERED', label: 'Entregue', icon: 'fa-box-open' }
+      ];
+
+      const getStepIndex = (st) => {
+        if (st === 'NEW') return 0;
+        if (st === 'PREPARING' || st === 'READY_FOR_PICKUP') return 1;
+        if (st === 'IN_TRANSIT') return 2;
+        if (st === 'DELIVERED') return 3;
+        return 0;
+      };
+
+      const currentStepIdx = getStepIndex(status);
+
+      return (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/75 backdrop-blur-sm">
+          <motion.div 
+            initial={{ y: 50, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={{ y: 50, opacity: 0 }}
+            className="bg-slate-50 w-full max-w-md rounded-t-3xl sm:rounded-3xl max-h-[92vh] overflow-y-auto shadow-2xl border border-gray-200 text-gray-900 flex flex-col"
+          >
+            {/* TOPO COM BOTÃO VOLTAR E STATUS AO VIVO */}
+            <div className="p-4 bg-white border-b border-gray-100 flex items-center justify-between sticky top-0 z-20 shadow-sm">
+              <button 
+                onClick={onClose}
+                className="flex items-center gap-1.5 text-xs font-bold text-gray-600 hover:text-gray-900 transition"
+              >
+                <i className="fa-solid fa-arrow-left"></i>
+                <span>Voltar ao Cardápio</span>
+              </button>
+
+              <div className="flex items-center gap-2">
+                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                <span className="text-xs font-extrabold text-emerald-700 tracking-wide">AO VIVO</span>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-4">
+              
+              {/* CARD HERO iFOOD: PREVISÃO DE ENTREGA */}
+              <div className="bg-white p-5 rounded-3xl border border-gray-100 shadow-sm text-center">
+                <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-red-50 text-red-600 text-xl mb-2">
+                  <i className="fa-solid fa-clock animate-pulse"></i>
+                </div>
+                <span className="text-xs font-bold text-gray-500 uppercase tracking-wider block">Previsão de Entrega:</span>
+                <div className="text-2xl font-black text-gray-900 tracking-tight my-1">
+                  Hoje, {estWindow}
+                </div>
+                <p className="text-xs text-gray-500 font-medium">
+                  {status === 'DELIVERED' 
+                    ? '🎉 Pedido entregue! Bom apetite!' 
+                    : status === 'IN_TRANSIT'
+                    ? '🛵 O entregador está na rota do seu endereço!'
+                    : status === 'PREPARING'
+                    ? '👨‍🍳 A cozinha está finalizando seu pedido...'
+                    : '⏱️ Pedido recebido e confirmado pela cozinha.'}
+                </p>
+
+                {/* BARRA DE PROGRESSO VISUAL DE 4 ETAPAS ESTILO IFOOD */}
+                <div className="mt-6 pt-4 border-t border-gray-100">
+                  <div className="flex items-center justify-between relative">
+                    <div className="absolute top-4 left-6 right-6 h-1 bg-gray-200 -z-0">
+                      <div 
+                        className="h-full bg-emerald-500 transition-all duration-500" 
+                        style={{ width: `${(currentStepIdx / 3) * 100}%` }}
+                      ></div>
+                    </div>
+
+                    {steps.map((st, i) => {
+                      const isPastOrCurrent = i <= currentStepIdx;
+                      const isCurrent = i === currentStepIdx;
+                      return (
+                        <div key={st.key} className="flex flex-col items-center z-10">
+                          <div className={`w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold transition shadow-sm ${
+                            isCurrent
+                              ? 'bg-red-600 text-white ring-4 ring-red-100'
+                              : isPastOrCurrent
+                              ? 'bg-emerald-500 text-white'
+                              : 'bg-white border-2 border-gray-300 text-gray-400'
+                          }`}>
+                            <i className={`fa-solid ${st.icon}`}></i>
+                          </div>
+                          <span className={`text-[10px] font-bold mt-1.5 ${
+                            isCurrent ? 'text-red-600 font-black' : isPastOrCurrent ? 'text-emerald-700' : 'text-gray-400'
+                          }`}>
+                            {st.label}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* MAPA DO TRAJETO DO MOTOBOY AO VIVO (ESTILO IFOOD / UBER EATS) */}
+              {currentOrder.delivery_mode !== 'PICKUP' && (
+                <CustomerTrackingMap
+                  order={currentOrder}
+                  store={store || currentOrder.store}
+                  driver={currentOrder.driver}
+                />
+              )}
+
+              {/* CARD DESTAQUE: CÓDIGO PIN DE ENTREGA (CONFERÊNCIA OBRIGATÓRIA) */}
+              {currentOrder.delivery_mode !== 'PICKUP' && currentOrder.pin_code && (
+                <div className="bg-gradient-to-br from-amber-500/10 via-orange-500/10 to-red-500/10 p-5 rounded-3xl border-2 border-dashed border-amber-400 shadow-sm text-center">
+                  <div className="flex items-center justify-center gap-1.5 text-xs font-black text-amber-800 uppercase tracking-wider mb-1">
+                    <i className="fa-solid fa-key"></i>
+                    <span>Código de Confirmação (PIN)</span>
+                  </div>
+                  <div className="text-4xl font-black text-slate-900 tracking-[8px] my-1 font-mono">
+                    {currentOrder.pin_code}
+                  </div>
+                  <p className="text-[11px] text-amber-900/80 font-semibold max-w-xs mx-auto">
+                    Diga este código de 4 números ao entregador na entrega para liberar seu pacote com segurança.
+                  </p>
+                </div>
+              )}
+
+              {/* CARD DO ENTREGADOR (QUANDO EM TRÂNSITO) */}
+              {status === 'IN_TRANSIT' && (
+                <div className="bg-white p-4 rounded-3xl border border-gray-100 shadow-sm flex items-center justify-between">
+                  <div className="flex items-center gap-3">
+                    <div className="w-12 h-12 rounded-2xl bg-slate-900 text-white flex items-center justify-center text-xl shadow-md">
+                      🛵
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-extrabold text-blue-600 uppercase tracking-wider block">Entregador a Caminho:</span>
+                      <strong className="text-sm font-black text-gray-900">{currentOrder.driver?.name || currentOrder.driver_name || 'Carlos Eduardo'}</strong>
+                      <p className="text-[11px] text-gray-500">{currentOrder.driver?.vehicle || 'Moto Honda Fan 160'}</p>
+                    </div>
+                  </div>
+                  {currentOrder.driver?.phone && (
+                    <a
+                      href={`tel:${currentOrder.driver.phone}`}
+                      className="px-3 py-2 rounded-xl bg-gray-100 text-gray-800 font-bold text-xs hover:bg-gray-200 transition"
+                    >
+                      Ligar
+                    </a>
+                  )}
+                </div>
+              )}
+
+              {/* CARD DETALHES DO PEDIDO & ENDEREÇO */}
+              <div className="bg-white p-5 rounded-3xl border border-gray-100 shadow-sm space-y-3 text-xs">
+                <div className="flex justify-between items-center border-b border-gray-100 pb-2.5">
+                  <span className="font-extrabold text-sm text-gray-900">
+                    Pedido #{currentOrder.order_number || currentOrder.id.slice(-4)}
+                  </span>
+                  <span className={`px-2.5 py-1 rounded-full font-black text-[10px] uppercase ${
+                    status === 'DELIVERED' ? 'bg-emerald-100 text-emerald-800' :
+                    status === 'IN_TRANSIT' ? 'bg-blue-100 text-blue-800' :
+                    'bg-amber-100 text-amber-800'
+                  }`}>
+                    {currentOrder.delivery_mode === 'PICKUP' ? 'Retirada no Balcão' : 'Entrega em Casa'}
+                  </span>
+                </div>
+
+                <div className="space-y-1.5 text-gray-600">
+                  <p><strong>Cliente:</strong> {currentOrder.customer_name}</p>
+                  <p><strong>Telefone:</strong> {currentOrder.customer_phone}</p>
+                  {currentOrder.delivery_mode !== 'PICKUP' && (
+                    <p><strong>Endereço:</strong> {currentOrder.customer_address} - {currentOrder.neighborhood}</p>
+                  )}
+                  <p><strong>Pagamento:</strong> {currentOrder.payment_method} ({currentOrder.payment_status === 'PAID' ? 'Pago Online' : 'Pagar na Entrega'})</p>
+                </div>
+
+                {/* ITENS DO PEDIDO COM ADICIONAIS */}
+                <div className="pt-2 border-t border-gray-100 space-y-2">
+                  <span className="font-black text-gray-800 block text-[11px] uppercase tracking-wider">Itens:</span>
+                  {currentOrder.items && currentOrder.items.map((it, idx) => (
+                    <div key={idx} className="bg-gray-50 p-2.5 rounded-xl border border-gray-100">
+                      <div className="flex justify-between font-bold text-gray-900">
+                        <span>{it.qty}x {it.name}</span>
+                        <span>R$ {(it.price * it.qty).toFixed(2).replace('.', ',')}</span>
+                      </div>
+                      {it.selectedOptions && it.selectedOptions.length > 0 && (
+                        <div className="text-[10px] text-amber-700 mt-1 pl-2 font-medium">
+                          {it.selectedOptions.map((opt, oi) => (
+                            <div key={oi}>• {typeof opt === 'string' ? opt : `${opt.name || opt.label}${opt.price > 0 ? ` (+R$ ${opt.price.toFixed(2)})` : ''}`}</div>
+                          ))}
+                        </div>
+                      )}
+                      {it.notes && (
+                        <div className="text-[10px] text-gray-500 italic mt-0.5 pl-2">Obs: {it.notes}</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                {/* RESUMO FINANCEIRO */}
+                <div className="pt-2 border-t border-gray-100 space-y-1 text-gray-600">
+                  <div className="flex justify-between">
+                    <span>Subtotal:</span>
+                    <span>R$ {currentOrder.subtotal?.toFixed(2).replace('.', ',')}</span>
+                  </div>
+                  {currentOrder.delivery_mode !== 'PICKUP' && (
+                    <div className="flex justify-between">
+                      <span>Taxa de Entrega:</span>
+                      <span>R$ {currentOrder.delivery_fee?.toFixed(2).replace('.', ',')}</span>
+                    </div>
+                  )}
+                  {currentOrder.discount > 0 && (
+                    <div className="flex justify-between font-bold text-emerald-600">
+                      <span>Desconto ({currentOrder.coupon_code || 'Cupom'}):</span>
+                      <span>- R$ {currentOrder.discount.toFixed(2).replace('.', ',')}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between font-black text-base text-gray-900 pt-1 border-t border-gray-200">
+                    <span>Total:</span>
+                    <span>R$ {currentOrder.total?.toFixed(2).replace('.', ',')}</span>
+                  </div>
+                </div>
+
+              </div>
+
+              {/* BOTÃO SUPORTE WHATSAPP */}
+              <a
+                href={`https://wa.me/5511999999999?text=Ol%C3%A1%2C%20gostaria%20de%20informa%C3%A7%C3%B5es%20sobre%20o%20meu%20pedido%20%23${currentOrder.order_number || currentOrder.id.slice(-4)}`}
+                target="_blank"
+                rel="noreferrer"
+                className="w-full py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs shadow-md transition flex items-center justify-center gap-2"
+              >
+                <i className="fa-brands fa-whatsapp text-sm"></i>
+                <span>Falar com o Restaurante no WhatsApp</span>
+              </a>
+
+            </div>
+          </motion.div>
+        </div>
+      );
+    }
+
+
+    // Componente: Histórico de Pedidos
+    function HistoryDrawer({ tenantSlug, onClose, onSelectOrder }) {
+      const stored = JSON.parse(localStorage.getItem(`orders_${tenantSlug}`) || '[]');
+      return (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm">
+          <motion.div 
+            initial={{ y: '100%' }}
+            animate={{ y: 0 }}
+            exit={{ y: '100%' }}
+            transition={{ type: 'spring', damping: 28, stiffness: 300 }}
+            className="bg-white w-full max-w-md rounded-t-3xl max-h-[80vh] overflow-y-auto p-5 shadow-2xl relative"
+          >
+            <div className="w-12 h-1.5 bg-gray-300 rounded-full mx-auto mb-4"></div>
+            <div className="flex justify-between items-center border-b pb-3 mb-3">
+              <h3 className="font-extrabold text-base text-gray-900">Seus Pedidos Anteriores</h3>
+              <button onClick={onClose} className="w-8 h-8 rounded-full bg-gray-100 text-gray-500 font-bold flex items-center justify-center">✕</button>
+            </div>
+
+            {stored.length === 0 ? (
+              <p className="text-center text-xs text-gray-500 py-8">Nenhum pedido realizado ainda.</p>
+            ) : (
+              <div className="space-y-3">
+                {stored.map(order => (
+                  <div 
+                    key={order.id} 
+                    onClick={() => onSelectOrder(order)}
+                    className="p-3.5 rounded-2xl border border-gray-200 hover:border-red-400 cursor-pointer transition flex items-center justify-between"
+                  >
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-black text-sm text-gray-900">Pedido #{order.order_number}</span>
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                          order.status === 'DELIVERED' ? 'bg-gray-100 text-gray-600' : 
+                          order.status === 'AWAITING_PAYMENT' ? 'bg-amber-100 text-amber-700' :
+                          'bg-green-100 text-green-700'
+                        }`}>
+                          {order.status === 'DELIVERED' ? 'Entregue' : 
+                           order.status === 'AWAITING_PAYMENT' ? 'Aguardando PIX' :
+                           'Em Andamento'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-gray-500 mt-1">
+                        PIN: <strong className="text-red-600 font-black tracking-wider">{order.pin_code}</strong> • R$ {order.total?.toFixed(2).replace('.', ',')}
+                      </p>
+                    </div>
+                    <i className="fa-solid fa-chevron-right text-xs text-gray-400"></i>
+                  </div>
+                ))}
+              </div>
+            )}
+          </motion.div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+
+</body>
+</html>
