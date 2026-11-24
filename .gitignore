@@ -24,3 +24,5 @@ Thumbs.db
 # Temporários
 scratch/
 tests/
+tools/
+*.exe
