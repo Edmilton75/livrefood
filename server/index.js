@@ -2775,11 +2775,17 @@ const server = http.createServer(async (req, res) => {
           res.end(JSON.stringify({ error: 'Item do pedido com preço ou quantidade inválida.' }));
           return;
         }
-        if (item.id && catalogMap.has(item.id)) {
-          const catalogItem = catalogMap.get(item.id);
+        const prodId = item?.id || item?.productId;
+        if (catalogRows.length > 0 && (!prodId || !catalogMap.has(prodId))) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `Item "${item?.name || prodId || 'desconhecido'}" não encontrado no cardápio desta loja.` }));
+          return;
+        }
+        if (prodId && catalogMap.has(prodId)) {
+          const catalogItem = catalogMap.get(prodId);
           if (catalogItem.is_paused === 1) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: `O item "${item.name || item.id}" está temporariamente pausado.` }));
+            res.end(JSON.stringify({ error: `O item "${item.name || prodId}" está temporariamente pausado.` }));
             return;
           }
           if (unitPrice + 0.01 < Number(catalogItem.price)) {
@@ -2801,7 +2807,7 @@ const server = http.createServer(async (req, res) => {
       let deliveryFee = 0.00;
 
       if (deliveryMode === 'DELIVERY') {
-        const zone = db.prepare('SELECT * FROM delivery_zones WHERE tenant_slug = ? AND name = ? AND is_active = 1').get(slug, data.neighborhood);
+        const zone = db.prepare('SELECT * FROM delivery_zones WHERE tenant_slug = ? AND name = ? AND is_active = 1').get(slug, data.neighborhood || '');
         if (zone) {
           deliveryFee = zone.fee;
           if (subtotal < zone.min_order) {
