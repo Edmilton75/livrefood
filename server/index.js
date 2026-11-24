@@ -1939,19 +1939,40 @@ const server = http.createServer(async (req, res) => {
   // PEDIDOS & INTEGRAÇÃO PIX ASAAS
   // ==========================================
 
-  // GET /api/:slug/orders
+  // GET /api/:slug/orders (com colunas explícitas e paginação por cursor)
   if (!pathname.startsWith('/api/v1/') && (pathname.endsWith('/orders') || pathname === '/api/orders') && method === 'GET') {
     let slug = 'bella-italia';
     const match = pathname.match(/^\/api\/([a-z0-9-]+)\/orders$/);
     if (match) slug = match[1];
 
-    const orders = db.prepare('SELECT * FROM orders WHERE tenant_slug = ? ORDER BY created_at DESC').all(slug);
-    const formatted = orders.map(o => ({
+    const limitParam = parseInt(parsedUrl.searchParams.get('limit') || '100', 10);
+    const limit = Math.min(Math.max(isNaN(limitParam) ? 100 : limitParam, 1), 200);
+    const before = parsedUrl.searchParams.get('before');
+    const paginated = parsedUrl.searchParams.get('paginated') === '1';
+
+    const cols = `id, tenant_slug, order_number, customer_name, customer_phone, customer_address,
+                  neighborhood, items_json, subtotal, delivery_fee, discount, coupon_code, total,
+                  payment_method, payment_status, status, pin_code, driver_id, route_stop,
+                  lat, lng, delivery_mode, order_source, table_number, change_for, notes, order_type, created_at`;
+
+    const orders = before
+      ? db.prepare(`SELECT ${cols} FROM orders WHERE tenant_slug = ? AND created_at < ? ORDER BY created_at DESC LIMIT ?`).all(slug, before, limit + 1)
+      : db.prepare(`SELECT ${cols} FROM orders WHERE tenant_slug = ? ORDER BY created_at DESC LIMIT ?`).all(slug, limit + 1);
+
+    const hasMore = orders.length > limit;
+    const slice = hasMore ? orders.slice(0, limit) : orders;
+    const formatted = slice.map(o => ({
       ...o,
       items: JSON.parse(o.items_json || '[]')
     }));
+
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(formatted));
+    if (paginated) {
+      const nextCursor = hasMore && slice.length > 0 ? slice[slice.length - 1].created_at : null;
+      res.end(JSON.stringify({ items: formatted, nextCursor, hasMore }));
+    } else {
+      res.end(JSON.stringify(formatted));
+    }
     return;
   }
 
