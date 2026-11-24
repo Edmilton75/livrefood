@@ -461,10 +461,16 @@
       icon.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-slate-500"></i>';
 
       clearTimeout(slugCheckTimer);
+      if (window.__slugAbort) {
+        window.__slugAbort.abort();
+      }
       slugCheckTimer = setTimeout(async () => {
+        const controller = new AbortController();
+        window.__slugAbort = controller;
         try {
-          const res = await fetch(`/api/check-slug/${cleanSlug}`);
+          const res = await fetch(`/api/check-slug/${cleanSlug}`, { signal: controller.signal });
           const data = await res.json();
+          if (controller.signal.aborted) return;
           if (data.available) {
             icon.innerHTML = '<i class="fa-solid fa-circle-check text-emerald-400"></i>';
             feedback.innerHTML = `<span class="text-emerald-400 font-bold">✓ Disponível! Seu link será: seuapp.com/loja/${cleanSlug}</span>`;
@@ -475,9 +481,9 @@
             isSlugValid = false;
           }
         } catch (e) {
-          icon.innerHTML = '';
+          if (e.name !== 'AbortError') icon.innerHTML = '';
         }
-      }, 350);
+      }, 280);
     }
 
     async function handleRegister(e) {

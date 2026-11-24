@@ -457,7 +457,7 @@
             if (targetSlug && targetSlug !== tenantSlug) return;
 
             if (type === 'PRODUCT_UPDATED' || type === 'PRODUCT_PAUSED_CHANGED') {
-              loadInitialData();
+              fetch(`/api/${tenantSlug}/products`).then(r => r.ok ? r.json() : null).then(d => { if (Array.isArray(d)) setProducts(d); }).catch(() => {});
             }
 
             if (type === 'ORDER_CREATED') {
@@ -473,16 +473,16 @@
               setOrders(prev => (Array.isArray(prev) ? prev : []).map(o => o.id === data.orderId ? { ...o, status: data.status } : o));
             } else if (type === 'ROUTE_DISPATCHED') {
               showToast(`🛵 Rota despachada com ${data.driver?.name || 'motoboy'}!`, 'info');
-              loadInitialData();
+              fetch(`/api/${tenantSlug}/orders`).then(r => r.ok ? r.json() : null).then(d => { if (Array.isArray(d)) setOrders(d); }).catch(() => {});
             } else if (type === 'ORDER_DELIVERED') {
               setOrders(prev => (Array.isArray(prev) ? prev : []).map(o => o.id === data.orderId ? { ...o, status: 'DELIVERED' } : o));
               showToast(`✅ Pedido entregue! Código PIN confirmado.`, 'success');
-              loadInitialData();
+              fetch(`/api/${tenantSlug}/settlement`).then(r => r.ok ? r.json() : null).then(d => { if (Array.isArray(d)) setSettlementReport(d); }).catch(() => {});
             } else if (type === 'WHATSAPP_SENT') {
               setWhatsappLogs(prev => [data, ...(Array.isArray(prev) ? prev : [])]);
               showToast(`📲 WhatsApp enviado para ${data.recipientPhone}`, 'info');
             } else if (type === 'DRIVERS_UPDATED') {
-              loadInitialData();
+              fetch(`/api/${tenantSlug}/drivers`).then(r => r.ok ? r.json() : null).then(d => { if (Array.isArray(d)) setDrivers(d); }).catch(() => {});
             } else if (type === 'ZONE_UPDATED' || type === 'ZONE_DELETED') {
               loadInitialData();
             } else if (type === 'DRIVER_LOCATION_UPDATED') {
@@ -529,21 +529,31 @@
         }
       };
 
-      // Ações dos Pedidos (Avançar Status)
+      // Ações dos Pedidos (Optimistic UI com rollback em caso de erro)
       const updateOrderStatus = async (orderId, newStatus) => {
+        let prevStatus = null;
+        setOrders(prev => prev.map(o => {
+          if (o.id === orderId) {
+            prevStatus = o.status;
+            return { ...o, status: newStatus };
+          }
+          return o;
+        }));
+        if (newStatus === 'PREPARING') showToast("🍳 Pedido enviado para a Cozinha!", "info");
+        if (newStatus === 'READY_FOR_PICKUP') showToast("📦 Pedido pronto para Despacho!", "success");
+
         try {
           const res = await fetch(`/api/orders/${orderId}/status`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ status: newStatus })
           });
-          if (res.ok) {
-            setOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: newStatus } : o));
-            if (newStatus === 'PREPARING') showToast("🍳 Pedido enviado para a Cozinha!", "info");
-            if (newStatus === 'READY_FOR_PICKUP') showToast("📦 Pedido pronto para Despacho!", "success");
-          }
+          if (!res.ok) throw new Error('Falha no servidor');
         } catch (err) {
-          showToast("Erro ao atualizar pedido", "error");
+          if (prevStatus !== null) {
+            setOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: prevStatus } : o));
+          }
+          showToast("Erro ao atualizar pedido. Status revertido.", "error");
         }
       };
 
