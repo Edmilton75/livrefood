@@ -2804,7 +2804,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const data = await parseJsonBody(req);
       const pin = String(data.pin || '').trim();
-      const driverId = String(data.driverId || '').trim();
+      const driverId = String(data.driverId || data.driver_id || '').trim();
       const rawPhone = String(data.phone || '').replace(/\D/g, '');
 
       if (!pin || (!driverId && !rawPhone)) {
@@ -3097,8 +3097,8 @@ const server = http.createServer(async (req, res) => {
       const activeOrders = isDriver
         ? db.prepare(`
             SELECT id, tenant_slug, order_number, customer_name, customer_address, neighborhood,
-                   total, payment_method, payment_status, status, driver_id, route_stop,
-                   delivery_mode, lat, lng, created_at
+                   total, payment_method, payment_status, change_for, notes, status, driver_id,
+                   route_stop, delivery_mode, lat, lng, created_at
             FROM orders
             WHERE tenant_slug = ? AND driver_id = ? AND status IN ('IN_TRANSIT', 'READY_FOR_PICKUP')
             ORDER BY route_stop ASC, created_at DESC
@@ -3106,8 +3106,8 @@ const server = http.createServer(async (req, res) => {
           `).all(slug, sess.subject)
         : db.prepare(`
             SELECT id, tenant_slug, order_number, customer_name, customer_address, neighborhood,
-                   total, payment_method, payment_status, status, driver_id, route_stop,
-                   delivery_mode, lat, lng, created_at
+                   total, payment_method, payment_status, change_for, notes, status, driver_id,
+                   route_stop, delivery_mode, lat, lng, created_at
             FROM orders
             WHERE tenant_slug = ? AND status IN ('IN_TRANSIT', 'READY_FOR_PICKUP')
             ORDER BY route_stop ASC, created_at DESC
@@ -3117,14 +3117,14 @@ const server = http.createServer(async (req, res) => {
         ? db.prepare(`
             SELECT id, tenant_slug, order_number, status, driver_id, created_at
             FROM orders
-            WHERE tenant_slug = ? AND driver_id = ? AND status = 'DELIVERED' AND date(created_at) = date('now')
+            WHERE tenant_slug = ? AND driver_id = ? AND status = 'DELIVERED' AND date(created_at, '-3 hours') = date('now', '-3 hours')
             ORDER BY created_at DESC
             LIMIT 200
           `).all(slug, sess.subject)
         : db.prepare(`
             SELECT id, tenant_slug, order_number, status, driver_id, created_at
             FROM orders
-            WHERE tenant_slug = ? AND status = 'DELIVERED' AND date(created_at) = date('now')
+            WHERE tenant_slug = ? AND status = 'DELIVERED' AND date(created_at, '-3 hours') = date('now', '-3 hours')
             ORDER BY created_at DESC
             LIMIT 200
           `).all(slug);
@@ -3405,6 +3405,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       const total = Math.max(0, parseFloat((subtotal - discount + deliveryFee).toFixed(2)));
+      const parsedChangeFor = parseFloat(data.change_for);
+      const changeFor = (Number.isFinite(parsedChangeFor) && parsedChangeFor > 0) ? parsedChangeFor : 0;
+      const orderNotes = String(data.notes || '').trim().slice(0, 500);
 
       // Geração do Pagamento Asaas PIX
       let paymentId = null;
@@ -3440,8 +3443,9 @@ const server = http.createServer(async (req, res) => {
             id, tenant_slug, order_number, customer_name, customer_phone, customer_address, 
             neighborhood, items_json, subtotal, delivery_fee, total, 
             payment_method, payment_status, status, pin_code, lat, lng,
-            payment_id, pix_payload, pix_qrcode_url, delivery_mode, discount, coupon_code
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            payment_id, pix_payload, pix_qrcode_url, delivery_mode, discount, coupon_code,
+            change_for, notes
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           orderId,
           slug,
@@ -3465,7 +3469,9 @@ const server = http.createServer(async (req, res) => {
           pixQrCodeUrl,
           deliveryMode,
           discount,
-          couponCode
+          couponCode,
+          changeFor,
+          orderNotes
         );
         db.exec('COMMIT');
       } catch (txErr) {
@@ -3490,6 +3496,8 @@ const server = http.createServer(async (req, res) => {
         delivery_mode: deliveryMode,
         payment_method: data.payment_method || 'PIX',
         payment_status: paymentStatus,
+        change_for: changeFor,
+        notes: orderNotes,
         status: initialStatus,
         pin_code: pinCode,
         lat: orderLat,

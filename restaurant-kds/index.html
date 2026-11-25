@@ -744,6 +744,7 @@
           showToast("Se informar PIN, ele deve ter 4 dígitos numéricos.", "error");
           return;
         }
+        const finalPin = cleanPin || '1234';
 
         try {
           const res = await fetch(`/api/${tenantSlug}/drivers`, {
@@ -754,12 +755,12 @@
               phone: newDriverPhone.trim(),
               vehicle: newDriverVehicle.trim(),
               fee_per_delivery: parseFloat(newDriverFee) || 6.00,
-              ...(cleanPin ? { pin: cleanPin } : {})
+              pin: finalPin
             })
           });
 
           if (res.ok) {
-            showToast("🛵 Motoboy cadastrado com sucesso!", "success");
+            showToast(`🛵 ${newDriverName.trim()} cadastrado! PIN do app: ${finalPin} (link em /loja/${tenantSlug}/driver)`, "success");
             setNewDriverName('');
             setNewDriverPhone('');
             setNewDriverPin('');
@@ -771,6 +772,34 @@
           }
         } catch (err) {
           showToast("Erro ao cadastrar motoboy", "error");
+        }
+      };
+
+      // Redefinir PIN de acesso do Motoboy
+      const handleResetDriverPin = async (driverId, newPin, driverName) => {
+        const cleanPin = String(newPin || '').replace(/\D/g, '').slice(0, 4);
+        if (cleanPin.length !== 4) {
+          showToast("O PIN deve ter exatamente 4 dígitos numéricos.", "error");
+          return false;
+        }
+        try {
+          const res = await fetch(`/api/drivers/${driverId}/status`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: cleanPin })
+          });
+          if (res.ok) {
+            showToast(`🔑 PIN de ${driverName} atualizado para ${cleanPin}!`, "success");
+            loadInitialData();
+            return true;
+          } else {
+            const err = await res.json().catch(() => ({}));
+            showToast(err.error || "Erro ao atualizar PIN do motoboy", "error");
+            return false;
+          }
+        } catch (err) {
+          showToast("Erro ao atualizar PIN do motoboy", "error");
+          return false;
         }
       };
 
@@ -1349,7 +1378,11 @@
                 <DriversView
                   key="drivers"
                   drivers={drivers}
+                  tenantSlug={tenantSlug}
+                  storeName={store?.name}
+                  showToast={showToast}
                   onOpenModal={() => setIsDriverModalOpen(true)}
+                  onResetDriverPin={handleResetDriverPin}
                   onDeleteDriver={handleDeleteDriver}
                 />
               )}
@@ -2531,8 +2564,35 @@
     // ========================================================
     // 3. COMPONENTE: GESTÃO DE MOTOBOYS (FROTA PRÓPRIA)
     // ========================================================
-    function DriversView({ drivers = [], onOpenModal, onDeleteDriver }) {
+    function DriversView({ drivers = [], tenantSlug, storeName, showToast, onOpenModal, onResetDriverPin, onDeleteDriver }) {
       const driverList = Array.isArray(drivers) ? drivers : [];
+      const [resettingDriverId, setResettingDriverId] = useState(null);
+      const [resetPinValue, setResetPinValue] = useState('');
+      const [isSavingPin, setIsSavingPin] = useState(false);
+
+      const driverAppUrl = `${window.location.origin}/loja/${tenantSlug || 'bella-italia'}/driver`;
+
+      const handleCopyDriverUrl = async () => {
+        try {
+          await navigator.clipboard.writeText(driverAppUrl);
+          if (showToast) showToast('🔗 Link do App do Motoboy copiado!', 'success');
+        } catch (e) {
+          if (showToast) showToast(`Link: ${driverAppUrl}`, 'info');
+        }
+      };
+
+      const submitPinReset = async (e, driver) => {
+        e.preventDefault();
+        if (!onResetDriverPin) return;
+        setIsSavingPin(true);
+        const ok = await onResetDriverPin(driver.id, resetPinValue, driver.name);
+        setIsSavingPin(false);
+        if (ok) {
+          setResettingDriverId(null);
+          setResetPinValue('');
+        }
+      };
+
       return (
         <motion.div
           initial={{ opacity: 0 }}
@@ -2541,10 +2601,10 @@
           className="max-w-5xl mx-auto space-y-6"
         >
           {/* Header da Aba */}
-          <div className="flex items-center justify-between pb-4 border-b border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-800">
             <div>
               <h2 className="font-extrabold text-lg text-white">Nossa Frota de Motoboys</h2>
-              <p className="text-xs text-slate-400">Cadastre e gerencie os entregadores fixos e diaristas da loja</p>
+              <p className="text-xs text-slate-400">Cadastre os entregadores, envie o link do App e gerencie o PIN de acesso</p>
             </div>
             <button
               onClick={onOpenModal}
@@ -2555,72 +2615,166 @@
             </button>
           </div>
 
-          {/* Cards dos Motoboys */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {driverList.map(driver => (
-              <motion.div
-                key={driver.id}
-                layout
-                className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-md flex flex-col justify-between"
+          {/* Banner Link do App do Entregador */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-xs font-extrabold text-white">
+                <i className="fa-solid fa-mobile-screen-button text-orange-400"></i>
+                <span>Link de Acesso do App do Motoboy (instale no celular dele)</span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1 truncate font-mono">
+                {driverAppUrl}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleCopyDriverUrl}
+                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold border border-slate-700 transition flex items-center gap-1.5"
               >
-                <div>
-                  <div className="flex items-center justify-between mb-3">
-                    <div className="flex items-center gap-3">
-                      <div className="w-12 h-12 rounded-2xl bg-slate-950 border border-slate-800 flex items-center justify-center text-2xl">
-                        🛵
-                      </div>
-                      <div>
-                        <h4 className="font-extrabold text-sm text-white">{driver.name}</h4>
-                        <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold mt-1 ${
-                          driver.status === 'AVAILABLE'
-                            ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                            : 'bg-purple-500/20 text-purple-400 border border-purple-500/30'
-                        }`}>
-                          {driver.status === 'AVAILABLE' ? 'Disponível no Pátio' : 'Em Rota de Entrega'}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="space-y-2 text-xs text-slate-400 bg-slate-950/60 p-3 rounded-xl border border-slate-800/80 mb-4">
-                    <div className="flex justify-between">
-                      <span className="font-semibold text-slate-500">Veículo:</span>
-                      <span className="text-slate-300 font-bold">{driver.vehicle}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="font-semibold text-slate-500">Taxa por Entrega:</span>
-                      <span className="text-emerald-400 font-extrabold">R$ {(driver.fee_per_delivery || 6).toFixed(2)}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="font-semibold text-slate-500">WhatsApp:</span>
-                      <span className="text-slate-300 font-bold">{driver.phone || 'Não informado'}</span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 pt-2 border-t border-slate-800">
-                  {driver.phone && (
-                    <a
-                      href={`https://wa.me/55${driver.phone.replace(/\D/g, '')}`}
-                      target="_blank"
-                      className="flex-1 py-2 rounded-xl bg-emerald-600/20 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-600/30 text-xs font-bold text-center transition flex items-center justify-center gap-1.5"
-                    >
-                      <i className="fa-brands fa-whatsapp text-sm"></i>
-                      <span>WhatsApp</span>
-                    </a>
-                  )}
-
-                  <button
-                    onClick={() => onDeleteDriver(driver.id, driver.name)}
-                    className="p-2 rounded-xl bg-rose-600/20 text-rose-400 border border-rose-500/30 hover:bg-rose-600/30 transition text-xs font-bold"
-                    title="Remover motoboy"
-                  >
-                    <i className="fa-solid fa-trash"></i>
-                  </button>
-                </div>
-              </motion.div>
-            ))}
+                <i className="fa-regular fa-copy"></i>
+                <span>Copiar Link</span>
+              </button>
+              <a
+                href={driverAppUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3.5 py-2 rounded-xl bg-orange-600/20 hover:bg-orange-600/30 text-orange-300 border border-orange-500/30 text-xs font-bold transition flex items-center gap-1.5"
+              >
+                <i className="fa-solid fa-arrow-up-right-from-square"></i>
+                <span>Abrir App</span>
+              </a>
+            </div>
           </div>
+
+          {driverList.length === 0 ? (
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-10 text-center space-y-3">
+              <div className="text-4xl">🛵</div>
+              <h3 className="font-extrabold text-sm text-white">Nenhum motoboy cadastrado ainda</h3>
+              <p className="text-xs text-slate-400 max-w-md mx-auto">
+                Clique em <strong>Adicionar Motoboy</strong> para criar o acesso com PIN de 4 dígitos e enviar o link do aplicativo pelo WhatsApp.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {driverList.map(driver => {
+                const statusBadge = driver.status === 'AVAILABLE'
+                  ? { cls: 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30', label: 'Disponível no Pátio' }
+                  : driver.status === 'OFFLINE'
+                    ? { cls: 'bg-slate-800 text-slate-400 border border-slate-700', label: 'Em Pausa / Offline' }
+                    : { cls: 'bg-purple-500/20 text-purple-400 border border-purple-500/30', label: 'Em Rota de Entrega' };
+                const cleanPhone = String(driver.phone || '').replace(/\D/g, '');
+                const inviteText = `Olá ${driver.name}! Você foi cadastrado na equipe de entregas da *${storeName || 'nossa loja'}*.\n\nAcesse o App do Entregador no celular:\n${driverAppUrl}\n\nEscolha seu nome (ou digite seu WhatsApp) e entre com seu PIN de 4 dígitos (padrão 1234 caso não tenha sido alterado).`;
+
+                return (
+                <motion.div
+                  key={driver.id}
+                  layout
+                  className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-md flex flex-col justify-between"
+                >
+                  <div>
+                    <div className="flex items-center justify-between mb-3">
+                      <div className="flex items-center gap-3">
+                        <div className="w-12 h-12 rounded-2xl bg-slate-950 border border-slate-800 flex items-center justify-center text-2xl">
+                          🛵
+                        </div>
+                        <div>
+                          <h4 className="font-extrabold text-sm text-white">{driver.name}</h4>
+                          <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold mt-1 ${statusBadge.cls}`}>
+                            {statusBadge.label}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2 text-xs text-slate-400 bg-slate-950/60 p-3 rounded-xl border border-slate-800/80 mb-4">
+                      <div className="flex justify-between">
+                        <span className="font-semibold text-slate-500">Veículo:</span>
+                        <span className="text-slate-300 font-bold">{driver.vehicle}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="font-semibold text-slate-500">Taxa por Entrega:</span>
+                        <span className="text-emerald-400 font-extrabold">R$ {(driver.fee_per_delivery || 6).toFixed(2)}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="font-semibold text-slate-500">WhatsApp:</span>
+                        <span className="text-slate-300 font-bold">{driver.phone || 'Não informado'}</span>
+                      </div>
+                    </div>
+
+                    {resettingDriverId === driver.id && (
+                      <form onSubmit={(e) => submitPinReset(e, driver)} className="mb-3 p-3 rounded-xl bg-slate-950 border border-amber-500/30 space-y-2">
+                        <label className="block text-[11px] font-bold text-amber-300">Novo PIN (4 dígitos)</label>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={4}
+                            required
+                            placeholder="Ex: 4321"
+                            value={resetPinValue}
+                            onChange={e => setResetPinValue(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                            className="flex-1 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono tracking-widest text-white focus:outline-none focus:border-amber-500"
+                          />
+                          <button
+                            type="submit"
+                            disabled={isSavingPin}
+                            className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] transition disabled:opacity-50"
+                          >
+                            Salvar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => { setResettingDriverId(null); setResetPinValue(''); }}
+                            className="px-2 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-[11px] font-bold"
+                          >
+                            X
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-2 border-t border-slate-800">
+                    {cleanPhone && (
+                      <a
+                        href={`https://wa.me/55${cleanPhone}?text=${encodeURIComponent(inviteText)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex-1 py-2 rounded-xl bg-emerald-600/20 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-600/30 text-xs font-bold text-center transition flex items-center justify-center gap-1.5"
+                        title="Enviar link do App do Motoboy no WhatsApp"
+                      >
+                        <i className="fa-brands fa-whatsapp text-sm"></i>
+                        <span>Enviar Acesso</span>
+                      </a>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResettingDriverId(prev => prev === driver.id ? null : driver.id);
+                        setResetPinValue('');
+                      }}
+                      className="px-2.5 py-2 rounded-xl bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 transition text-xs font-bold flex items-center gap-1"
+                      title="Redefinir PIN do App"
+                    >
+                      <i className="fa-solid fa-key"></i>
+                      <span>PIN</span>
+                    </button>
+
+                    <button
+                      onClick={() => onDeleteDriver(driver.id, driver.name)}
+                      className="p-2 rounded-xl bg-rose-600/20 text-rose-400 border border-rose-500/30 hover:bg-rose-600/30 transition text-xs font-bold"
+                      title="Remover motoboy"
+                    >
+                      <i className="fa-solid fa-trash"></i>
+                    </button>
+                  </div>
+                </motion.div>
+                );
+              })}
+            </div>
+          )}
         </motion.div>
       );
     }

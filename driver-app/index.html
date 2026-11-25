@@ -50,11 +50,18 @@
       AnimatePresence: ({ children }) => children
     };
 
-    function getTenantSlug() {
+    function getExplicitTenantSlug() {
       const parts = window.location.pathname.split('/').filter(Boolean);
       if (parts[0] === 'loja' && parts[1]) return parts[1];
       const params = new URLSearchParams(window.location.search);
-      return params.get('tenant') || 'bella-italia';
+      return params.get('tenant') || '';
+    }
+
+    function normalizeStoreSlug(raw) {
+      const text = String(raw || '').trim().toLowerCase();
+      const match = text.match(/\/loja\/([a-z0-9-]+)/);
+      if (match) return match[1];
+      return text.replace(/[^a-z0-9-]/g, '');
     }
 
     function connectSharedSSE(onMessage) {
@@ -87,17 +94,30 @@
     }
 
     function App() {
-      const tenantSlug = getTenantSlug();
+      const explicitSlug = getExplicitTenantSlug();
+      const [tenantSlug, setTenantSlug] = useState(() => {
+        if (explicitSlug) {
+          try { localStorage.setItem('driver_last_tenant_slug', explicitSlug); } catch (e) {}
+          return explicitSlug;
+        }
+        try { return localStorage.getItem('driver_last_tenant_slug') || 'bella-italia'; } catch (e) { return 'bella-italia'; }
+      });
+      const [isSwitchingStore, setIsSwitchingStore] = useState(false);
+      const [storeSlugInput, setStoreSlugInput] = useState(tenantSlug);
+      const [storeLoadError, setStoreLoadError] = useState('');
+
       const authStorageKey = `driver_auth_${tenantSlug}`;
       const [auth, setAuth] = useState(() => {
         try {
-          const parsed = JSON.parse(localStorage.getItem(authStorageKey) || 'null');
+          const parsed = JSON.parse(localStorage.getItem(`driver_auth_${explicitSlug || (localStorage.getItem('driver_last_tenant_slug') || 'bella-italia')}`) || 'null');
           return parsed && parsed.token && parsed.driver ? parsed : null;
         } catch (e) { return null; }
       });
       const [store, setStore] = useState(null);
       const [drivers, setDrivers] = useState([]);
+      const [loginMode, setLoginMode] = useState('name'); // 'name' | 'phone'
       const [loginDriverId, setLoginDriverId] = useState('');
+      const [loginPhone, setLoginPhone] = useState('');
       const [loginPin, setLoginPin] = useState('');
       const [loginError, setLoginError] = useState('');
       const [isLoggingIn, setIsLoggingIn] = useState(false);
@@ -130,6 +150,29 @@
         setOrders([]);
         setPinModalOrder(null);
         if (reason) showToast(reason, 'warning');
+      };
+
+      const handleSelectStore = (e) => {
+        e.preventDefault();
+        const cleaned = normalizeStoreSlug(storeSlugInput);
+        if (!cleaned || cleaned.length < 3) {
+          setStoreLoadError('Informe o código (slug) ou link válido do restaurante.');
+          return;
+        }
+        setStoreLoadError('');
+        setLoginError('');
+        setLoginDriverId('');
+        setDrivers([]);
+        setStore(null);
+        try {
+          localStorage.setItem('driver_last_tenant_slug', cleaned);
+          const nextAuth = JSON.parse(localStorage.getItem(`driver_auth_${cleaned}`) || 'null');
+          setAuth(nextAuth && nextAuth.token && nextAuth.driver ? nextAuth : null);
+        } catch (err) {
+          setAuth(null);
+        }
+        setTenantSlug(cleaned);
+        setIsSwitchingStore(false);
       };
 
       const currentDriver = useMemo(() => {
@@ -195,14 +238,22 @@
 
           if (storeRes.ok) {
             const sData = await storeRes.json();
-            if (sData && !sData.error) setStore(sData);
+            if (sData && !sData.error) {
+              setStore(sData);
+              setStoreLoadError('');
+            }
+          } else if (storeRes.status === 404) {
+            setStore(null);
+            setStoreLoadError(`Restaurante "${tenantSlug}" não encontrado.`);
           }
           if (driversRes.ok) {
             const drvs = await driversRes.json();
             const valid = Array.isArray(drvs) ? drvs : [];
             setDrivers(valid);
-            if (valid.length > 0 && !loginDriverId) {
-              setLoginDriverId(valid[0].id);
+            if (valid.length > 0) {
+              setLoginDriverId(prev => (prev && valid.some(d => d.id === prev)) ? prev : valid[0].id);
+            } else {
+              setLoginDriverId('');
             }
           }
           if (ordersRes) {
@@ -227,6 +278,10 @@
           try {
             const { type, targetSlug } = payload;
             if (targetSlug && targetSlug !== tenantSlug) return;
+            if (type === 'DRIVERS_UPDATED') {
+              loadData();
+              return;
+            }
             if (!auth?.token) return;
             if (type === 'ROUTE_DISPATCHED') {
               loadData();
@@ -234,7 +289,7 @@
               if (navigator.vibrate) {
                 navigator.vibrate([300, 150, 300, 150, 500]);
               }
-            } else if (type === 'ORDER_DELIVERED') {
+            } else if (type === 'ORDER_DELIVERED' || type === 'ORDER_STATUS_CHANGED') {
               loadData();
             }
           } catch (e) {}
@@ -244,21 +299,29 @@
 
       const handleDriverLogin = async (e) => {
         e.preventDefault();
-        if (!loginDriverId) {
+        const cleanPhone = loginPhone.replace(/\D/g, '');
+        if (loginMode === 'name' && !loginDriverId) {
           setLoginError('Selecione seu perfil na lista.');
           return;
         }
-        if (!loginPin || loginPin.trim().length !== 4) {
+        if (loginMode === 'phone' && cleanPhone.length < 8) {
+          setLoginError('Digite seu WhatsApp cadastrado com DDD.');
+          return;
+        }
+        if (!loginPin || loginPin.trim().length < 4) {
           setLoginError('Digite seu PIN de 4 dígitos.');
           return;
         }
         setIsLoggingIn(true);
         setLoginError('');
         try {
+          const payload = loginMode === 'phone'
+            ? { phone: cleanPhone, pin: loginPin.trim() }
+            : { driverId: loginDriverId, pin: loginPin.trim() };
           const res = await fetch(`/api/${tenantSlug}/drivers/login`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ driver_id: loginDriverId, pin: loginPin.trim() })
+            body: JSON.stringify(payload)
           });
           const data = await res.json();
           if (res.ok && data.success && data.token) {
@@ -440,36 +503,116 @@
         return (
           <div className="flex flex-col min-h-screen max-w-md mx-auto w-full shadow-2xl bg-slate-950 border-x border-slate-900 p-6 justify-center">
             <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl">
-              <div className="text-center mb-6">
+              <div className="text-center mb-5">
                 <div className="w-16 h-16 rounded-3xl bg-gradient-to-tr from-red-600 to-orange-500 text-white flex items-center justify-center text-3xl mx-auto shadow-lg shadow-red-950/50 mb-3">
                   🛵
                 </div>
                 <h1 className="text-xl font-black text-white tracking-tight">App do Entregador</h1>
-                <p className="text-xs text-slate-400 mt-1">{store?.name || 'Carregando restaurante...'}</p>
+                <p className="text-xs text-slate-400 mt-1">
+                  {store?.name || (storeLoadError ? 'Restaurante não encontrado' : 'Carregando restaurante...')}
+                </p>
+                {!explicitSlug && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStoreSlugInput(tenantSlug);
+                      setIsSwitchingStore(v => !v);
+                    }}
+                    className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-950 border border-slate-800 hover:border-slate-700 text-[11px] font-bold text-slate-300 transition"
+                  >
+                    <i className="fa-solid fa-store text-orange-400"></i>
+                    <span>{isSwitchingStore ? 'Fechar troca de loja' : `Loja: ${tenantSlug} (Trocar)`}</span>
+                  </button>
+                )}
               </div>
 
-              {drivers.length === 0 ? (
+              {isSwitchingStore && (
+                <form onSubmit={handleSelectStore} className="mb-5 p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2.5">
+                  <label htmlFor="storeSlugInput" className="block text-[11px] font-bold text-slate-300">
+                    Código ou link da loja (enviado pelo gerente)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="storeSlugInput"
+                      type="text"
+                      value={storeSlugInput}
+                      onChange={e => setStoreSlugInput(e.target.value)}
+                      placeholder="Ex: bella-italia"
+                      className="flex-1 bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs font-bold text-white focus:outline-none focus:border-red-500"
+                    />
+                    <button
+                      type="submit"
+                      className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-black transition"
+                    >
+                      Abrir
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {storeLoadError ? (
+                <div className="p-4 rounded-2xl bg-rose-950/30 border border-rose-900/50 text-center text-xs text-rose-300 space-y-2">
+                  <p className="font-bold">{storeLoadError}</p>
+                  <p className="text-slate-400">Peça o link direto do restaurante no KDS (aba Motoboys) ou clique acima em Trocar.</p>
+                </div>
+              ) : drivers.length === 0 && loginMode === 'name' ? (
                 <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 text-center text-xs text-slate-400 space-y-2">
                   <p className="font-bold text-slate-200">Nenhum entregador cadastrado nesta loja.</p>
                   <p>Peça ao gerente para cadastrar seu perfil na aba Motoboys do KDS.</p>
                 </div>
               ) : (
                 <form onSubmit={handleDriverLogin} className="space-y-4">
-                  <div>
-                    <label htmlFor="driverSelect" className="block text-xs font-bold text-slate-300 mb-1.5">Seu Nome</label>
-                    <select
-                      id="driverSelect"
-                      value={loginDriverId}
-                      onChange={e => setLoginDriverId(e.target.value)}
-                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-3 text-sm font-bold text-white focus:outline-none focus:border-red-500"
+                  <div className="grid grid-cols-2 gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => { setLoginMode('name'); setLoginError(''); }}
+                      className={`py-2 rounded-lg text-xs font-bold transition ${
+                        loginMode === 'name' ? 'bg-slate-800 text-white shadow' : 'text-slate-400 hover:text-slate-200'
+                      }`}
                     >
-                      {drivers.map(d => (
-                        <option key={d.id} value={d.id}>
-                          {d.name} ({d.vehicle || 'Moto'})
-                        </option>
-                      ))}
-                    </select>
+                      Selecionar Nome
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setLoginMode('phone'); setLoginError(''); }}
+                      className={`py-2 rounded-lg text-xs font-bold transition ${
+                        loginMode === 'phone' ? 'bg-slate-800 text-white shadow' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Usar WhatsApp
+                    </button>
                   </div>
+
+                  {loginMode === 'name' ? (
+                    <div>
+                      <label htmlFor="driverSelect" className="block text-xs font-bold text-slate-300 mb-1.5">Seu Nome</label>
+                      <select
+                        id="driverSelect"
+                        value={loginDriverId}
+                        onChange={e => setLoginDriverId(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-3 text-sm font-bold text-white focus:outline-none focus:border-red-500"
+                      >
+                        {drivers.map(d => (
+                          <option key={d.id} value={d.id}>
+                            {d.name} ({d.vehicle || 'Moto'})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : (
+                    <div>
+                      <label htmlFor="driverPhoneInput" className="block text-xs font-bold text-slate-300 mb-1.5">WhatsApp cadastrado</label>
+                      <input
+                        id="driverPhoneInput"
+                        type="tel"
+                        inputMode="tel"
+                        value={loginPhone}
+                        onChange={e => setLoginPhone(e.target.value)}
+                        placeholder="(11) 99999-8888"
+                        className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-3 text-sm font-bold text-white placeholder-slate-600 focus:outline-none focus:border-red-500"
+                      />
+                    </div>
+                  )}
 
                   <div>
                     <label htmlFor="driverPinInput" className="block text-xs font-bold text-slate-300 mb-1.5">PIN de Acesso (4 dígitos)</label>
@@ -636,7 +779,12 @@
 
                 {/* LISTA DAS PARADAS */}
                 <div className="space-y-4">
-                  {activeRouteOrders.map((order, idx) => (
+                  {activeRouteOrders.map((order, idx) => {
+                    const navDest = order.customer_address
+                      ? `${order.customer_address}${order.neighborhood ? ', ' + order.neighborhood : ''}`
+                      : (order.lat && order.lng ? `${order.lat},${order.lng}` : '');
+                    const changeForNum = Number(order.change_for || 0);
+                    return (
                     <motion.div
                       key={order.id}
                       layout
@@ -669,9 +817,16 @@
                           </p>
                         </div>
 
-                        <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800 text-xs text-slate-300">
-                          <span className="text-slate-500 block text-[10px] uppercase font-bold mb-0.5">Forma de Pagamento</span>
-                          <div className="flex items-center justify-between">
+                        {order.notes && (
+                          <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5 text-xs text-amber-200 flex items-start gap-2">
+                            <i className="fa-solid fa-circle-info text-amber-400 mt-0.5 shrink-0"></i>
+                            <span><strong>Obs:</strong> {order.notes}</span>
+                          </div>
+                        )}
+
+                        <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-800 text-xs text-slate-300 space-y-1.5">
+                          <span className="text-slate-500 block text-[10px] uppercase font-bold">Forma de Pagamento</span>
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
                             <strong>{order.payment_method}</strong>
                             <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                               order.payment_status === 'PAID' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-amber-500/20 text-amber-400'
@@ -679,14 +834,21 @@
                               {order.payment_status === 'PAID' ? 'JÁ PAGO (SÓ ENTREGAR)' : `COBRAR R$ ${order.total?.toFixed(2)}`}
                             </span>
                           </div>
+                          {changeForNum > 0 && order.payment_status !== 'PAID' && (
+                            <div className="text-[11px] font-bold text-amber-300 pt-1 border-t border-slate-800/80 flex items-center justify-between">
+                              <span>Levar troco para:</span>
+                              <span>R$ {changeForNum.toFixed(2)}</span>
+                            </div>
+                          )}
                         </div>
                       </div>
 
                       {/* ATALHOS DE NAVEGAÇÃO GPS */}
                       <div className="grid grid-cols-2 gap-2 mb-4">
                         <a
-                          href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(order.customer_address + ', ' + order.neighborhood)}`}
+                          href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(navDest)}`}
                           target="_blank"
+                          rel="noopener noreferrer"
                           className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs flex items-center justify-center gap-1.5 border border-slate-700 transition"
                         >
                           <i className="fa-brands fa-google text-blue-400"></i>
@@ -694,8 +856,9 @@
                         </a>
 
                         <a
-                          href={`https://waze.com/ul?q=${encodeURIComponent(order.customer_address + ', ' + order.neighborhood)}&navigate=yes`}
+                          href={`https://waze.com/ul?q=${encodeURIComponent(navDest)}&navigate=yes`}
                           target="_blank"
+                          rel="noopener noreferrer"
                           className="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs flex items-center justify-center gap-1.5 border border-slate-700 transition"
                         >
                           <i className="fa-brands fa-waze text-cyan-400"></i>
@@ -713,7 +876,8 @@
                       </button>
 
                     </motion.div>
-                  ))}
+                    );
+                  })}
                 </div>
               </motion.div>
             )}
