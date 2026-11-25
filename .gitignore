@@ -11,6 +11,8 @@ server/*.db*
 *.db-shm
 data/
 backups/
+server/uploads/
+uploads/
 
 # Ambientes locais
 .env

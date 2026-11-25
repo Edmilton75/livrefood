@@ -196,6 +196,17 @@
               loadStoreStatus();
             }
 
+            if (payload.type === 'TENANT_UPDATED' || payload.type === 'PLAN_UPDATED') {
+              if (payload.data) {
+                setStore(prev => ({ ...(prev || {}), ...(payload.data || {}) }));
+              } else {
+                fetch(`/api/${tenantSlug}/info`)
+                  .then(res => res.ok ? res.json() : null)
+                  .then(data => { if (data) setStore(data); })
+                  .catch(() => {});
+              }
+            }
+
             if (payload.type === 'PAYMENT_CONFIRMED') {
               handlePaymentConfirmedLive(payload.data.orderId);
             }

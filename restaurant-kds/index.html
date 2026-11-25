@@ -162,6 +162,55 @@
       return () => { closed = true; if (es) es.close(); if (bc) bc.close(); };
     }
 
+    const KDS_PLAN_CATALOG = {
+      START: { name: 'Start', monthly: 79.00, yearly: 708.00 },
+      PRO: { name: 'Pro', monthly: 149.00, yearly: 1188.00 },
+      ENTERPRISE: { name: 'Enterprise VIP', monthly: 249.00, yearly: 2148.00 }
+    };
+
+    function resizeAndUploadTenantImage(file, tenantSlug, kind = 'logo', maxW = 512, maxH = 512) {
+      return new Promise((resolve, reject) => {
+        if (!file || !file.type || !file.type.startsWith('image/')) {
+          reject(new Error('Selecione um arquivo de imagem (PNG, JPG ou WEBP).'));
+          return;
+        }
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Não foi possível ler o arquivo selecionado.'));
+        reader.onload = () => {
+          const img = new Image();
+          img.onerror = () => reject(new Error('Arquivo de imagem inválido ou corrompido.'));
+          img.onload = async () => {
+            try {
+              const scale = Math.min(1, maxW / img.width, maxH / img.height);
+              const w = Math.max(1, Math.round(img.width * scale));
+              const h = Math.max(1, Math.round(img.height * scale));
+              const canvas = document.createElement('canvas');
+              canvas.width = w;
+              canvas.height = h;
+              canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+              const keepPng = kind === 'logo' && file.type === 'image/png';
+              const dataUrl = keepPng ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.86);
+              const res = await fetch(`/api/${tenantSlug}/upload`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ dataUrl, kind })
+              });
+              const data = await res.json();
+              if (!res.ok || !data.url) {
+                reject(new Error(data.error || 'Erro ao enviar imagem para o servidor.'));
+                return;
+              }
+              resolve(data.url);
+            } catch (err) {
+              reject(err);
+            }
+          };
+          img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
     // Gerador de Áudio Web (Campainha Alta e Contínua para Pedidos Novos)
     class KitchenBuzzer {
       constructor() {
@@ -567,6 +616,16 @@
               fetch(`/api/${tenantSlug}/drivers`).then(r => r.ok ? r.json() : null).then(d => { if (Array.isArray(d)) setDrivers(d); }).catch(() => {});
             } else if (type === 'ZONE_UPDATED' || type === 'ZONE_DELETED') {
               loadInitialData();
+            } else if (type === 'TENANT_UPDATED') {
+              if (data && (!data.slug || data.slug === tenantSlug)) {
+                setStore(prev => ({ ...(prev || {}), ...data }));
+              }
+            } else if (type === 'PLAN_UPDATED') {
+              if (data && (!data.slug || data.slug === tenantSlug)) {
+                setStore(prev => ({ ...(prev || {}), plan_tier: data.plan_tier, plan_price: data.plan_price }));
+              }
+            } else if (type === 'SUBSCRIPTION_ACTIVATED') {
+              loadInitialData();
             } else if (type === 'DRIVER_LOCATION_UPDATED') {
               setDrivers(prev => (Array.isArray(prev) ? prev : []).map(d => d.id === data.driverId ? { ...d, lat: data.lat, lng: data.lng } : d));
             }
@@ -835,6 +894,7 @@
               trialEndsAt={store.trial_ends_at} 
               storeName={store.name} 
               slug={tenantSlug} 
+              planTier={currentPlanTier}
               onOpenSubscription={() => setIsSubModalOpen(true)}
             />
           )}
@@ -844,9 +904,17 @@
             
             {/* LADO ESQUERDO: Identidade da Loja + Status Operacional 1-Clique */}
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-red-600 via-orange-600 to-amber-500 flex items-center justify-center font-black text-xl text-white shadow-md shadow-red-950/50 flex-shrink-0">
-                {store?.name ? store.name.slice(0, 1) : '🍕'}
-              </div>
+              {store?.logo_url ? (
+                <img
+                  src={store.logo_url}
+                  alt={store?.name || 'Logo'}
+                  className="w-10 h-10 rounded-2xl object-cover border border-slate-700 shadow-md flex-shrink-0 bg-slate-800"
+                />
+              ) : (
+                <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-red-600 via-orange-600 to-amber-500 flex items-center justify-center font-black text-xl text-white shadow-md shadow-red-950/50 flex-shrink-0">
+                  {store?.name ? store.name.slice(0, 1) : '🍕'}
+                </div>
+              )}
               <div className="flex flex-col">
                 <div className="flex items-center gap-2">
                   <h1 className="font-extrabold text-sm tracking-tight text-white leading-none truncate max-w-[180px] xl:max-w-xs">
@@ -1350,6 +1418,10 @@
                   key="profile"
                   store={store}
                   tenantSlug={tenantSlug}
+                  currentPlanTier={currentPlanTier}
+                  currentUser={currentUser}
+                  onOpenPlanModal={() => { setGatedFeatureInfo(null); setIsUpgradeModalOpen(true); }}
+                  onOpenSubscriptionModal={() => setIsSubModalOpen(true)}
                   onUpdated={(updated) => setStore(updated)}
                   showToast={showToast}
                 />
@@ -1463,7 +1535,8 @@
                 slug={tenantSlug}
                 publicConfig={publicConfig}
                 onClose={() => setIsSubModalOpen(false)}
-                onSuccess={() => {
+                onSuccess={(updatedTenant) => {
+                  if (updatedTenant) setStore(prev => ({ ...(prev || {}), ...updatedTenant }));
                   loadInitialData();
                   if (window.confetti) {
                     window.confetti({ particleCount: 150, spread: 90, origin: { y: 0.5 } });
@@ -1914,6 +1987,7 @@
             {isUpgradeModalOpen && (
               <UpgradePlanModal
                 currentTier={currentPlanTier}
+                currentUser={currentUser}
                 slug={tenantSlug}
                 gatedFeature={gatedFeatureInfo}
                 onClose={() => { setIsUpgradeModalOpen(false); setGatedFeatureInfo(null); }}
@@ -3655,7 +3729,7 @@
     // ==========================================
     // COMPONENTE: Trial Banner (Countdown & Upgrade)
     // ==========================================
-    function TrialBanner({ trialEndsAt, storeName, slug, onOpenSubscription }) {
+    function TrialBanner({ trialEndsAt, storeName, slug, planTier = 'PRO', onOpenSubscription }) {
       const [daysLeft, setDaysLeft] = useState(14);
       const [hoursLeft, setHoursLeft] = useState(0);
 
@@ -3675,6 +3749,7 @@
 
       const isUrgent = daysLeft <= 3;
       const isExpired = daysLeft === 0 && hoursLeft === 0;
+      const tierInfo = KDS_PLAN_CATALOG[(planTier || 'PRO').toUpperCase()] || KDS_PLAN_CATALOG.PRO;
 
       return (
         <div className={`px-4 py-2.5 flex items-center justify-between text-xs md:text-sm font-medium transition-all shadow-md ${
@@ -3688,7 +3763,7 @@
             <span>
               {isExpired 
                 ? '⚠️ Seu período de teste de 14 dias expirou! Assine agora para continuar recebendo pedidos dos seus clientes.'
-                : `Período de Teste Grátis: ${daysLeft} dias restantes • Aproveite todos os recursos com 0% de comissão!`
+                : `Período de Teste Grátis: ${daysLeft} dias restantes • Plano ${tierInfo.name} com 0% de comissão!`
               }
             </span>
           </div>
@@ -3701,7 +3776,7 @@
             }`}
           >
             <i className="fa-solid fa-crown"></i>
-            {isExpired ? 'Desbloquear Loja Agora' : 'Assinar Plano PRO'}
+            {isExpired ? 'Desbloquear Loja Agora' : `Assinar Plano ${tierInfo.name}`}
           </button>
         </div>
       );
@@ -3711,6 +3786,10 @@
     // COMPONENTE: MODAL DE ASSINATURA ASAAS (CHECKOUT SAAS)
     // ==========================================
     function SubscriptionModal({ store, slug, publicConfig, onClose, onSuccess }) {
+      const initialTier = (store?.plan_tier && KDS_PLAN_CATALOG[store.plan_tier.toUpperCase()])
+        ? store.plan_tier.toUpperCase()
+        : 'PRO';
+      const [selectedTier, setSelectedTier] = useState(initialTier);
       const [cycle, setCycle] = useState('MONTHLY'); // 'MONTHLY' ou 'YEARLY'
       const [billingType, setBillingType] = useState('PIX'); // 'PIX' ou 'CREDIT_CARD'
       const [step, setStep] = useState('SELECT'); // 'SELECT', 'PIX_PAYMENT', 'SUCCESS'
@@ -3728,8 +3807,9 @@
         cpfCnpj: ''
       });
 
-      const planPrice = cycle === 'YEARLY' ? 1188.00 : 149.00;
-      const monthlyEquiv = cycle === 'YEARLY' ? 99.00 : 149.00;
+      const activePlan = KDS_PLAN_CATALOG[selectedTier] || KDS_PLAN_CATALOG.PRO;
+      const planPrice = cycle === 'YEARLY' ? activePlan.yearly : activePlan.monthly;
+      const monthlyEquiv = cycle === 'YEARLY' ? (activePlan.yearly / 12) : activePlan.monthly;
 
       const handleGenerateSubscription = async () => {
         setLoading(true);
@@ -3738,6 +3818,7 @@
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
+              plan_tier: selectedTier,
               cycle,
               billingType,
               creditCard: billingType === 'CREDIT_CARD' ? cardData : null
@@ -3752,7 +3833,7 @@
             } else {
               setStep('SUCCESS');
               setTimeout(() => {
-                onSuccess();
+                onSuccess(data.tenant);
                 onClose();
               }, 2000);
             }
@@ -3775,7 +3856,7 @@
           if (res.ok && data.success) {
             setStep('SUCCESS');
             setTimeout(() => {
-              onSuccess();
+              onSuccess(data.tenant);
               onClose();
             }, 1800);
           } else {
@@ -3801,7 +3882,7 @@
             initial={{ scale: 0.95, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
             exit={{ scale: 0.95, opacity: 0 }}
-            className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-lg p-6 md:p-8 shadow-2xl relative text-slate-100"
+            className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-lg p-6 md:p-8 shadow-2xl relative text-slate-100 my-auto max-h-[94vh] overflow-y-auto"
           >
             {/* Botão Fechar */}
             <button
@@ -3813,18 +3894,42 @@
 
             {step === 'SELECT' && (
               <div>
-                <div className="text-center mb-6">
+                <div className="text-center mb-5">
                   <span className="bg-amber-500/20 text-amber-400 border border-amber-500/30 px-3 py-1 rounded-full text-xs font-black tracking-wide uppercase inline-flex items-center gap-1.5 mb-2">
-                    <i className="fa-solid fa-crown"></i> Assinatura Oficial Delivery SaaS
+                    <i className="fa-solid fa-crown"></i> Assinatura Oficial LivreFood
                   </span>
-                  <h2 className="text-2xl font-black text-white">Escolha o Seu Plano PRO</h2>
+                  <h2 className="text-2xl font-black text-white">Escolha Seu Plano {activePlan.name}</h2>
                   <p className="text-xs text-slate-400 mt-1">
                     Garanta pedidos ilimitados, KDS em tempo real e <strong>0% de comissão sobre suas vendas</strong>.
                   </p>
                 </div>
 
+                {/* Seletor do Pacote (START / PRO / ENTERPRISE) */}
+                <div className="grid grid-cols-3 gap-2 mb-4">
+                  {[
+                    { id: 'START', label: 'Start', price: 79, desc: 'Cardápio + KDS' },
+                    { id: 'PRO', label: 'Pro', price: 149, desc: 'PDV + Motoboys' },
+                    { id: 'ENTERPRISE', label: 'Enterprise', price: 249, desc: 'RBAC + API + DRE' }
+                  ].map(tierOpt => (
+                    <button
+                      key={tierOpt.id}
+                      type="button"
+                      onClick={() => setSelectedTier(tierOpt.id)}
+                      className={`p-2.5 rounded-2xl border text-center transition ${
+                        selectedTier === tierOpt.id
+                          ? 'bg-amber-500/20 border-amber-400 text-white shadow-md'
+                          : 'bg-slate-800/50 border-slate-700 text-slate-400 hover:border-slate-600'
+                      }`}
+                    >
+                      <div className="text-xs font-black">{tierOpt.label}</div>
+                      <div className="text-xs font-bold text-emerald-400">R$ {tierOpt.price}/mês</div>
+                      <div className="text-[10px] opacity-80">{tierOpt.desc}</div>
+                    </button>
+                  ))}
+                </div>
+
                 {/* Seletor Ciclo Mensal vs Anual */}
-                <div className="grid grid-cols-2 gap-3 mb-6 bg-slate-800/60 p-1.5 rounded-2xl border border-slate-700/60">
+                <div className="grid grid-cols-2 gap-3 mb-5 bg-slate-800/60 p-1.5 rounded-2xl border border-slate-700/60">
                   <button
                     type="button"
                     onClick={() => setCycle('MONTHLY')}
@@ -3835,7 +3940,7 @@
                     }`}
                   >
                     <div>Plano Mensal</div>
-                    <div className="text-[10px] font-normal opacity-80">R$ 149 / mês</div>
+                    <div className="text-[10px] font-normal opacity-80">R$ {activePlan.monthly.toFixed(0)} / mês</div>
                   </button>
 
                   <button
@@ -3848,15 +3953,15 @@
                     }`}
                   >
                     <span className="absolute -top-2.5 right-2 bg-emerald-500 text-slate-950 text-[9px] font-black px-1.5 py-0.2 rounded-full uppercase">
-                      33% OFF
+                      DESCONTO ANUAL
                     </span>
                     <div>Plano Anual</div>
-                    <div className="text-[10px] font-normal opacity-80">R$ 99 / mês (R$ 1.188/ano)</div>
+                    <div className="text-[10px] font-normal opacity-80">R$ {monthlyEquiv.toFixed(0)} / mês (R$ {activePlan.yearly.toFixed(0)}/ano)</div>
                   </button>
                 </div>
 
                 {/* Vantagens Inclusas */}
-                <div className="bg-slate-800/40 border border-slate-700/60 rounded-2xl p-4 mb-6 space-y-2 text-xs">
+                <div className="bg-slate-800/40 border border-slate-700/60 rounded-2xl p-4 mb-5 space-y-2 text-xs">
                   <div className="flex items-center gap-2 text-slate-300">
                     <i className="fa-solid fa-check text-emerald-400"></i>
                     <span><strong>0% de taxa</strong> sobre seus pedidos (100% do lucro é seu)</span>
@@ -3966,7 +4071,7 @@
                   ) : (
                     <>
                       <i className="fa-solid fa-lock"></i>
-                      <span>Assinar Agora por R$ {planPrice.toFixed(2).replace('.', ',')} {cycle === 'YEARLY' ? '/ano' : '/mês'}</span>
+                      <span>Assinar Plano {activePlan.name} por R$ {planPrice.toFixed(2).replace('.', ',')} {cycle === 'YEARLY' ? '/ano' : '/mês'}</span>
                     </>
                   )}
                 </button>
@@ -3988,7 +4093,7 @@
                 </div>
 
                 <div className="text-xs font-bold text-amber-400 mb-4">
-                  Valor: R$ {subData.value ? subData.value.toFixed(2).replace('.', ',') : '149,00'} • Liberação Imediata
+                  Plano {activePlan.name} • Valor: R$ {subData.value ? subData.value.toFixed(2).replace('.', ',') : planPrice.toFixed(2).replace('.', ',')} • Liberação Imediata
                 </div>
 
                 <div className="flex gap-2 mb-4">
@@ -4022,11 +4127,11 @@
                 </div>
                 <h3 className="text-2xl font-black text-white">Parabéns! Assinatura Ativada!</h3>
                 <p className="text-xs text-slate-300 mt-2 max-w-xs mx-auto">
-                  Sua loja agora é <strong>PLANO PRO OFICIAL</strong>. Todos os recursos estão desbloqueados sem limite de tempo!
+                  Sua loja agora está no <strong>PLANO {activePlan.name.toUpperCase()}</strong>. Todos os recursos do pacote estão desbloqueados!
                 </p>
                 <div className="mt-6 flex justify-center">
                   <span className="inline-flex items-center gap-2 bg-amber-500/20 text-amber-300 border border-amber-500/40 px-4 py-2 rounded-xl text-xs font-black uppercase">
-                    <i className="fa-solid fa-crown text-amber-400"></i> Plano Pro Vitalício / Ativo
+                    <i className="fa-solid fa-crown text-amber-400"></i> Plano {activePlan.name} Ativo
                   </span>
                 </div>
               </div>
@@ -9258,8 +9363,9 @@ PATCH /api/v1/store/menu/p1/toggle-pause
     // ========================================================
     // COMPONENTE: MODAL DE UPGRADE E GATING DE PLANOS SAAS
     // ========================================================
-    function UpgradePlanModal({ currentTier = 'PRO', slug, gatedFeature, onClose, onPlanChanged, showToast }) {
+    function UpgradePlanModal({ currentTier = 'PRO', currentUser = null, slug, gatedFeature, onClose, onPlanChanged, showToast }) {
       const [loadingTier, setLoadingTier] = useState(null);
+      const isAdmin = !currentUser?.role || String(currentUser.role).toUpperCase() === 'ADMIN';
 
       const plans = [
         {
@@ -9335,6 +9441,10 @@ PATCH /api/v1/store/menu/p1/toggle-pause
 
       const handleSelectPlan = async (tier) => {
         if (tier === currentTier) return;
+        if (!isAdmin) {
+          showToast('Apenas o Gerente (ADMIN) pode alterar o plano da loja.', 'warning');
+          return;
+        }
         setLoadingTier(tier);
         try {
           const res = await fetch(`/api/${slug}/plan`, {
@@ -9393,6 +9503,20 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                 <i className="fa-solid fa-xmark"></i>
               </button>
             </div>
+
+            {!isAdmin && (
+              <div className="mt-5 p-4 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-start gap-3 text-rose-200">
+                <div className="w-8 h-8 rounded-xl bg-rose-500/20 text-rose-300 flex items-center justify-center font-bold text-sm flex-shrink-0">
+                  <i className="fa-solid fa-user-shield"></i>
+                </div>
+                <div>
+                  <h4 className="font-extrabold text-sm text-white">Permissão de Gerente Necessária</h4>
+                  <p className="text-xs text-rose-200/90 mt-0.5">
+                    Apenas o Gerente (ADMIN) pode alterar o plano da loja. Clique no operador ativo no topo da tela e troque para Gerente (PIN padrão 1234).
+                  </p>
+                </div>
+              </div>
+            )}
 
             {/* Aviso de Recurso Bloqueado (Se acionado por Feature Gate) */}
             {gatedFeature && (
@@ -9494,6 +9618,15 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                           <i className="fa-solid fa-circle-check"></i>
                           <span>Seu Plano Atual</span>
                         </button>
+                      ) : !isAdmin ? (
+                        <button
+                          disabled
+                          title="Troque para o operador Gerente (ADMIN) no topo da tela para alterar o plano"
+                          className="w-full py-2.5 rounded-xl bg-slate-800/80 border border-slate-700 text-slate-400 text-xs font-bold flex items-center justify-center gap-1.5 cursor-not-allowed opacity-75"
+                        >
+                          <i className="fa-solid fa-lock"></i>
+                          <span>Somente Gerente (ADMIN)</span>
+                        </button>
                       ) : (
                         <button
                           onClick={() => handleSelectPlan(plan.id)}
@@ -9541,7 +9674,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
     // =========================================================================
     // COMPONENTE: MEU PERFIL & ENDEREÇO DA EMPRESA (SINCRONIZAÇÃO COM MAPA)
     // =========================================================================
-    function StoreProfileView({ store, tenantSlug, onUpdated, showToast }) {
+    function StoreProfileView({ store, tenantSlug, currentPlanTier = 'PRO', currentUser = null, onOpenPlanModal, onOpenSubscriptionModal, onUpdated, showToast }) {
       const [form, setForm] = useState({
         name: store?.name || '',
         phone: store?.phone || '',
@@ -9556,6 +9689,12 @@ PATCH /api/v1/store/menu/p1/toggle-pause
       });
       const [saving, setSaving] = useState(false);
       const [lookingUpCep, setLookingUpCep] = useState(false);
+      const [uploadingField, setUploadingField] = useState(null);
+
+      const isAdmin = !currentUser?.role || String(currentUser.role).toUpperCase() === 'ADMIN';
+      const normalizedTier = String(currentPlanTier || store?.plan_tier || 'PRO').toUpperCase();
+      const planMeta = KDS_PLAN_CATALOG[normalizedTier] || KDS_PLAN_CATALOG.PRO;
+      const subStatus = String(store?.subscription_status || 'TRIAL').toUpperCase();
 
       useEffect(() => {
         if (store) {
@@ -9598,6 +9737,43 @@ PATCH /api/v1/store/menu/p1/toggle-pause
         }
       };
 
+      const handleImageFileSelect = async (kind, file) => {
+        if (!file) return;
+        const field = kind === 'banner' ? 'banner_url' : 'logo_url';
+        setUploadingField(kind);
+        try {
+          const uploadedUrl = await resizeAndUploadTenantImage(
+            file,
+            tenantSlug,
+            kind,
+            kind === 'logo' ? 512 : 1280,
+            kind === 'logo' ? 512 : 520
+          );
+          setForm(prev => ({ ...prev, [field]: uploadedUrl }));
+
+          if (isAdmin) {
+            const patchRes = await fetch(`/api/${tenantSlug}/profile`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ [field]: uploadedUrl })
+            });
+            const patchData = await patchRes.json();
+            if (patchRes.ok && patchData.success) {
+              if (onUpdated) onUpdated(patchData.tenant);
+              showToast(`🖼️ ${kind === 'logo' ? 'Logo' : 'Banner'} enviada e aplicada no cardápio!`, 'success');
+            } else {
+              showToast(patchData.error || 'Imagem enviada, clique em Salvar Perfil para aplicar.', 'warning');
+            }
+          } else {
+            showToast('Imagem enviada, mas apenas o Gerente (ADMIN) pode salvar alterações no perfil.', 'warning');
+          }
+        } catch (err) {
+          showToast(err.message || 'Erro ao enviar imagem.', 'error');
+        } finally {
+          setUploadingField(null);
+        }
+      };
+
       const handleSave = async (e, syncMap = false) => {
         if (e) e.preventDefault();
         setSaving(true);
@@ -9636,19 +9812,76 @@ PATCH /api/v1/store/menu/p1/toggle-pause
         >
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl bg-rose-500/20 text-rose-400 border border-rose-500/30 flex items-center justify-center text-xl">
-                <i className="fa-solid fa-store"></i>
-              </div>
+              {form.logo_url ? (
+                <img src={form.logo_url} alt={form.name || 'Logo'} className="w-12 h-12 rounded-2xl object-cover border border-slate-700 shadow" />
+              ) : (
+                <div className="w-12 h-12 rounded-2xl bg-rose-500/20 text-rose-400 border border-rose-500/30 flex items-center justify-center text-xl">
+                  <i className="fa-solid fa-store"></i>
+                </div>
+              )}
               <div>
                 <h2 className="text-xl font-black text-white">Meu Perfil & Endereço da Loja</h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Confira ou corrija os dados cadastrais, CEP e a posição exata do seu restaurante no mapa de entregas.
+                  Confira ou corrija os dados cadastrais, fotos, plano e a posição exata do seu restaurante no mapa.
                 </p>
               </div>
             </div>
             <span className="text-xs font-mono bg-slate-950 border border-slate-800 px-3 py-1.5 rounded-xl text-indigo-400">
               /loja/{tenantSlug}
             </span>
+          </div>
+
+          {/* Card Resumo do Plano & Assinatura SaaS */}
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5">
+              <div className="w-11 h-11 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-400 flex items-center justify-center text-lg flex-shrink-0">
+                <i className="fa-solid fa-crown"></i>
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-black text-white">Plano & Assinatura da Loja</h3>
+                  <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                    Plano {planMeta.name} — R$ {Number(store?.plan_price || planMeta.monthly).toFixed(2).replace('.', ',')}/mês
+                  </span>
+                  <span className={`text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full border ${
+                    subStatus === 'ACTIVE'
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                      : subStatus === 'SUSPENDED' || subStatus === 'PAST_DUE'
+                      ? 'bg-rose-500/20 text-rose-300 border-rose-500/30'
+                      : 'bg-sky-500/20 text-sky-300 border-sky-500/30'
+                  }`}>
+                    {subStatus}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 mt-1">
+                  {isAdmin
+                    ? 'Troque de plano na hora ou realize a assinatura/pagamento da sua loja.'
+                    : 'Apenas o Gerente (ADMIN) pode alterar o plano ou efetuar a assinatura.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5 flex-shrink-0">
+              {onOpenPlanModal && (
+                <button
+                  type="button"
+                  onClick={onOpenPlanModal}
+                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs flex items-center gap-2 transition shadow-md"
+                >
+                  <i className="fa-solid fa-layer-group"></i>
+                  <span>Alterar Plano</span>
+                </button>
+              )}
+              {onOpenSubscriptionModal && (
+                <button
+                  type="button"
+                  onClick={onOpenSubscriptionModal}
+                  className="px-4 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 font-black text-xs flex items-center gap-2 transition"
+                >
+                  <i className="fa-solid fa-credit-card"></i>
+                  <span>Assinar / Pagamento</span>
+                </button>
+              )}
+            </div>
           </div>
 
           <form onSubmit={(e) => handleSave(e, false)} className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-5 text-xs">
@@ -9733,26 +9966,135 @@ PATCH /api/v1/store/menu/p1/toggle-pause
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block font-bold text-slate-300 mb-1.5">URL da Logo</label>
-                <input
-                  type="url"
-                  placeholder="https://..."
-                  value={form.logo_url}
-                  onChange={e => setForm({ ...form, logo_url: e.target.value })}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-slate-300 focus:outline-none focus:border-rose-500"
-                />
+            {/* Upload de Imagens (Logo & Banner) para usuários leigos + URL opcional */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-800/80">
+              <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-slate-200">Logo da Loja</span>
+                  {form.logo_url && (
+                    <button
+                      type="button"
+                      onClick={() => setForm(prev => ({ ...prev, logo_url: '' }))}
+                      className="text-[11px] text-rose-400 hover:text-rose-300 font-bold"
+                    >
+                      Remover
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-3">
+                  <div className="w-16 h-16 rounded-2xl bg-slate-900 border border-slate-700 overflow-hidden flex items-center justify-center flex-shrink-0">
+                    {form.logo_url ? (
+                      <img src={form.logo_url} alt="Prévia Logo" className="w-full h-full object-cover" />
+                    ) : (
+                      <i className="fa-solid fa-image text-slate-600 text-xl"></i>
+                    )}
+                  </div>
+                  <div className="flex-1">
+                    <label className={`w-full px-3.5 py-2.5 rounded-xl font-black flex items-center justify-center gap-2 transition cursor-pointer ${
+                      uploadingField === 'logo'
+                        ? 'bg-slate-800 text-amber-300 border border-amber-500/30'
+                        : 'bg-rose-600 hover:bg-rose-500 text-white shadow'
+                    }`}>
+                      {uploadingField === 'logo' ? (
+                        <>
+                          <i className="fa-solid fa-circle-notch animate-spin"></i>
+                          <span>Subindo...</span>
+                        </>
+                      ) : (
+                        <>
+                          <i className="fa-solid fa-cloud-arrow-up"></i>
+                          <span>Subir Foto da Logo</span>
+                        </>
+                      )}
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        className="hidden"
+                        disabled={uploadingField === 'logo'}
+                        onChange={e => {
+                          const f = e.target.files?.[0];
+                          e.target.value = '';
+                          if (f) handleImageFileSelect('logo', f);
+                        }}
+                      />
+                    </label>
+                    <p className="text-[10px] text-slate-500 mt-1">PNG, JPG ou WEBP direto do celular ou PC.</p>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-400 mb-1">Ou cole um link da imagem (opcional)</label>
+                  <input
+                    type="text"
+                    placeholder="https://... ou /uploads/..."
+                    value={form.logo_url}
+                    onChange={e => setForm({ ...form, logo_url: e.target.value })}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-slate-300 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
               </div>
-              <div>
-                <label className="block font-bold text-slate-300 mb-1.5">URL do Banner</label>
-                <input
-                  type="url"
-                  placeholder="https://..."
-                  value={form.banner_url}
-                  onChange={e => setForm({ ...form, banner_url: e.target.value })}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-slate-300 focus:outline-none focus:border-rose-500"
-                />
+
+              <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-slate-200">Banner / Capa do Cardápio</span>
+                  {form.banner_url && (
+                    <button
+                      type="button"
+                      onClick={() => setForm(prev => ({ ...prev, banner_url: '' }))}
+                      className="text-[11px] text-rose-400 hover:text-rose-300 font-bold"
+                    >
+                      Remover
+                    </button>
+                  )}
+                </div>
+                <div className="space-y-2.5">
+                  <div className="w-full h-16 rounded-2xl bg-slate-900 border border-slate-700 overflow-hidden flex items-center justify-center">
+                    {form.banner_url ? (
+                      <img src={form.banner_url} alt="Prévia Banner" className="w-full h-full object-cover" />
+                    ) : (
+                      <span className="text-slate-600 text-[11px] flex items-center gap-1.5">
+                        <i className="fa-solid fa-panorama"></i> Prévia do Banner
+                      </span>
+                    )}
+                  </div>
+                  <label className={`w-full px-3.5 py-2.5 rounded-xl font-black flex items-center justify-center gap-2 transition cursor-pointer ${
+                    uploadingField === 'banner'
+                      ? 'bg-slate-800 text-amber-300 border border-amber-500/30'
+                      : 'bg-indigo-600 hover:bg-indigo-500 text-white shadow'
+                  }`}>
+                    {uploadingField === 'banner' ? (
+                      <>
+                        <i className="fa-solid fa-circle-notch animate-spin"></i>
+                        <span>Subindo...</span>
+                      </>
+                    ) : (
+                      <>
+                        <i className="fa-solid fa-cloud-arrow-up"></i>
+                        <span>Subir Foto do Banner</span>
+                      </>
+                    )}
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      className="hidden"
+                      disabled={uploadingField === 'banner'}
+                      onChange={e => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        if (f) handleImageFileSelect('banner', f);
+                      }}
+                    />
+                  </label>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-400 mb-1">Ou cole um link da imagem (opcional)</label>
+                  <input
+                    type="text"
+                    placeholder="https://... ou /uploads/..."
+                    value={form.banner_url}
+                    onChange={e => setForm({ ...form, banner_url: e.target.value })}
+                    className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-slate-300 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
               </div>
             </div>
 
@@ -9769,7 +10111,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
 
               <button
                 type="submit"
-                disabled={saving}
+                disabled={saving || !!uploadingField}
                 className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-orange-500 hover:from-rose-500 hover:to-orange-400 text-white font-black shadow-lg transition disabled:opacity-50"
               >
                 {saving ? 'Salvando...' : 'Salvar Perfil & Endereço'}

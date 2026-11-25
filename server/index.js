@@ -45,10 +45,88 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const PORT = process.env.PORT || 3000;
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'delivery.db');
 
-// Garantir que o diretório do banco de dados exista (necessário para volumes persistentes Docker /data)
+// Garantir que o diretório do banco de dados e uploads existam (necessário para volumes persistentes Docker / Render)
 const dbDir = path.dirname(DB_PATH);
 if (!fs.existsSync(dbDir)) {
   fs.mkdirSync(dbDir, { recursive: true });
+}
+
+const UPLOADS_DIR = process.env.UPLOADS_DIR || (process.env.DB_PATH ? path.join(dbDir, 'uploads') : path.join(__dirname, 'uploads'));
+if (!fs.existsSync(UPLOADS_DIR)) {
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+}
+
+const PLAN_PRICING = {
+  START: { monthly: 79.00, yearly: 708.00, name: 'Start' },
+  PRO: { monthly: 149.00, yearly: 1188.00, name: 'Pro' },
+  ENTERPRISE: { monthly: 249.00, yearly: 2148.00, name: 'Enterprise VIP' }
+};
+
+function sanitizeImageUrl(url, fallback = null) {
+  if (url === undefined || url === null) return fallback;
+  const trimmed = String(url).trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/uploads/') || /^https?:\/\//i.test(trimmed)) {
+    return trimmed.slice(0, 1000);
+  }
+  const err = new Error('URL de imagem inválida. Use envio de arquivo ou link http(s)://');
+  err.statusCode = 400;
+  throw err;
+}
+
+function saveUploadedImage({ dataUrl, prefix = 'img' }) {
+  if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+    const err = new Error('Arquivo inválido. Envie uma imagem PNG, JPG, WEBP ou GIF.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const match = dataUrl.match(/^data:image\/([a-z0-9+.-]+);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) {
+    const err = new Error('Formato de imagem inválido (esperado base64 PNG, JPG, WEBP ou GIF).');
+    err.statusCode = 400;
+    throw err;
+  }
+  const subtype = match[1].toLowerCase();
+  if (subtype.includes('svg')) {
+    const err = new Error('Imagens SVG não são permitidas por segurança. Use PNG, JPG ou WEBP.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const buf = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+  if (!buf || buf.length === 0) {
+    const err = new Error('Imagem vazia.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (buf.length > 3 * 1024 * 1024) {
+    const err = new Error('Imagem muito grande (máximo 3 MB).');
+    err.statusCode = 413;
+    throw err;
+  }
+
+  // Verificar magic bytes reais do arquivo (não confiar apenas no MIME declarado)
+  let ext = null;
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) {
+    ext = 'png';
+  } else if (buf.length >= 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) {
+    ext = 'jpg';
+  } else if (buf.length >= 12 && buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') {
+    ext = 'webp';
+  } else if (buf.length >= 4 && buf.slice(0, 4).toString('ascii') === 'GIF8') {
+    ext = 'gif';
+  }
+
+  if (!ext) {
+    const err = new Error('Arquivo não reconhecido como imagem válida (PNG, JPG, WEBP ou GIF).');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const safePrefix = String(prefix || 'img').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40) || 'img';
+  const fileName = `${safePrefix}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
+  const fullPath = path.join(UPLOADS_DIR, fileName);
+  fs.writeFileSync(fullPath, buf);
+  return { url: `/uploads/${fileName}`, fileName, bytes: buf.length, ext };
 }
 
 // 1. Inicializar Banco de Dados SQLite Multi-Tenant
@@ -1537,7 +1615,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/subscription-status$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
     if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER', 'KITCHEN'])) return;
-    const tenant = db.prepare('SELECT id, slug, name, plan_price, subscription_status, subscription_id, subscription_cycle, subscription_billing_type, subscription_paid_at, trial_ends_at FROM tenants WHERE slug = ?').get(slug);
+    const tenant = db.prepare('SELECT id, slug, name, plan_tier, plan_price, subscription_status, subscription_id, subscription_cycle, subscription_billing_type, subscription_paid_at, trial_ends_at FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Loja não encontrada' }));
@@ -1563,7 +1641,13 @@ const server = http.createServer(async (req, res) => {
       const data = await parseJsonBody(req);
       const cycle = (data.cycle || 'MONTHLY').toUpperCase();
       const billingType = (data.billingType || 'PIX').toUpperCase();
-      const planPrice = cycle === 'YEARLY' ? 1188.00 : 149.00;
+      const planTier = String(data.plan_tier || tenant.plan_tier || 'PRO').toUpperCase();
+      if (!PLAN_PRICING[planTier]) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' }));
+        return;
+      }
+      const planPrice = cycle === 'YEARLY' ? PLAN_PRICING[planTier].yearly : PLAN_PRICING[planTier].monthly;
 
       const subRes = await asaas.createSubscription({
         tenant,
@@ -1585,6 +1669,7 @@ const server = http.createServer(async (req, res) => {
             subscription_cycle = ?,
             subscription_billing_type = ?,
             subscription_payment_id = ?,
+            plan_tier = ?,
             plan_price = ?,
             subscription_status = ?,
             subscription_paid_at = ?,
@@ -1595,6 +1680,7 @@ const server = http.createServer(async (req, res) => {
         cycle,
         billingType,
         subRes.paymentId,
+        planTier,
         planPrice,
         newStatus,
         paidAt,
@@ -1602,15 +1688,22 @@ const server = http.createServer(async (req, res) => {
         slug
       );
 
+      const updated = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+      const safeUpdated = sanitizeTenant(updated);
+      broadcastEvent('PLAN_UPDATED', { slug, plan_tier: planTier, plan_price: planPrice }, slug);
+      broadcastEvent('TENANT_UPDATED', safeUpdated, slug);
       if (isInstantApproved) {
-        broadcastEvent('SUBSCRIPTION_ACTIVATED', { slug, status: 'ACTIVE', cycle }, slug);
+        broadcastEvent('SUBSCRIPTION_ACTIVATED', { slug, status: 'ACTIVE', cycle, plan_tier: planTier, plan_price: planPrice }, slug);
       }
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         success: true,
         ...subRes,
-        subscriptionStatus: newStatus
+        plan_tier: planTier,
+        plan_price: planPrice,
+        subscriptionStatus: newStatus,
+        tenant: safeUpdated
       }));
     } catch (err) {
       res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
@@ -1647,14 +1740,16 @@ const server = http.createServer(async (req, res) => {
         WHERE slug = ?
       `).run(now, slug);
 
-      const updated = db.prepare('SELECT id, slug, name, subscription_status, subscription_paid_at, plan_price FROM tenants WHERE slug = ?').get(slug);
+      const updated = db.prepare('SELECT id, slug, name, subscription_status, subscription_paid_at, plan_tier, plan_price FROM tenants WHERE slug = ?').get(slug);
+      const tierLabel = PLAN_PRICING[(updated.plan_tier || 'PRO').toUpperCase()]?.name || 'Pro';
 
-      broadcastEvent('SUBSCRIPTION_ACTIVATED', { slug, status: 'ACTIVE' }, slug);
+      broadcastEvent('SUBSCRIPTION_ACTIVATED', { slug, status: 'ACTIVE', plan_tier: updated.plan_tier, plan_price: updated.plan_price }, slug);
+      broadcastEvent('TENANT_UPDATED', sanitizeTenant(db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug)), slug);
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         success: true,
-        message: 'Assinatura Plano Pro ativada com sucesso!',
+        message: `Assinatura Plano ${tierLabel} ativada com sucesso!`,
         tenant: updated
       }));
     } catch (err) {
@@ -2191,19 +2286,37 @@ const server = http.createServer(async (req, res) => {
       const id = 't_' + Date.now();
       const slug = data.slug.toLowerCase().trim().replace(/[^a-z0-9-]/g, '-');
       const passHash = data.password ? hashPassword(data.password) : (!IS_PROD ? hashPassword('123456') : hashPassword(crypto.randomBytes(16).toString('hex')));
+      const planTier = String(data.plan_tier || 'PRO').toUpperCase();
+      if (!PLAN_PRICING[planTier]) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' }));
+        return;
+      }
+      const parsedPrice = data.plan_price !== undefined && data.plan_price !== '' ? parseFloat(data.plan_price) : NaN;
+      const planPrice = !isNaN(parsedPrice) ? parsedPrice : PLAN_PRICING[planTier].monthly;
+      const subStatus = String(data.subscription_status || 'ACTIVE').toUpperCase();
+      if (!['ACTIVE', 'TRIAL', 'SUSPENDED'].includes(subStatus)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Status de assinatura inválido. Use ACTIVE, TRIAL ou SUSPENDED.' }));
+        return;
+      }
+      const logoUrl = sanitizeImageUrl(data.logo_url) || 'https://images.unsplash.com/photo-1555396273-367ea4eb4db5?w=200&q=80';
+      const bannerUrl = sanitizeImageUrl(data.banner_url) || 'https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=800&q=80';
 
       db.prepare(`
-        INSERT INTO tenants (id, slug, name, phone, segment, plan_price, subscription_status, logo_url, banner_url, address, lat, lng, asaas_api_key, password_hash)
-        VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO tenants (id, slug, name, phone, segment, plan_tier, plan_price, subscription_status, logo_url, banner_url, address, lat, lng, asaas_api_key, password_hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         slug,
         data.name.trim(),
         data.phone || '',
         data.segment || 'Alimentação',
-        parseFloat(data.plan_price) || 169.00,
-        data.logo_url || 'https://images.unsplash.com/photo-1555396273-367ea4eb4db5?w=200&q=80',
-        data.banner_url || 'https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=800&q=80',
+        planTier,
+        planPrice,
+        subStatus,
+        logoUrl,
+        bannerUrl,
         data.address || 'Endereço da Loja',
         data.lat || -23.55052,
         data.lng || -46.633308,
@@ -2218,15 +2331,28 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(safeCreated));
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
     }
     return;
   }
 
-
-
-  
+  // POST /api/superadmin/upload (Upload de imagem de logo/banner pelo SuperAdmin)
+  if (pathname === '/api/superadmin/upload' && method === 'POST') {
+    if (!requireSuperAdmin(req, res)) return;
+    try {
+      const data = await parseJsonBody(req, 5 * 1024 * 1024);
+      const kind = String(data.kind || 'image').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 16) || 'image';
+      const slugHint = String(data.slug || 'store').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 24) || 'store';
+      const saved = saveUploadedImage({ dataUrl: data.dataUrl, prefix: `${slugHint}_${kind}` });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, ...saved }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
 
   if (pathname.startsWith('/api/tenants/') && pathname.endsWith('/toggle-status') && method === 'PATCH') {
     if (!requireSuperAdmin(req, res)) return;
@@ -2248,7 +2374,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // PATCH /api/tenants/:slug (Editar dados da loja no SuperAdmin)
+  // PATCH /api/tenants/:slug (Editar dados, plano e imagens da loja no SuperAdmin)
   const tenantSingleMatch = pathname.match(/^\/api\/tenants\/([a-z0-9-]+)$/);
   if (tenantSingleMatch && (method === 'PATCH' || method === 'PUT')) {
     if (!requireSuperAdmin(req, res)) return;
@@ -2265,22 +2391,54 @@ const server = http.createServer(async (req, res) => {
       const phone = data.phone !== undefined ? String(data.phone).trim() : tenant.phone;
       const segment = data.segment !== undefined ? String(data.segment).trim() : tenant.segment;
       const address = data.address !== undefined ? String(data.address).trim() : tenant.address;
-      const planPrice = data.plan_price !== undefined ? parseFloat(data.plan_price) : tenant.plan_price;
-      const subStatus = data.subscription_status !== undefined ? String(data.subscription_status).toUpperCase() : tenant.subscription_status;
+
+      let planTier = tenant.plan_tier || 'PRO';
+      if (data.plan_tier !== undefined) {
+        const candidateTier = String(data.plan_tier).toUpperCase().trim();
+        if (!PLAN_PRICING[candidateTier]) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' }));
+          return;
+        }
+        planTier = candidateTier;
+      }
+
+      let planPrice = tenant.plan_price;
+      if (data.plan_price !== undefined && data.plan_price !== '') {
+        const parsed = parseFloat(data.plan_price);
+        if (!isNaN(parsed) && parsed >= 0) planPrice = parsed;
+      } else if (data.plan_tier !== undefined) {
+        planPrice = PLAN_PRICING[planTier].monthly;
+      }
+
+      let subStatus = tenant.subscription_status;
+      if (data.subscription_status !== undefined) {
+        const candidateStatus = String(data.subscription_status).toUpperCase().trim();
+        if (!['ACTIVE', 'TRIAL', 'SUSPENDED'].includes(candidateStatus)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Status de assinatura inválido. Use ACTIVE, TRIAL ou SUSPENDED.' }));
+          return;
+        }
+        subStatus = candidateStatus;
+      }
+
+      const logoUrl = data.logo_url !== undefined ? (sanitizeImageUrl(data.logo_url) || tenant.logo_url) : tenant.logo_url;
+      const bannerUrl = data.banner_url !== undefined ? (sanitizeImageUrl(data.banner_url) || tenant.banner_url) : tenant.banner_url;
 
       db.prepare(`
         UPDATE tenants
-        SET name = ?, phone = ?, segment = ?, address = ?, plan_price = ?, subscription_status = ?
+        SET name = ?, phone = ?, segment = ?, address = ?, plan_tier = ?, plan_price = ?, subscription_status = ?, logo_url = ?, banner_url = ?
         WHERE slug = ?
-      `).run(name, phone, segment, address, isNaN(planPrice) ? tenant.plan_price : planPrice, subStatus, slug);
+      `).run(name, phone, segment, address, planTier, planPrice, subStatus, logoUrl, bannerUrl, slug);
 
       const updated = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       const safeUpdated = sanitizeTenant(updated, { includeEmail: true });
       broadcastEvent('TENANT_UPDATED', sanitizeTenant(updated), slug);
+      broadcastEvent('PLAN_UPDATED', { slug, plan_tier: planTier, plan_price: planPrice }, slug);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, tenant: safeUpdated }));
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
     }
     return;
@@ -2348,6 +2506,23 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // POST /api/:slug/upload (Upload de imagem de logo, banner ou produto pela loja)
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/upload$/) && method === 'POST') {
+    const slug = pathname.split('/')[2];
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
+    try {
+      const data = await parseJsonBody(req, 5 * 1024 * 1024);
+      const kind = String(data.kind || 'image').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 16) || 'image';
+      const saved = saveUploadedImage({ dataUrl: data.dataUrl, prefix: `${slug}_${kind}` });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, ...saved }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
   // PATCH /api/:slug/profile (Atualizar Meu Perfil / Endereço / CEP / Coordenadas do Mapa)
   const profileMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/profile$/);
   if (profileMatch && (method === 'PATCH' || method === 'PUT')) {
@@ -2364,8 +2539,8 @@ const server = http.createServer(async (req, res) => {
       const name = data.name !== undefined ? String(data.name).trim() : tenant.name;
       const phone = data.phone !== undefined ? String(data.phone).trim() : tenant.phone;
       const segment = data.segment !== undefined ? String(data.segment).trim() : tenant.segment;
-      const logoUrl = data.logo_url !== undefined ? String(data.logo_url).trim() : tenant.logo_url;
-      const bannerUrl = data.banner_url !== undefined ? String(data.banner_url).trim() : tenant.banner_url;
+      const logoUrl = data.logo_url !== undefined ? (sanitizeImageUrl(data.logo_url) || tenant.logo_url) : tenant.logo_url;
+      const bannerUrl = data.banner_url !== undefined ? (sanitizeImageUrl(data.banner_url) || tenant.banner_url) : tenant.banner_url;
       const allowPickup = data.allow_pickup !== undefined ? (data.allow_pickup ? 1 : 0) : tenant.allow_pickup;
 
       let cep = data.cep !== undefined ? String(data.cep).trim() : (tenant.cep || '');
@@ -2398,7 +2573,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, tenant: safeUpdated }));
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
     }
     return;
@@ -2411,13 +2586,12 @@ const server = http.createServer(async (req, res) => {
     try {
       const data = await parseJsonBody(req);
       const tier = String(data.plan_tier || 'PRO').toUpperCase();
-      if (!['START', 'PRO', 'ENTERPRISE'].includes(tier)) {
+      if (!PLAN_PRICING[tier]) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' }));
         return;
       }
-      const prices = { START: 79.00, PRO: 149.00, ENTERPRISE: 249.00 };
-      const price = prices[tier];
+      const price = PLAN_PRICING[tier].monthly;
       db.prepare('UPDATE tenants SET plan_tier = ?, plan_price = ? WHERE slug = ?').run(tier, price, slug);
       const updatedTenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!updatedTenant) {
@@ -2427,6 +2601,7 @@ const server = http.createServer(async (req, res) => {
       }
       const safeTenant = sanitizeTenant(updatedTenant);
       broadcastEvent('PLAN_UPDATED', { slug, plan_tier: tier, plan_price: price }, slug);
+      broadcastEvent('TENANT_UPDATED', safeTenant, slug);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, plan_tier: tier, plan_price: price, tenant: safeTenant }));
       return;
@@ -4896,6 +5071,36 @@ const server = http.createServer(async (req, res) => {
   }
 
   
+
+  // Servir imagens enviadas (logos, banners e fotos de produtos) de UPLOADS_DIR
+  if (pathname.startsWith('/uploads/') && method === 'GET') {
+    const safeName = path.basename(pathname);
+    if (pathname !== `/uploads/${safeName}` || !/^[a-z0-9_.-]+\.(png|jpg|jpeg|webp|gif)$/i.test(safeName)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Imagem não encontrada');
+      return;
+    }
+    const filePath = path.join(UPLOADS_DIR, safeName);
+    fs.readFile(filePath, (err, content) => {
+      if (err) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Imagem não encontrada');
+        return;
+      }
+      const ext = path.extname(safeName).toLowerCase();
+      const ct = ext === '.png' ? 'image/png'
+               : (ext === '.jpg' || ext === '.jpeg') ? 'image/jpeg'
+               : ext === '.webp' ? 'image/webp'
+               : ext === '.gif' ? 'image/gif'
+               : 'application/octet-stream';
+      res.writeHead(200, {
+        'Content-Type': ct,
+        'Cache-Control': 'public, max-age=2592000'
+      });
+      res.end(content);
+    });
+    return;
+  }
 
   // Servir assets pré-compilados com hash (Cache-Control imutável de 1 ano)
   if (pathname.startsWith('/assets/') && method === 'GET') {
