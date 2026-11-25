@@ -43,8 +43,8 @@
         <span class="hidden sm:inline">Dúvidas?</span>
         <span>(85) 98677-0737</span>
       </a>
-      <a href="/superadmin" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold border border-slate-700 transition">
-        Painel Central
+      <a href="/login" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold border border-slate-700 transition">
+        Entrar
       </a>
     </div>
   </header>
@@ -152,32 +152,32 @@
             </p>
 
             <div class="grid grid-cols-2 sm:grid-cols-5 gap-2" id="segmentGroup">
-              <label class="segment-card cursor-pointer border border-red-500 bg-red-950/20 rounded-2xl p-3 text-center flex flex-col items-center justify-center transition hover:border-red-400">
-                <input type="radio" name="segment" value="Pizzaria" checked class="hidden" onchange="selectSegment(this)">
+              <label class="segment-card cursor-pointer border border-red-500 bg-red-950/20 rounded-2xl p-3 text-center flex flex-col items-center justify-center transition hover:border-red-400 focus-within:ring-2 focus-within:ring-red-500">
+                <input type="radio" name="segment" value="Pizzaria" checked class="sr-only" onchange="selectSegment(this)">
                 <span class="text-2xl mb-1">🍕</span>
                 <span class="text-xs font-bold text-white">Pizzaria</span>
               </label>
 
-              <label class="segment-card cursor-pointer border border-slate-800 bg-slate-950 rounded-2xl p-3 text-center flex flex-col items-center justify-center transition hover:border-slate-700">
-                <input type="radio" name="segment" value="Hamburgueria" class="hidden" onchange="selectSegment(this)">
+              <label class="segment-card cursor-pointer border border-slate-800 bg-slate-950 rounded-2xl p-3 text-center flex flex-col items-center justify-center transition hover:border-slate-700 focus-within:ring-2 focus-within:ring-red-500">
+                <input type="radio" name="segment" value="Hamburgueria" class="sr-only" onchange="selectSegment(this)">
                 <span class="text-2xl mb-1">🍔</span>
                 <span class="text-xs font-bold text-white">Burgers</span>
               </label>
 
-              <label class="segment-card cursor-pointer border border-slate-800 bg-slate-950 rounded-2xl p-3 text-center flex flex-col items-center justify-center transition hover:border-slate-700">
-                <input type="radio" name="segment" value="Sushi Japonesa" class="hidden" onchange="selectSegment(this)">
+              <label class="segment-card cursor-pointer border border-slate-800 bg-slate-950 rounded-2xl p-3 text-center flex flex-col items-center justify-center transition hover:border-slate-700 focus-within:ring-2 focus-within:ring-red-500">
+                <input type="radio" name="segment" value="Sushi Japonesa" class="sr-only" onchange="selectSegment(this)">
                 <span class="text-2xl mb-1">🍣</span>
                 <span class="text-xs font-bold text-white">Japonesa</span>
               </label>
 
-              <label class="segment-card cursor-pointer border border-slate-800 bg-slate-950 rounded-2xl p-3 text-center flex flex-col items-center justify-center transition hover:border-slate-700">
-                <input type="radio" name="segment" value="Açaiteria e Sobremesas" class="hidden" onchange="selectSegment(this)">
+              <label class="segment-card cursor-pointer border border-slate-800 bg-slate-950 rounded-2xl p-3 text-center flex flex-col items-center justify-center transition hover:border-slate-700 focus-within:ring-2 focus-within:ring-red-500">
+                <input type="radio" name="segment" value="Açaiteria e Sobremesas" class="sr-only" onchange="selectSegment(this)">
                 <span class="text-2xl mb-1">🍧</span>
                 <span class="text-xs font-bold text-white">Açaí</span>
               </label>
 
-              <label class="segment-card cursor-pointer border border-slate-800 bg-slate-950 rounded-2xl p-3 text-center flex flex-col items-center justify-center transition hover:border-slate-700 col-span-2 sm:col-span-1">
-                <input type="radio" name="segment" value="Lanchonete e Pasteis" class="hidden" onchange="selectSegment(this)">
+              <label class="segment-card cursor-pointer border border-slate-800 bg-slate-950 rounded-2xl p-3 text-center flex flex-col items-center justify-center transition hover:border-slate-700 focus-within:ring-2 focus-within:ring-red-500 col-span-2 sm:col-span-1">
+                <input type="radio" name="segment" value="Lanchonete e Pasteis" class="sr-only" onchange="selectSegment(this)">
                 <span class="text-2xl mb-1">🥪</span>
                 <span class="text-xs font-bold text-white">Lanches</span>
               </label>
@@ -236,9 +236,11 @@
                   type="password" 
                   id="adminPassword" 
                   required 
-                  placeholder="Mínimo 6 dígitos" 
+                  minlength="8"
+                  placeholder="Mínimo 8 caracteres" 
                   class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-red-500 transition"
                 />
+                <span class="text-[10px] text-slate-500 mt-1 block">Mínimo 8 caracteres</span>
               </div>
             </div>
           </div>
@@ -540,8 +542,15 @@
       const segmentRadio = document.querySelector('input[name="segment"]:checked');
       const segment = segmentRadio ? segmentRadio.value : 'Pizzaria';
 
-      if (!isSlugValid && slug.length < 3) {
-        alert("Por favor, informe um link válido para a sua loja.");
+      if (!isSlugValid || slug.length < 3) {
+        const feedback = document.getElementById('slugFeedback');
+        if (feedback) feedback.innerHTML = '<span class="text-rose-400 font-bold">✗ Informe um link exclusivo disponível (mínimo 3 caracteres).</span>';
+        document.getElementById('storeSlug')?.focus();
+        return;
+      }
+      if (!password || password.length < 8) {
+        alert("A senha de administrador deve ter no mínimo 8 caracteres.");
+        document.getElementById('adminPassword')?.focus();
         return;
       }
 

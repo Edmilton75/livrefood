@@ -31,7 +31,8 @@ function maskPhone(phone) {
 /**
  * Envia uma mensagem de texto via WhatsApp
  */
-async function sendWhatsAppMessage({ phone, message, tenant = null, orderNumber = null }) {
+async function sendWhatsAppMessage({ phone, message, tenant = null, orderNumber = null, requireDelivery = false }) {
+  const isProd = process.env.NODE_ENV === 'production';
   const formattedPhone = formatWhatsAppNumber(phone);
   const maskedPhone = maskPhone(phone);
   const logEntry = {
@@ -40,7 +41,7 @@ async function sendWhatsAppMessage({ phone, message, tenant = null, orderNumber 
     storeName: tenant?.name || 'Restaurante',
     recipientPhone: maskedPhone,
     orderNumber,
-    message: process.env.NODE_ENV === 'production' ? `[Mensagem enviada para ${maskedPhone}]` : message,
+    message: isProd ? `[Mensagem enviada para ${maskedPhone}]` : message,
     sentAt: new Date().toISOString(),
     status: 'SENT',
     gateway: 'SIMULATED'
@@ -78,7 +79,13 @@ async function sendWhatsAppMessage({ phone, message, tenant = null, orderNumber 
         const req = client.request(url, options, (res) => {
           let data = '';
           res.on('data', chunk => data += chunk);
-          res.on('end', () => resolve(data));
+          res.on('end', () => {
+            if (res.statusCode >= 200 && res.statusCode < 300) {
+              resolve(data);
+            } else {
+              reject(new Error(`Gateway WhatsApp retornou HTTP ${res.statusCode}`));
+            }
+          });
         });
         req.on('timeout', () => {
           req.destroy(new Error('Timeout na API WhatsApp (5s)'));
@@ -90,12 +97,28 @@ async function sendWhatsAppMessage({ phone, message, tenant = null, orderNumber 
 
       console.log(`📱 [WHATSAPP REAL ENVIADO] Para ${maskedPhone} (${logEntry.tenantSlug})`);
     } catch (err) {
-      console.warn(`⚠️ Erro ao enviar via gateway real de WhatsApp: ${err.message}. Registrado em log.`);
-      logEntry.status = 'SIMULATED_FALLBACK';
+      console.warn(`⚠️ Erro ao enviar via gateway real de WhatsApp: ${err.message}`);
+      logEntry.status = isProd ? 'FAILED' : 'SIMULATED_FALLBACK';
+      logEntry.error = err.message;
+      if (isProd && requireDelivery) {
+        whatsappMessageLogs.unshift(logEntry);
+        if (whatsappMessageLogs.length > 50) whatsappMessageLogs.pop();
+        const deliveryErr = new Error('Não foi possível enviar o código via WhatsApp no momento. Tente novamente em instantes.');
+        deliveryErr.statusCode = 502;
+        throw deliveryErr;
+      }
     }
   } else {
+    if (isProd && requireDelivery) {
+      logEntry.status = 'FAILED_UNCONFIGURED';
+      whatsappMessageLogs.unshift(logEntry);
+      if (whatsappMessageLogs.length > 50) whatsappMessageLogs.pop();
+      const cfgErr = new Error('Gateway WhatsApp não configurado para envio de código em produção.');
+      cfgErr.statusCode = 503;
+      throw cfgErr;
+    }
     // Modo de Simulação (sem expor PII completa em logs)
-    if (process.env.NODE_ENV !== 'production') {
+    if (!isProd) {
       console.log(`📱 [WHATSAPP SIMULADO] Para: ${maskedPhone} (${logEntry.storeName}) | Pedido #${orderNumber || '-'}`);
     }
   }

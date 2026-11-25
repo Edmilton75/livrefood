@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>App do Entregador - Rota & PIN</title>
   
   <!-- Configurações PWA (Aplicativo Instalável no Android / iOS) -->
@@ -88,13 +88,26 @@
 
     function App() {
       const tenantSlug = getTenantSlug();
+      const authStorageKey = `driver_auth_${tenantSlug}`;
+      const [auth, setAuth] = useState(() => {
+        try {
+          const parsed = JSON.parse(localStorage.getItem(authStorageKey) || 'null');
+          return parsed && parsed.token && parsed.driver ? parsed : null;
+        } catch (e) { return null; }
+      });
       const [store, setStore] = useState(null);
       const [drivers, setDrivers] = useState([]);
-      const [selectedDriverId, setSelectedDriverId] = useState('');
+      const [loginDriverId, setLoginDriverId] = useState('');
+      const [loginPin, setLoginPin] = useState('');
+      const [loginError, setLoginError] = useState('');
+      const [isLoggingIn, setIsLoggingIn] = useState(false);
+
       const [orders, setOrders] = useState([]);
       const [isOnline, setIsOnline] = useState(true);
+      const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
+      const [gpsError, setGpsError] = useState('');
 
-      // Estado do Modal de Validação de PIN
+      // Estado do Modal de Validação de PIN de Entrega
       const [pinModalOrder, setPinModalOrder] = useState(null);
       const [pinInput, setPinInput] = useState('');
       const [pinError, setPinError] = useState('');
@@ -111,15 +124,24 @@
         setTimeout(() => setToast(null), 3500);
       };
 
-      // Salvar motoboy selecionado
-      const handleSelectDriver = (id) => {
-        setSelectedDriverId(id);
-        try { localStorage.setItem('last_driver_id', id); } catch (e) {}
+      const handleDriverLogout = (reason) => {
+        try { localStorage.removeItem(authStorageKey); } catch (e) {}
+        setAuth(null);
+        setOrders([]);
+        setPinModalOrder(null);
+        if (reason) showToast(reason, 'warning');
       };
 
       const currentDriver = useMemo(() => {
-        return (drivers || []).find(d => d.id === selectedDriverId) || (drivers || [])[0] || null;
-      }, [drivers, selectedDriverId]);
+        if (!auth?.driver) return null;
+        return (drivers || []).find(d => d.id === auth.driver.id) || auth.driver;
+      }, [drivers, auth]);
+
+      useEffect(() => {
+        if (currentDriver && currentDriver.status) {
+          setIsOnline(currentDriver.status !== 'OFFLINE');
+        }
+      }, [currentDriver?.status]);
 
       // Pedidos atribuídos a este motoboy em trânsito
       const activeRouteOrders = useMemo(() => {
@@ -156,14 +178,20 @@
         }
       };
 
-      // Carregar dados
+      // Carregar dados públicos (loja + lista resumida de entregadores) e pedidos se autenticado
       const loadData = async () => {
         try {
-          const [storeRes, driversRes, ordersRes] = await Promise.all([
+          const requests = [
             fetch(`/api/${tenantSlug}/info`),
-            fetch(`/api/${tenantSlug}/drivers`),
-            fetch(`/api/${tenantSlug}/orders?view=driver`)
-          ]);
+            fetch(`/api/${tenantSlug}/drivers`)
+          ];
+          if (auth?.token) {
+            requests.push(fetch(`/api/${tenantSlug}/orders?view=driver`, {
+              headers: { 'Authorization': `Bearer ${auth.token}` }
+            }));
+          }
+
+          const [storeRes, driversRes, ordersRes] = await Promise.all(requests);
 
           if (storeRes.ok) {
             const sData = await storeRes.json();
@@ -173,16 +201,19 @@
             const drvs = await driversRes.json();
             const valid = Array.isArray(drvs) ? drvs : [];
             setDrivers(valid);
-            if (valid.length > 0 && !selectedDriverId) {
-              // Tentar recuperar do localStorage ou usar o primeiro
-              const savedId = localStorage.getItem('last_driver_id');
-              const found = valid.find(d => d.id === savedId);
-              setSelectedDriverId(found ? found.id : valid[0].id);
+            if (valid.length > 0 && !loginDriverId) {
+              setLoginDriverId(valid[0].id);
             }
           }
-          if (ordersRes.ok) {
-            const oData = await ordersRes.json();
-            setOrders(Array.isArray(oData) ? oData : []);
+          if (ordersRes) {
+            if (ordersRes.status === 401) {
+              handleDriverLogout('Sessão expirada. Entre novamente com seu PIN.');
+              return;
+            }
+            if (ordersRes.ok) {
+              const oData = await ordersRes.json();
+              setOrders(Array.isArray(oData) ? oData : []);
+            }
           }
         } catch (e) {
           console.error("Erro ao carregar dados do entregador:", e);
@@ -194,12 +225,12 @@
 
         const disconnectSSE = connectSharedSSE((payload) => {
           try {
-            const { type, data, targetSlug } = payload;
+            const { type, targetSlug } = payload;
             if (targetSlug && targetSlug !== tenantSlug) return;
+            if (!auth?.token) return;
             if (type === 'ROUTE_DISPATCHED') {
               loadData();
               showToast("🔔 Nova rota atribuída a você!", "warning");
-              // Vibração física tátil no celular do motoboy
               if (navigator.vibrate) {
                 navigator.vibrate([300, 150, 300, 150, 500]);
               }
@@ -209,7 +240,75 @@
           } catch (e) {}
         });
         return () => disconnectSSE();
-      }, [tenantSlug]);
+      }, [tenantSlug, auth?.token]);
+
+      const handleDriverLogin = async (e) => {
+        e.preventDefault();
+        if (!loginDriverId) {
+          setLoginError('Selecione seu perfil na lista.');
+          return;
+        }
+        if (!loginPin || loginPin.trim().length !== 4) {
+          setLoginError('Digite seu PIN de 4 dígitos.');
+          return;
+        }
+        setIsLoggingIn(true);
+        setLoginError('');
+        try {
+          const res = await fetch(`/api/${tenantSlug}/drivers/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ driver_id: loginDriverId, pin: loginPin.trim() })
+          });
+          const data = await res.json();
+          if (res.ok && data.success && data.token) {
+            const sessionData = { token: data.token, driver: data.driver, savedAt: Date.now() };
+            try { localStorage.setItem(authStorageKey, JSON.stringify(sessionData)); } catch (err) {}
+            setAuth(sessionData);
+            setLoginPin('');
+            showToast(`Bem-vindo, ${data.driver.name}!`, 'success');
+          } else {
+            setLoginError(data.error || 'PIN inválido. Tente novamente.');
+          }
+        } catch (err) {
+          setLoginError('Erro de conexão com o servidor.');
+        } finally {
+          setIsLoggingIn(false);
+        }
+      };
+
+      const handleToggleOnline = async () => {
+        if (!currentDriver || !auth?.token || isUpdatingStatus) return;
+        const nextOnline = !isOnline;
+        const targetStatus = nextOnline ? 'AVAILABLE' : 'OFFLINE';
+        setIsUpdatingStatus(true);
+        try {
+          const res = await fetch(`/api/drivers/${currentDriver.id}/status`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${auth.token}`
+            },
+            body: JSON.stringify({ status: targetStatus })
+          });
+          if (res.status === 401) {
+            handleDriverLogout('Sessão expirada. Entre novamente com seu PIN.');
+            return;
+          }
+          if (res.ok) {
+            setIsOnline(nextOnline);
+            showToast(nextOnline ? 'Você está ONLINE para entregas' : 'Status alterado para PAUSA', 'info');
+            loadData();
+          } else {
+            const err = await res.json().catch(() => ({}));
+            showToast(err.error || 'Não foi possível atualizar seu status', 'error');
+          }
+        } catch (e) {
+          showToast('Erro de conexão ao atualizar status', 'error');
+        } finally {
+          setIsUpdatingStatus(false);
+        }
+      };
 
       // Manter a tela do celular sempre acesa (Wake Lock) durante rotas ativas
       useEffect(() => {
@@ -223,7 +322,7 @@
           } catch (err) {}
         };
 
-        if ((activeRouteOrders || []).length > 0) {
+        if (auth?.token && (activeRouteOrders || []).length > 0) {
           requestWake();
         } else {
           setWakeLockActive(false);
@@ -232,42 +331,48 @@
         return () => {
           if (sentinel) sentinel.release().catch(() => {});
         };
-      }, [(activeRouteOrders || []).length, isOnline]);
+      }, [auth?.token, (activeRouteOrders || []).length, isOnline]);
 
-      // Enviar GPS periódico do motoboy (se em rota)
+      // Enviar GPS real periódico do motoboy (sem dados simulados em caso de falha)
       useEffect(() => {
-        if (!currentDriver || (activeRouteOrders || []).length === 0) return;
+        if (!auth?.token || !currentDriver || (activeRouteOrders || []).length === 0) {
+          setGpsError('');
+          return;
+        }
+        if (!navigator.geolocation) {
+          setGpsError('Este dispositivo/navegador não suporta GPS.');
+          return;
+        }
 
-        const interval = setInterval(async () => {
-          if (navigator.geolocation) {
-            navigator.geolocation.getCurrentPosition(
-              async (pos) => {
-                try {
-                  await fetch(`/api/drivers/${currentDriver.id}/location`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ lat: pos.coords.latitude, lng: pos.coords.longitude })
-                  });
-                } catch (e) {}
-              },
-              () => {
-                // Fallback de simulação sutil se sem GPS nativo
-                if (currentDriver.lat && currentDriver.lng) {
-                  const newLat = currentDriver.lat + (Math.random() - 0.5) * 0.001;
-                  const newLng = currentDriver.lng + (Math.random() - 0.5) * 0.001;
-                  fetch(`/api/drivers/${currentDriver.id}/location`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ lat: newLat, lng: newLng })
-                  }).catch(() => {});
+        const sendPosition = () => {
+          navigator.geolocation.getCurrentPosition(
+            async (pos) => {
+              setGpsError('');
+              try {
+                const res = await fetch(`/api/drivers/${currentDriver.id}/location`, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${auth.token}`
+                  },
+                  body: JSON.stringify({ lat: pos.coords.latitude, lng: pos.coords.longitude })
+                });
+                if (res.status === 401) {
+                  handleDriverLogout('Sessão expirada. Entre novamente com seu PIN.');
                 }
-              }
-            );
-          }
-        }, 8000);
+              } catch (e) {}
+            },
+            () => {
+              setGpsError('GPS indisponível ou permissão negada. Ative a localização do celular para transmitir sua rota.');
+            },
+            { enableHighAccuracy: true, timeout: 6000 }
+          );
+        };
 
+        sendPosition();
+        const interval = setInterval(sendPosition, 8000);
         return () => clearInterval(interval);
-      }, [currentDriver, activeRouteOrders]);
+      }, [auth?.token, currentDriver?.id, (activeRouteOrders || []).length]);
 
       // Abrir Modal de PIN
       const handleOpenPinModal = (order) => {
@@ -276,7 +381,7 @@
         setPinError('');
       };
 
-      // Confirmar PIN
+      // Confirmar PIN de entrega
       const handleVerifyPin = async (e) => {
         e.preventDefault();
         if (!pinInput || pinInput.length !== 4) {
@@ -290,13 +395,20 @@
         try {
           const res = await fetch(`/api/orders/${pinModalOrder.id}/verify-pin`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(auth?.token ? { 'Authorization': `Bearer ${auth.token}` } : {})
+            },
             body: JSON.stringify({ pin: pinInput })
           });
 
+          if (res.status === 401) {
+            handleDriverLogout('Sessão expirada. Entre novamente com seu PIN.');
+            return;
+          }
+
           const data = await res.json();
           if (res.ok && data.success) {
-            // Disparar confetes de sucesso
             if (window.confetti) {
               window.confetti({ particleCount: 80, spread: 70, origin: { y: 0.6 } });
             }
@@ -323,6 +435,78 @@
         setPinInput(prev => prev.slice(0, -1));
       };
 
+      // Tela de Login do Entregador com PIN
+      if (!auth || !auth.token) {
+        return (
+          <div className="flex flex-col min-h-screen max-w-md mx-auto w-full shadow-2xl bg-slate-950 border-x border-slate-900 p-6 justify-center">
+            <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl">
+              <div className="text-center mb-6">
+                <div className="w-16 h-16 rounded-3xl bg-gradient-to-tr from-red-600 to-orange-500 text-white flex items-center justify-center text-3xl mx-auto shadow-lg shadow-red-950/50 mb-3">
+                  🛵
+                </div>
+                <h1 className="text-xl font-black text-white tracking-tight">App do Entregador</h1>
+                <p className="text-xs text-slate-400 mt-1">{store?.name || 'Carregando restaurante...'}</p>
+              </div>
+
+              {drivers.length === 0 ? (
+                <div className="p-4 rounded-2xl bg-slate-950 border border-slate-800 text-center text-xs text-slate-400 space-y-2">
+                  <p className="font-bold text-slate-200">Nenhum entregador cadastrado nesta loja.</p>
+                  <p>Peça ao gerente para cadastrar seu perfil na aba Motoboys do KDS.</p>
+                </div>
+              ) : (
+                <form onSubmit={handleDriverLogin} className="space-y-4">
+                  <div>
+                    <label htmlFor="driverSelect" className="block text-xs font-bold text-slate-300 mb-1.5">Seu Nome</label>
+                    <select
+                      id="driverSelect"
+                      value={loginDriverId}
+                      onChange={e => setLoginDriverId(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-3 text-sm font-bold text-white focus:outline-none focus:border-red-500"
+                    >
+                      {drivers.map(d => (
+                        <option key={d.id} value={d.id}>
+                          {d.name} ({d.vehicle || 'Moto'})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label htmlFor="driverPinInput" className="block text-xs font-bold text-slate-300 mb-1.5">PIN de Acesso (4 dígitos)</label>
+                    <input
+                      id="driverPinInput"
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={4}
+                      required
+                      value={loginPin}
+                      onChange={e => setLoginPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-3 text-center text-2xl font-black tracking-[12px] text-white placeholder-slate-600 focus:outline-none focus:border-red-500"
+                    />
+                  </div>
+
+                  {loginError && (
+                    <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-300 text-xs font-bold text-center">
+                      {loginError}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={isLoggingIn}
+                    className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-red-600 to-orange-500 hover:from-red-500 hover:to-orange-400 text-white font-black text-sm shadow-lg shadow-red-950/50 transition flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    <i className="fa-solid fa-right-to-bracket"></i>
+                    <span>{isLoggingIn ? 'Validando PIN...' : 'Entrar em Serviço'}</span>
+                  </button>
+                </form>
+              )}
+            </div>
+          </div>
+        );
+      }
+
       return (
         <div className="flex flex-col min-h-screen max-w-md mx-auto w-full shadow-2xl bg-slate-950 border-x border-slate-900">
           
@@ -345,44 +529,52 @@
           {/* HEADER DO ENTREGADOR */}
           <header className="bg-slate-900 border-b border-slate-800 p-4 sticky top-0 z-20 shadow-md">
             
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-3">
-                <div className="w-11 h-11 rounded-2xl bg-red-600 text-white flex items-center justify-center font-black text-xl shadow-md shadow-red-950/40">
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-11 h-11 rounded-2xl bg-red-600 text-white flex items-center justify-center font-black text-xl shadow-md shadow-red-950/40 shrink-0">
                   🛵
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <select
-                      value={selectedDriverId}
-                      onChange={e => handleSelectDriver(e.target.value)}
-                      className="bg-transparent text-white font-extrabold text-sm focus:outline-none cursor-pointer border-b border-dashed border-slate-700 pb-0.5"
-                    >
-                      {drivers.map(d => (
-                        <option key={d.id} value={d.id} className="bg-slate-900 text-white">
-                          {d.name}
-                        </option>
-                      ))}
-                    </select>
+                    <span className="text-white font-extrabold text-sm truncate">{currentDriver?.name || 'Entregador'}</span>
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-0.5 font-medium">
+                  <p className="text-[11px] text-slate-400 mt-0.5 font-medium truncate">
                     {store?.name || 'Carregando Loja...'}
                   </p>
                 </div>
               </div>
 
-              {/* Status Online */}
-              <button
-                onClick={() => setIsOnline(!isOnline)}
-                className={`px-3 py-1.5 rounded-full text-xs font-black flex items-center gap-1.5 transition ${
-                  isOnline
-                    ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                    : 'bg-slate-800 text-slate-400 border border-slate-700'
-                }`}
-              >
-                <span className={`w-2 h-2 rounded-full ${isOnline ? 'bg-emerald-400 animate-ping' : 'bg-slate-600'}`}></span>
-                <span>{isOnline ? 'ONLINE' : 'PAUSA'}</span>
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {/* Status Online */}
+                <button
+                  onClick={handleToggleOnline}
+                  disabled={isUpdatingStatus}
+                  className={`px-3 py-1.5 rounded-full text-xs font-black flex items-center gap-1.5 transition ${
+                    isOnline
+                      ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                      : 'bg-slate-800 text-slate-400 border border-slate-700'
+                  }`}
+                >
+                  <span className={`w-2 h-2 rounded-full ${isOnline ? 'bg-emerald-400 animate-ping' : 'bg-slate-600'}`}></span>
+                  <span>{isOnline ? 'ONLINE' : 'PAUSA'}</span>
+                </button>
+                <button
+                  onClick={() => handleDriverLogout('Você saiu da sua conta de entregador.')}
+                  className="w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition"
+                  title="Sair"
+                  aria-label="Sair"
+                >
+                  <i className="fa-solid fa-right-from-bracket text-xs"></i>
+                </button>
+              </div>
             </div>
+
+            {gpsError && (
+              <div className="mb-3 px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[11px] font-bold flex items-center gap-2">
+                <i className="fa-solid fa-location-crosshairs shrink-0"></i>
+                <span>{gpsError}</span>
+              </div>
+            )}
 
             {/* Resumo da Noite */}
             <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-800/80 text-center">

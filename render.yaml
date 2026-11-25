@@ -6,16 +6,24 @@ services:
   - type: web
     name: delivery-saas
     runtime: node
-    plan: free
+    plan: starter # Plano com disco persistente obrigatório para SQLite em produção
     region: oregon # ou frankfurt
     buildCommand: "npm ci && npm run build"
     startCommand: node server/index.js
     healthCheckPath: /api/health
+    disk:
+      name: sqlite-data
+      mountPath: /app/data
+      sizeGB: 1
     envVars:
       - key: NODE_ENV
         value: production
       - key: PORT
         value: 10000 # Porta padrão do Render
+      - key: TZ
+        value: America/Sao_Paulo
+      - key: DB_PATH
+        value: /app/data/delivery.db
       - key: SUPERADMIN_EMAIL
         value: admin@delivery.com.br
       - key: SUPERADMIN_PASSWORD
@@ -23,4 +31,8 @@ services:
       - key: ASAAS_WEBHOOK_TOKEN
         generateValue: true
       - key: ASAAS_ENV
-        value: SANDBOX
+        value: sandbox # Troque para production ao configurar ASAAS_API_KEY live
+      - key: ASAAS_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

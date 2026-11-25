@@ -157,6 +157,7 @@ try { db.exec('ALTER TABLE tenants ADD COLUMN allow_pickup INTEGER DEFAULT 1;');
 try { db.exec('ALTER TABLE drivers ADD COLUMN fee_per_delivery REAL DEFAULT 6.00;'); } catch (e) {}
 try { db.exec('ALTER TABLE drivers ADD COLUMN lat REAL DEFAULT -23.55052;'); } catch (e) {}
 try { db.exec('ALTER TABLE drivers ADD COLUMN lng REAL DEFAULT -46.633308;'); } catch (e) {}
+try { db.exec('ALTER TABLE drivers ADD COLUMN pin_hash TEXT;'); } catch (e) {}
 try { db.exec('ALTER TABLE orders ADD COLUMN lat REAL;'); } catch (e) {}
 try { db.exec('ALTER TABLE orders ADD COLUMN lng REAL;'); } catch (e) {}
 try { db.exec('ALTER TABLE orders ADD COLUMN payment_id TEXT;'); } catch (e) {}
@@ -258,7 +259,25 @@ db.exec(`
 try { db.exec("ALTER TABLE orders ADD COLUMN table_number INTEGER DEFAULT 0;"); } catch (e) {}
 try { db.exec("ALTER TABLE orders ADD COLUMN order_type TEXT DEFAULT 'DELIVERY';"); } catch (e) {}
 
-try { db.exec(`UPDATE tenants SET password_hash = '${hashPassword("123456")}' WHERE password_hash IS NULL;`); } catch (e) {}
+if (!IS_PROD) {
+  try { db.exec(`UPDATE tenants SET password_hash = '${hashPassword("123456")}' WHERE password_hash IS NULL;`); } catch (e) {}
+}
+
+// Migração segura: converter PINs em texto plano de store_users para scrypt
+try {
+  const plainPinUsers = db.prepare("SELECT id, pin FROM store_users WHERE pin IS NOT NULL AND pin NOT LIKE 'scrypt$%'").all();
+  for (const u of plainPinUsers) {
+    db.prepare('UPDATE store_users SET pin = ? WHERE id = ?').run(hashPassword(String(u.pin).trim()), u.id);
+  }
+} catch (e) {}
+
+// Migração segura: inicializar PIN padrão '1234' para entregadores sem pin_hash apenas fora de produção
+if (!IS_PROD) {
+  try {
+    const defaultDriverHash = hashPassword('1234');
+    db.prepare("UPDATE drivers SET pin_hash = ? WHERE pin_hash IS NULL OR pin_hash = ''").run(defaultDriverHash);
+  } catch (e) {}
+}
 
 // ─── NOVAS TABELAS: Cupons + Horários de Funcionamento ───
 db.exec(`
@@ -290,15 +309,19 @@ db.exec(`
     type TEXT NOT NULL,
     slug TEXT,
     subject TEXT,
+    role TEXT DEFAULT 'ADMIN',
+    store_user_id TEXT,
     expires_at INTEGER NOT NULL,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
   );
 `);
 
-// Migração: coluna is_open e cep para tenants
+// Migração: coluna is_open, cep para tenants e role/store_user_id para sessions
 try { db.exec('ALTER TABLE tenants ADD COLUMN is_open INTEGER DEFAULT 1;'); } catch (e) {}
 try { db.exec('ALTER TABLE tenants ADD COLUMN cep TEXT;'); } catch (e) {}
-try { db.exec('DELETE FROM sessions WHERE expires_at < ?').run(Date.now()); } catch (e) {}
+try { db.exec("ALTER TABLE sessions ADD COLUMN role TEXT DEFAULT 'ADMIN';"); } catch (e) {}
+try { db.exec('ALTER TABLE sessions ADD COLUMN store_user_id TEXT;'); } catch (e) {}
+try { db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now()); } catch (e) {}
 
 function getClientIp(req) {
   const xff = req.headers['x-forwarded-for'];
@@ -330,14 +353,14 @@ function sendRateLimited(res) {
   res.end(JSON.stringify({ error: 'Muitas tentativas. Aguarde alguns instantes e tente novamente.' }));
 }
 
-function createSession({ type, slug = null, subject = null, ttlMs = 7 * 24 * 3600 * 1000 }) {
-  const prefix = type === 'SUPERADMIN' ? 'sa_' : type === 'CUSTOMER' ? 'cust_' : 'tok_';
+function createSession({ type, slug = null, subject = null, role = 'ADMIN', storeUserId = null, ttlMs = 7 * 24 * 3600 * 1000 }) {
+  const prefix = type === 'SUPERADMIN' ? 'sa_' : type === 'CUSTOMER' ? 'cust_' : type === 'DRIVER' ? 'drv_' : 'tok_';
   const token = prefix + crypto.randomBytes(24).toString('hex');
   const expiresAt = Date.now() + ttlMs;
-  db.prepare('INSERT INTO sessions (token, type, slug, subject, expires_at) VALUES (?, ?, ?, ?, ?)').run(
-    token, type, slug, subject, expiresAt
+  db.prepare('INSERT INTO sessions (token, type, slug, subject, role, store_user_id, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+    token, type, slug, subject, role, storeUserId, expiresAt
   );
-  const sess = { token, type, slug, subject, expiresAt, loggedAt: Date.now() };
+  const sess = { token, type, slug, subject, role, storeUserId, expiresAt, loggedAt: Date.now() };
   activeSessions.set(token, sess);
   return sess;
 }
@@ -354,9 +377,17 @@ function getSessionFromReq(req) {
   if (!token) return null;
   let sess = activeSessions.get(token);
   if (!sess) {
-    const row = db.prepare('SELECT token, type, slug, subject, expires_at FROM sessions WHERE token = ?').get(token);
+    const row = db.prepare('SELECT token, type, slug, subject, role, store_user_id, expires_at FROM sessions WHERE token = ?').get(token);
     if (!row) return null;
-    sess = { token: row.token, type: row.type, slug: row.slug, subject: row.subject, expiresAt: row.expires_at };
+    sess = {
+      token: row.token,
+      type: row.type,
+      slug: row.slug,
+      subject: row.subject,
+      role: row.role || 'ADMIN',
+      storeUserId: row.store_user_id || null,
+      expiresAt: row.expires_at
+    };
     activeSessions.set(token, sess);
   }
   if (Date.now() > sess.expiresAt) {
@@ -377,7 +408,7 @@ function requireSuperAdmin(req, res) {
   return sess;
 }
 
-function requireTenantAuth(req, res, targetSlug = null) {
+function requireTenantAuth(req, res, targetSlug = null, allowedRoles = null) {
   const sess = getSessionFromReq(req);
   if (!sess) {
     res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -385,7 +416,33 @@ function requireTenantAuth(req, res, targetSlug = null) {
     return null;
   }
   if (sess.type === 'SUPERADMIN') return sess;
-  if (sess.type === 'TENANT' && (!targetSlug || sess.slug === targetSlug)) return sess;
+  if (sess.type === 'TENANT' && (!targetSlug || sess.slug === targetSlug)) {
+    if (Array.isArray(allowedRoles) && allowedRoles.length > 0) {
+      const userRole = String(sess.role || 'ADMIN').toUpperCase();
+      if (!allowedRoles.includes(userRole)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Permissão insuficiente para esta operação.' }));
+        return null;
+      }
+    }
+    return sess;
+  }
+  res.writeHead(403, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: 'Acesso negado para esta loja.' }));
+  return null;
+}
+
+function requireDriverOrTenantAuth(req, res, targetSlug = null) {
+  const sess = getSessionFromReq(req);
+  if (!sess) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Autenticação do entregador ou loja obrigatória.' }));
+    return null;
+  }
+  if (sess.type === 'SUPERADMIN') return sess;
+  if ((sess.type === 'TENANT' || sess.type === 'DRIVER') && (!targetSlug || sess.slug === targetSlug)) {
+    return sess;
+  }
   res.writeHead(403, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ error: 'Acesso negado para esta loja.' }));
   return null;
@@ -413,6 +470,64 @@ function safeCompareSecret(a, b) {
   const bufB = Buffer.from(String(b || ''), 'utf8');
   if (!bufA.length || bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getSaoPauloNow() {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Sao_Paulo',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(new Date());
+  const map = {};
+  for (const p of parts) map[p.type] = p.value;
+  const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  const hh = map.hour === '24' ? '00' : String(map.hour || '00').padStart(2, '0');
+  const mm = String(map.minute || '00').padStart(2, '0');
+  return {
+    dayOfWeek: dayMap[map.weekday] ?? new Date().getDay(),
+    currentTime: `${hh}:${mm}`
+  };
+}
+
+function isWithinHours(currentTime, openTime, closeTime) {
+  if (!openTime || !closeTime) return true;
+  if (openTime <= closeTime) {
+    return currentTime >= openTime && currentTime <= closeTime;
+  }
+  return currentTime >= openTime || currentTime <= closeTime;
+}
+
+function getAuthoritativeOptionGroups(product) {
+  if (product && product.options_json) {
+    try {
+      const parsed = typeof product.options_json === 'string' ? JSON.parse(product.options_json) : product.options_json;
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    } catch (e) {}
+  }
+  const cat = String(product?.category || '').toLowerCase();
+  if (cat.includes('burger') || cat.includes('hambur') || cat.includes('lanche')) {
+    return [
+      { id: 'meat_point', name: 'Ponto da Carne', items: [{ id: 'mp_1', name: 'Ao Ponto (Suculento)', price: 0 }, { id: 'mp_2', name: 'Bem Passado', price: 0 }, { id: 'mp_3', name: 'Mal Passado', price: 0 }] },
+      { id: 'addons', name: 'Turbine seu Lanche (Adicionais)', items: [{ id: 'ad_1', name: 'Bacon Crocante Extra', price: 5.00 }, { id: 'ad_2', name: 'Queijo Cheddar Extra', price: 4.50 }, { id: 'ad_3', name: 'Maionese Verde da Casa', price: 3.00 }, { id: 'ad_4', name: 'Cebola Caramelizada', price: 3.50 }] }
+    ];
+  }
+  if (cat.includes('pizza')) {
+    return [
+      { id: 'borda', name: 'Borda Recheada', items: [{ id: 'b_0', name: 'Sem borda recheada', price: 0 }, { id: 'b_1', name: 'Borda de Catupiry Original', price: 10.00 }, { id: 'b_2', name: 'Borda de Cheddar Cremoso', price: 10.00 }, { id: 'b_3', name: 'Borda de Chocolate ao Leite', price: 12.00 }] },
+      { id: 'adicionais_pizza', name: 'Adicionais Especiais', items: [{ id: 'ap_1', name: 'Bacon Fatiado Extra', price: 6.00 }, { id: 'ap_2', name: 'Alho Frito Dourado', price: 4.00 }, { id: 'ap_3', name: 'Mussarela Dupla', price: 8.00 }] }
+    ];
+  }
+  if (cat.includes('açaí') || cat.includes('acai')) {
+    return [
+      { id: 'frutas', name: 'Escolha suas Frutas', items: [{ id: 'f_1', name: 'Banana Fatiada', price: 0 }, { id: 'f_2', name: 'Morango Fresco', price: 3.00 }, { id: 'f_3', name: 'Kiwi', price: 3.00 }] },
+      { id: 'caldas', name: 'Acompanhamentos & Caldas', items: [{ id: 'c_1', name: 'Leite Ninho em Pó', price: 0 }, { id: 'c_2', name: 'Leite Condensado', price: 0 }, { id: 'c_3', name: 'Nutella Pura Extra', price: 5.00 }, { id: 'c_4', name: 'Paçoca Rolha', price: 0 }] }
+    ];
+  }
+  return [
+    { id: 'obs_extras', name: 'Acompanhamentos Opcionais', items: [{ id: 'ge_1', name: 'Talheres e Guardanapos', price: 0 }, { id: 'ge_2', name: 'Sachês de Molho Extra', price: 1.50 }] }
+  ];
 }
 
 function haversineKm(lat1, lng1, lat2, lng2) {
@@ -757,8 +872,16 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('Access-Control-Allow-Origin', reqOrigin);
       res.setHeader('Vary', 'Origin');
     }
-  } else {
+  } else if (!IS_PROD) {
     res.setHeader('Access-Control-Allow-Origin', '*');
+  } else if (reqOrigin) {
+    try {
+      const originUrl = new URL(reqOrigin);
+      if (originUrl.host === req.headers.host) {
+        res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+        res.setHeader('Vary', 'Origin');
+      }
+    } catch (e) {}
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-auth-token, access_token');
@@ -848,6 +971,17 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ status: 'error', error: e.message }));
       return;
     }
+  }
+
+  // GET /api/public-config (Flags públicas seguras de ambiente para os frontends)
+  if (pathname === '/api/public-config' && method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      is_production: IS_PROD,
+      is_sandbox: !asaas.IS_ASAAS_PROD,
+      allow_test_otp: !IS_PROD || process.env.ALLOW_TEST_OTP === 'true'
+    }));
+    return;
   }
 
   // --- STREAM EM TEMPO REAL (SSE) ---
@@ -1021,7 +1155,8 @@ const server = http.createServer(async (req, res) => {
       } else {
         await whatsapp.sendWhatsAppMessage({
           phone: rawPhone,
-          message: `🔐 Seu código de verificação LivreFood é: *${otpCode}*. Válido por 15 minutos.`
+          message: `🔐 Seu código de verificação LivreFood é: *${otpCode}*. Válido por 15 minutos.`,
+          requireDelivery: !allowTestOtp
         });
       }
 
@@ -1290,6 +1425,13 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      const rawPassword = String(data.password || '');
+      if (rawPassword.length < 8) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'A senha da loja deve ter no mínimo 8 caracteres.' }));
+        return;
+      }
+
       const slug = data.slug.toLowerCase().replace(/[^a-z0-9-]/g, '');
       if (slug.length < 3) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -1315,7 +1457,7 @@ const server = http.createServer(async (req, res) => {
       });
 
       // 1. Inserir Loja no Banco Multi-Tenant
-      const passHash = data.password ? hashPassword(data.password) : hashPassword('123456');
+      const passHash = hashPassword(rawPassword);
       db.prepare(`
         INSERT INTO tenants (
           id, slug, name, phone, segment, plan_price, subscription_status,
@@ -1357,11 +1499,12 @@ const server = http.createServer(async (req, res) => {
       insertZone.run('z_' + tenantId + '_2', slug, 'Bairros Vizinhos', 8.00, 35.00, '35-45 min');
       insertZone.run('z_' + tenantId + '_3', slug, 'Região Expandida', 12.00, 50.00, '45-55 min');
 
-      // 4. Inserir Primeiro Motoboy de Teste da Loja
+      // 4. Inserir Primeiro Motoboy de Teste da Loja com PIN protegido
+      const starterDriverPinHash = hashPassword(String(data.driver_pin || '1234').trim());
       db.prepare(`
-        INSERT INTO drivers (id, tenant_slug, name, phone, vehicle, fee_per_delivery, status)
-        VALUES (?, ?, ?, ?, ?, ?, 'AVAILABLE')
-      `).run('d_' + tenantId + '_1', slug, 'Carlos Eduardo (Entregador)', data.phone.trim(), 'Honda CG 160', 6.00);
+        INSERT INTO drivers (id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, pin_hash)
+        VALUES (?, ?, ?, ?, ?, ?, 'AVAILABLE', ?)
+      `).run('d_' + tenantId + '_1', slug, 'Carlos Eduardo (Entregador)', data.phone.trim(), 'Honda CG 160', 6.00, starterDriverPinHash);
 
       broadcastEvent('TENANT_CREATED', { id: tenantId, slug, name: data.name, segment: data.segment });
 
@@ -1393,7 +1536,7 @@ const server = http.createServer(async (req, res) => {
   // GET /api/:slug/subscription-status
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/subscription-status$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER', 'KITCHEN'])) return;
     const tenant = db.prepare('SELECT id, slug, name, plan_price, subscription_status, subscription_id, subscription_cycle, subscription_billing_type, subscription_paid_at, trial_ends_at FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -1408,7 +1551,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/subscribe (Gerar Assinatura Mensal/Anual Asaas)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/subscribe$/) && method === 'POST') {
     const slug = pathname.split('/')[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
     try {
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
@@ -1470,7 +1613,7 @@ const server = http.createServer(async (req, res) => {
         subscriptionStatus: newStatus
       }));
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Erro ao gerar assinatura: ' + err.message }));
     }
     return;
@@ -1481,8 +1624,8 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/simulate-subscription-payment (Aprovação Instantânea em Modo Teste)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/simulate-subscription-payment$/) && method === 'POST') {
     const slug = pathname.split('/')[2];
-    if (!requireTenantAuth(req, res, slug)) return;
-    if (IS_PROD && String(asaas.ASAAS_ENV || '').toLowerCase() === 'production') {
+    if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
+    if (IS_PROD && asaas.IS_ASAAS_PROD) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Simulação de assinatura desabilitada em produção.' }));
       return;
@@ -1632,7 +1775,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/delivery-zones (Criar nova zona/bairro)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/delivery-zones$/) && method === 'POST') {
     const slug = pathname.split('/')[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     try {
       const data = await parseJsonBody(req);
       if (!data.name) {
@@ -1677,7 +1820,7 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Zona não encontrada' }));
         return;
       }
-      if (!requireTenantAuth(req, res, zone.tenant_slug)) return;
+      if (!requireTenantAuth(req, res, zone.tenant_slug, ['ADMIN', 'CASHIER'])) return;
       const data = await parseJsonBody(req);
       const newActive = data.is_active !== undefined ? (data.is_active ? 1 : 0) : (data.toggle ? (zone.is_active === 1 ? 0 : 1) : zone.is_active);
       const newFee = data.fee !== undefined ? parseFloat(data.fee) : zone.fee;
@@ -1715,7 +1858,7 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: 'Zona não encontrada' }));
       return;
     }
-    if (!requireTenantAuth(req, res, zone.tenant_slug)) return;
+    if (!requireTenantAuth(req, res, zone.tenant_slug, ['ADMIN', 'CASHIER'])) return;
     db.prepare('DELETE FROM delivery_zones WHERE id = ?').run(zoneId);
     broadcastEvent('ZONE_DELETED', { id: zoneId }, zone.tenant_slug);
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1730,7 +1873,7 @@ const server = http.createServer(async (req, res) => {
   // GET /api/:slug/coupons
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/coupons$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     const coupons = db.prepare('SELECT * FROM coupons WHERE tenant_slug = ? ORDER BY created_at DESC').all(slug);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(coupons));
@@ -1740,7 +1883,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/coupons (Criar cupom)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/coupons$/) && method === 'POST') {
     const slug = pathname.split('/')[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     try {
       const data = await parseJsonBody(req);
       if (!data.code || !data.discount_value) {
@@ -1828,7 +1971,7 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Cupom não encontrado' }));
         return;
       }
-      if (!requireTenantAuth(req, res, coupon.tenant_slug)) return;
+      if (!requireTenantAuth(req, res, coupon.tenant_slug, ['ADMIN', 'CASHIER'])) return;
       const data = await parseJsonBody(req);
       const newActive = data.is_active !== undefined ? (data.is_active ? 1 : 0) : coupon.is_active;
       db.prepare('UPDATE coupons SET is_active = ? WHERE id = ?').run(newActive, id);
@@ -1853,7 +1996,7 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: 'Cupom não encontrado' }));
       return;
     }
-    if (!requireTenantAuth(req, res, coupon.tenant_slug)) return;
+    if (!requireTenantAuth(req, res, coupon.tenant_slug, ['ADMIN', 'CASHIER'])) return;
     db.prepare('DELETE FROM coupons WHERE id = ?').run(id);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ success: true, id }));
@@ -1877,7 +2020,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/business-hours (Salvar horários - upsert completo)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/business-hours$/) && method === 'POST') {
     const slug = pathname.split('/')[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     try {
       const data = await parseJsonBody(req);
       // data.hours = [{ day_of_week: 0-6, open_time: "09:00", close_time: "23:00", is_active: 1 }]
@@ -1905,7 +2048,7 @@ const server = http.createServer(async (req, res) => {
   // PATCH /api/:slug/toggle-open (Abrir/fechar loja manualmente)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/toggle-open$/) && method === 'PATCH') {
     const slug = pathname.split('/')[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -1920,7 +2063,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // GET /api/:slug/store-status (Verifica se loja está aberta - usado pela PWA)
+  // GET /api/:slug/store-status (Verifica se loja está aberta no fuso America/Sao_Paulo - usado pela PWA)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/store-status$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
     const tenant = db.prepare('SELECT is_open, name FROM tenants WHERE slug = ?').get(slug);
@@ -1929,16 +2072,13 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: 'Loja não encontrada' }));
       return;
     }
-    // Verificar horário automático
-    const now = new Date();
-    const dayOfWeek = now.getDay(); // 0=Dom, 1=Seg...
-    const currentTime = now.toTimeString().slice(0, 5); // "HH:MM"
+    const { dayOfWeek, currentTime } = getSaoPauloNow();
     const todayHours = db.prepare('SELECT * FROM business_hours WHERE tenant_slug = ? AND day_of_week = ? AND is_active = 1').get(slug, dayOfWeek);
     
     let autoOpen = true;
     let schedule = null;
     if (todayHours) {
-      autoOpen = currentTime >= todayHours.open_time && currentTime <= todayHours.close_time;
+      autoOpen = isWithinHours(currentTime, todayHours.open_time, todayHours.close_time);
       schedule = { open: todayHours.open_time, close: todayHours.close_time };
     }
     const isOpen = tenant.is_open === 1 && autoOpen;
@@ -2212,7 +2352,7 @@ const server = http.createServer(async (req, res) => {
   const profileMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/profile$/);
   if (profileMatch && (method === 'PATCH' || method === 'PUT')) {
     const slug = profileMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
     try {
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
@@ -2267,7 +2407,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/plan (Alterar Plano SaaS: START, PRO, ENTERPRISE)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/plan$/) && method === 'POST') {
     const slug = pathname.split('/')[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
     try {
       const data = await parseJsonBody(req);
       const tier = String(data.plan_tier || 'PRO').toUpperCase();
@@ -2332,7 +2472,7 @@ const server = http.createServer(async (req, res) => {
       let slug = 'bella-italia';
       const match = pathname.match(/^\/api\/([a-z0-9-]+)\/products$/);
       if (match) slug = match[1];
-      if (!requireTenantAuth(req, res, slug)) return;
+      if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
 
       const data = await parseJsonBody(req);
       const parsedPrice = parseFloat(data.price);
@@ -2415,7 +2555,7 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: 'Produto não encontrado' }));
       return;
     }
-    if (!requireTenantAuth(req, res, product.tenant_slug)) return;
+    if (!requireTenantAuth(req, res, product.tenant_slug, ['ADMIN', 'CASHIER'])) return;
 
     const newPaused = product.is_paused === 1 ? 0 : 1;
     db.prepare('UPDATE products SET is_paused = ? WHERE id = ?').run(newPaused, prodId);
@@ -2438,7 +2578,7 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: 'Produto não encontrado' }));
       return;
     }
-    if (!requireTenantAuth(req, res, product.tenant_slug)) return;
+    if (!requireTenantAuth(req, res, product.tenant_slug, ['ADMIN', 'CASHIER'])) return;
     db.prepare('DELETE FROM products WHERE id = ?').run(prodId);
     broadcastEvent('PRODUCT_UPDATED', { deletedId: prodId }, product.tenant_slug);
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2452,6 +2592,50 @@ const server = http.createServer(async (req, res) => {
   // FROTA DE MOTOBOYS DA LOJA
   // ==========================================
 
+  // POST /api/:slug/drivers/login (Login do Motoboy com PIN protegido por scrypt)
+  const driverLoginMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/drivers\/login$/);
+  if (driverLoginMatch && method === 'POST') {
+    const slug = driverLoginMatch[1];
+    if (!checkRateLimit('driver_login', `${clientIp}:${slug}`, 10, 15 * 60 * 1000)) {
+      return sendRateLimited(res);
+    }
+    try {
+      const data = await parseJsonBody(req);
+      const pin = String(data.pin || '').trim();
+      const driverId = String(data.driverId || '').trim();
+      const rawPhone = String(data.phone || '').replace(/\D/g, '');
+
+      if (!pin || (!driverId && !rawPhone)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Selecione o entregador (ou informe telefone) e digite o PIN.' }));
+        return;
+      }
+
+      let driver = null;
+      if (driverId) {
+        driver = db.prepare('SELECT * FROM drivers WHERE id = ? AND tenant_slug = ?').get(driverId, slug);
+      } else {
+        const list = db.prepare('SELECT * FROM drivers WHERE tenant_slug = ?').all(slug);
+        driver = list.find(d => String(d.phone || '').replace(/\D/g, '') === rawPhone) || null;
+      }
+
+      if (!driver || !driver.pin_hash || !verifyPassword(pin, driver.pin_hash)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'PIN de entregador inválido.' }));
+        return;
+      }
+
+      const sess = createSession({ type: 'DRIVER', slug, subject: driver.id, role: 'DRIVER' });
+      const { pin_hash, ...safeDriver } = driver;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, token: sess.token, driver: safeDriver }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
   // GET /api/:slug/drivers
   if ((pathname.endsWith('/drivers') || pathname === '/api/drivers') && method === 'GET') {
     let slug = 'bella-italia';
@@ -2459,18 +2643,21 @@ const server = http.createServer(async (req, res) => {
     if (match) slug = match[1];
 
     const sess = getSessionFromReq(req);
-    const isAuth = !!sess && (sess.type === 'SUPERADMIN' || (sess.type === 'TENANT' && sess.slug === slug));
-    const drivers = db.prepare('SELECT * FROM drivers WHERE tenant_slug = ? ORDER BY name').all(slug);
-    const result = isAuth ? drivers : drivers.map(d => ({
-      id: d.id,
-      tenant_slug: d.tenant_slug,
-      name: d.name,
-      vehicle: d.vehicle,
-      fee_per_delivery: d.fee_per_delivery,
-      status: d.status,
-      lat: d.lat,
-      lng: d.lng
-    }));
+    const isStoreAuth = !!sess && (sess.type === 'SUPERADMIN' || (sess.type === 'TENANT' && sess.slug === slug));
+    const isDriverAuth = !!sess && sess.type === 'DRIVER' && sess.slug === slug;
+    const drivers = db.prepare('SELECT id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, lat, lng FROM drivers WHERE tenant_slug = ? ORDER BY name').all(slug);
+    const result = isStoreAuth
+      ? drivers
+      : drivers.map(d => {
+          if (isDriverAuth && d.id === sess.subject) return d;
+          return {
+            id: d.id,
+            tenant_slug: d.tenant_slug,
+            name: d.name,
+            vehicle: d.vehicle,
+            status: d.status
+          };
+        });
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(result));
     return;
@@ -2484,7 +2671,7 @@ const server = http.createServer(async (req, res) => {
       let slug = 'bella-italia';
       const match = pathname.match(/^\/api\/([a-z0-9-]+)\/drivers$/);
       if (match) slug = match[1];
-      if (!requireTenantAuth(req, res, slug)) return;
+      if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
 
       const data = await parseJsonBody(req);
       if (!data.name) {
@@ -2497,10 +2684,12 @@ const server = http.createServer(async (req, res) => {
       const tenant = db.prepare('SELECT lat, lng FROM tenants WHERE slug = ?').get(slug);
       const baseLat = tenant ? tenant.lat : -23.55052;
       const baseLng = tenant ? tenant.lng : -46.633308;
+      const rawPin = String(data.pin || '1234').trim();
+      const pinHash = hashPassword(rawPin);
 
       db.prepare(`
-        INSERT INTO drivers (id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, lat, lng)
-        VALUES (?, ?, ?, ?, ?, ?, 'AVAILABLE', ?, ?)
+        INSERT INTO drivers (id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, lat, lng, pin_hash)
+        VALUES (?, ?, ?, ?, ?, ?, 'AVAILABLE', ?, ?, ?)
       `).run(
         id,
         slug,
@@ -2509,10 +2698,11 @@ const server = http.createServer(async (req, res) => {
         data.vehicle || 'Moto',
         parseFloat(data.fee_per_delivery) || 6.00,
         baseLat + (Math.random() - 0.5) * 0.01,
-        baseLng + (Math.random() - 0.5) * 0.01
+        baseLng + (Math.random() - 0.5) * 0.01,
+        pinHash
       );
 
-      const created = db.prepare('SELECT * FROM drivers WHERE id = ?').get(id);
+      const created = db.prepare('SELECT id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, lat, lng FROM drivers WHERE id = ?').get(id);
       broadcastEvent('DRIVERS_UPDATED', { action: 'CREATED', driver: created }, slug);
 
       res.writeHead(201, { 'Content-Type': 'application/json' });
@@ -2526,6 +2716,60 @@ const server = http.createServer(async (req, res) => {
 
 
 
+  // PATCH /api/drivers/:id/status (Atualizar status online/pausa do motoboy ou redefinir PIN pela loja)
+  if (pathname.startsWith('/api/drivers/') && pathname.endsWith('/status') && method === 'PATCH') {
+    const parts = pathname.split('/');
+    const driverId = parts[3];
+    try {
+      const driver = db.prepare('SELECT id, tenant_slug, name, vehicle, status, fee_per_delivery FROM drivers WHERE id = ?').get(driverId);
+      if (!driver) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Motoboy não encontrado.' }));
+        return;
+      }
+      const sess = requireDriverOrTenantAuth(req, res, driver.tenant_slug);
+      if (!sess) return;
+      if (sess.type === 'DRIVER' && sess.subject !== driverId) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Entregador só pode alterar o próprio status.' }));
+        return;
+      }
+
+      const data = await parseJsonBody(req);
+      let nextStatus = driver.status;
+      if (data.status !== undefined) {
+        const candidate = String(data.status).toUpperCase();
+        if (!['AVAILABLE', 'BUSY', 'OFFLINE'].includes(candidate)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Status inválido. Use AVAILABLE, BUSY ou OFFLINE.' }));
+          return;
+        }
+        nextStatus = candidate;
+      }
+
+      if (data.pin !== undefined && sess.type !== 'DRIVER') {
+        const newPin = String(data.pin).trim();
+        if (newPin.length < 4) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'O PIN deve ter pelo menos 4 dígitos.' }));
+          return;
+        }
+        db.prepare('UPDATE drivers SET status = ?, pin_hash = ? WHERE id = ?').run(nextStatus, hashPassword(newPin), driverId);
+      } else {
+        db.prepare('UPDATE drivers SET status = ? WHERE id = ?').run(nextStatus, driverId);
+      }
+
+      const updated = db.prepare('SELECT id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, lat, lng FROM drivers WHERE id = ?').get(driverId);
+      broadcastEvent('DRIVERS_UPDATED', { action: 'STATUS_UPDATED', driver: updated }, driver.tenant_slug);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, driver: updated }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
+    }
+    return;
+  }
+
   
 
   // DELETE /api/drivers/:id (Remover motoboy da loja)
@@ -2538,7 +2782,7 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: 'Motoboy não encontrado' }));
       return;
     }
-    if (!requireTenantAuth(req, res, driver.tenant_slug)) return;
+    if (!requireTenantAuth(req, res, driver.tenant_slug, ['ADMIN', 'CASHIER'])) return;
     db.prepare('DELETE FROM drivers WHERE id = ?').run(driverId);
     broadcastEvent('DRIVERS_UPDATED', { action: 'DELETED', driverId }, driver.tenant_slug);
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2548,11 +2792,24 @@ const server = http.createServer(async (req, res) => {
 
   
 
-  // POST /api/drivers/:id/location (Atualizar GPS do motoboy)
+  // POST /api/drivers/:id/location (Atualizar GPS do motoboy autenticado)
   if (pathname.startsWith('/api/drivers/') && pathname.endsWith('/location') && method === 'POST') {
     const parts = pathname.split('/');
     const driverId = parts[3];
     try {
+      const driver = db.prepare('SELECT id, tenant_slug FROM drivers WHERE id = ?').get(driverId);
+      if (!driver) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Motoboy não encontrado.' }));
+        return;
+      }
+      const sess = requireDriverOrTenantAuth(req, res, driver.tenant_slug);
+      if (!sess) return;
+      if (sess.type === 'DRIVER' && sess.subject !== driverId) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Entregador só pode atualizar a própria localização.' }));
+        return;
+      }
       const body = await parseJsonBody(req);
       const lat = Number(body.lat);
       const lng = Number(body.lng);
@@ -2561,18 +2818,12 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Coordenadas inválidas.' }));
         return;
       }
-      const driver = db.prepare('SELECT id, tenant_slug FROM drivers WHERE id = ?').get(driverId);
-      if (!driver) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Motoboy não encontrado.' }));
-        return;
-      }
       db.prepare('UPDATE drivers SET lat = ?, lng = ? WHERE id = ?').run(lat, lng, driverId);
       broadcastEvent('DRIVER_LOCATION_UPDATED', { driverId, lat, lng }, driver.tenant_slug);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, driverId, lat, lng }));
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
     }
     return;
@@ -2585,7 +2836,7 @@ const server = http.createServer(async (req, res) => {
   // GET /api/:slug/settlement (Fechamento financeiro da noite por motoboy - sem N+1)
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/settlement$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     const rows = db.prepare(`
       SELECT d.id, d.name, d.vehicle, d.phone, d.fee_per_delivery,
              COUNT(o.id) as deliveries_count
@@ -2638,28 +2889,49 @@ const server = http.createServer(async (req, res) => {
 
     const view = parsedUrl.searchParams.get('view');
     if (view === 'driver') {
-      const activeOrders = db.prepare(`
-        SELECT id, tenant_slug, order_number, customer_name, customer_address, neighborhood,
-               total, payment_method, payment_status, status, driver_id, route_stop,
-               delivery_mode, lat, lng, created_at
-        FROM orders
-        WHERE tenant_slug = ? AND status IN ('IN_TRANSIT', 'READY_FOR_PICKUP')
-        ORDER BY route_stop ASC, created_at DESC
-        LIMIT 100
-      `).all(slug);
-      const deliveredToday = db.prepare(`
-        SELECT id, tenant_slug, order_number, status, driver_id, created_at
-        FROM orders
-        WHERE tenant_slug = ? AND status = 'DELIVERED' AND date(created_at) = date('now')
-        ORDER BY created_at DESC
-        LIMIT 200
-      `).all(slug);
+      const sess = requireDriverOrTenantAuth(req, res, slug);
+      if (!sess) return;
+      const isDriver = sess.type === 'DRIVER';
+      const activeOrders = isDriver
+        ? db.prepare(`
+            SELECT id, tenant_slug, order_number, customer_name, customer_address, neighborhood,
+                   total, payment_method, payment_status, status, driver_id, route_stop,
+                   delivery_mode, lat, lng, created_at
+            FROM orders
+            WHERE tenant_slug = ? AND driver_id = ? AND status IN ('IN_TRANSIT', 'READY_FOR_PICKUP')
+            ORDER BY route_stop ASC, created_at DESC
+            LIMIT 100
+          `).all(slug, sess.subject)
+        : db.prepare(`
+            SELECT id, tenant_slug, order_number, customer_name, customer_address, neighborhood,
+                   total, payment_method, payment_status, status, driver_id, route_stop,
+                   delivery_mode, lat, lng, created_at
+            FROM orders
+            WHERE tenant_slug = ? AND status IN ('IN_TRANSIT', 'READY_FOR_PICKUP')
+            ORDER BY route_stop ASC, created_at DESC
+            LIMIT 100
+          `).all(slug);
+      const deliveredToday = isDriver
+        ? db.prepare(`
+            SELECT id, tenant_slug, order_number, status, driver_id, created_at
+            FROM orders
+            WHERE tenant_slug = ? AND driver_id = ? AND status = 'DELIVERED' AND date(created_at) = date('now')
+            ORDER BY created_at DESC
+            LIMIT 200
+          `).all(slug, sess.subject)
+        : db.prepare(`
+            SELECT id, tenant_slug, order_number, status, driver_id, created_at
+            FROM orders
+            WHERE tenant_slug = ? AND status = 'DELIVERED' AND date(created_at) = date('now')
+            ORDER BY created_at DESC
+            LIMIT 200
+          `).all(slug);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify([...activeOrders, ...deliveredToday]));
       return;
     }
 
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER', 'KITCHEN'])) return;
 
     const limitParam = parseInt(parsedUrl.searchParams.get('limit') || '100', 10);
     const limit = Math.min(Math.max(isNaN(limitParam) ? 100 : limitParam, 1), 200);
@@ -2737,6 +3009,15 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      // Validar horário automático de funcionamento no fuso America/Sao_Paulo
+      const { dayOfWeek, currentTime } = getSaoPauloNow();
+      const todayHours = db.prepare('SELECT * FROM business_hours WHERE tenant_slug = ? AND day_of_week = ? AND is_active = 1').get(slug, dayOfWeek);
+      if (todayHours && !isWithinHours(currentTime, todayHours.open_time, todayHours.close_time)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `Esta loja está fora do horário de funcionamento (${todayHours.open_time} às ${todayHours.close_time}).` }));
+        return;
+      }
+
       const data = await parseJsonBody(req);
 
       // B-01: Normalizar campo items — aceita tanto `items` (array) quanto `items_json` (string JSON)
@@ -2764,9 +3045,11 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      // Validação de preços e quantidades dos itens contra o catálogo da loja (previne adulteração de preço)
-      const catalogRows = db.prepare('SELECT id, price, is_paused FROM products WHERE tenant_slug = ?').all(slug);
+      // Validação autoritativa de preços, opcionais e quantidades contra o catálogo da loja
+      const catalogRows = db.prepare('SELECT id, price, is_paused, category, options_json FROM products WHERE tenant_slug = ?').all(slug);
       const catalogMap = new Map(catalogRows.map(p => [p.id, p]));
+      let computedSubtotal = 0;
+
       for (const item of data.items) {
         const qty = Number(item?.quantity ?? item?.qty ?? 1);
         const unitPrice = Number(item?.price);
@@ -2788,11 +3071,45 @@ const server = http.createServer(async (req, res) => {
             res.end(JSON.stringify({ error: `O item "${item.name || prodId}" está temporariamente pausado.` }));
             return;
           }
-          if (unitPrice + 0.01 < Number(catalogItem.price)) {
+
+          const optList = Array.isArray(item.selectedOptions)
+            ? item.selectedOptions
+            : (Array.isArray(item.addons) ? item.addons : []);
+          const groups = getAuthoritativeOptionGroups(catalogItem);
+          const allowedById = new Map();
+          const allowedByName = new Map();
+          for (const g of groups) {
+            for (const opt of (g.items || [])) {
+              if (opt.id) allowedById.set(String(opt.id).trim().toLowerCase(), opt);
+              if (opt.name) allowedByName.set(String(opt.name).trim().toLowerCase(), opt);
+            }
+          }
+
+          let serverAddonsTotal = 0;
+          for (const chosen of optList) {
+            const chosenId = String(chosen?.id || '').trim().toLowerCase();
+            const chosenName = String(chosen?.name || '').trim().toLowerCase();
+            const matchedOpt = (chosenId && allowedById.get(chosenId)) || (chosenName && allowedByName.get(chosenName));
+            if (!matchedOpt || Number(chosen?.price) < 0) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: `Adicional inválido "${chosen?.name || chosen?.id || ''}" para o item selecionado.` }));
+              return;
+            }
+            const authoritativeOptPrice = Number(matchedOpt.price) || 0;
+            serverAddonsTotal += authoritativeOptPrice;
+            chosen.price = authoritativeOptPrice;
+          }
+
+          const authoritativeUnitPrice = Number(catalogItem.price) + serverAddonsTotal;
+          if (unitPrice + 0.01 < authoritativeUnitPrice) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Divergência de preço detectada no pedido. Atualize o cardápio e tente novamente.' }));
             return;
           }
+          item.price = authoritativeUnitPrice;
+          computedSubtotal += authoritativeUnitPrice * qty;
+        } else {
+          computedSubtotal += unitPrice * qty;
         }
       }
 
@@ -2802,14 +3119,24 @@ const server = http.createServer(async (req, res) => {
       const lastOrder = db.prepare('SELECT MAX(order_number) as max_num FROM orders WHERE tenant_slug = ?').get(slug);
       const nextNum = (lastOrder && lastOrder.max_num) ? lastOrder.max_num + 1 : 1001;
 
-      const subtotal = parseFloat(data.items.reduce((acc, item) => acc + (Number(item.price) * Number(item.quantity ?? item.qty ?? 1)), 0).toFixed(2));
+      const subtotal = parseFloat(computedSubtotal.toFixed(2));
       const deliveryMode = data.delivery_mode || 'DELIVERY'; // 'DELIVERY' ou 'PICKUP'
       let deliveryFee = 0.00;
+
+      // Coordenadas reais do cliente
+      const baseLat = tenant.lat || -23.55052;
+      const baseLng = tenant.lng || -46.633308;
+      let orderLat = (data.customer_lat !== undefined && data.customer_lat !== null && Number.isFinite(parseFloat(data.customer_lat)))
+        ? parseFloat(data.customer_lat)
+        : null;
+      let orderLng = (data.customer_lng !== undefined && data.customer_lng !== null && Number.isFinite(parseFloat(data.customer_lng)))
+        ? parseFloat(data.customer_lng)
+        : null;
 
       if (deliveryMode === 'DELIVERY') {
         const zone = db.prepare('SELECT * FROM delivery_zones WHERE tenant_slug = ? AND name = ? AND is_active = 1').get(slug, data.neighborhood || '');
         if (zone) {
-          deliveryFee = zone.fee;
+          deliveryFee = Number(zone.fee);
           if (subtotal < zone.min_order) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({
@@ -2818,11 +3145,38 @@ const server = http.createServer(async (req, res) => {
             return;
           }
         } else {
-          const parsedFee = data.delivery_fee !== undefined ? parseFloat(data.delivery_fee) : 6.00;
-          deliveryFee = Number.isFinite(parsedFee) && parsedFee >= 0 ? parsedFee : 6.00;
+          if ((orderLat === null || orderLng === null) && (data.customer_cep || data.customer_address)) {
+            const geo = await geocodeAddressOrCep({ cep: data.customer_cep || '', address: data.customer_address || '' }).catch(() => ({ lat: null, lng: null }));
+            if (geo && geo.lat !== null && geo.lng !== null) {
+              orderLat = geo.lat;
+              orderLng = geo.lng;
+            }
+          }
+          if (orderLat !== null && orderLng !== null && tenant.lat && tenant.lng) {
+            const distanceKm = haversineKm(tenant.lat, tenant.lng, orderLat, orderLng);
+            if (distanceKm > 20) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({
+                error: `Endereço fora da área de entrega (${distanceKm.toFixed(1)} km da loja; limite de 20 km).`
+              }));
+              return;
+            }
+            if (distanceKm <= 3) deliveryFee = 5.00;
+            else if (distanceKm <= 7) deliveryFee = 8.00;
+            else if (distanceKm <= 12) deliveryFee = 12.00;
+            else deliveryFee = 16.00;
+          } else {
+            const fallbackZone = db.prepare('SELECT fee FROM delivery_zones WHERE tenant_slug = ? AND is_active = 1 ORDER BY fee ASC LIMIT 1').get(slug);
+            deliveryFee = fallbackZone ? Number(fallbackZone.fee) : 6.00;
+          }
         }
       } else {
         deliveryFee = 0.00;
+      }
+
+      if (orderLat === null || orderLng === null) {
+        orderLat = baseLat + (Math.random() - 0.5) * 0.015;
+        orderLng = baseLng + (Math.random() - 0.5) * 0.015;
       }
 
       // Aplicação de Cupom de Desconto (contabilizado em transação junto ao INSERT)
@@ -2849,16 +3203,6 @@ const server = http.createServer(async (req, res) => {
       }
 
       const total = Math.max(0, parseFloat((subtotal - discount + deliveryFee).toFixed(2)));
-
-      // Coordenadas reais do cliente (já calculadas no /delivery-quote, sem atrasar o POST)
-      const baseLat = tenant.lat || -23.55052;
-      const baseLng = tenant.lng || -46.633308;
-      let orderLat = (data.customer_lat !== undefined && data.customer_lat !== null && Number.isFinite(parseFloat(data.customer_lat)))
-        ? parseFloat(data.customer_lat)
-        : baseLat + (Math.random() - 0.5) * 0.015;
-      let orderLng = (data.customer_lng !== undefined && data.customer_lng !== null && Number.isFinite(parseFloat(data.customer_lng)))
-        ? parseFloat(data.customer_lng)
-        : baseLng + (Math.random() - 0.5) * 0.015;
 
       // Geração do Pagamento Asaas PIX
       let paymentId = null;
@@ -2981,12 +3325,12 @@ const server = http.createServer(async (req, res) => {
   // GESTÃO DE EQUIPE & OPERADORES DA LOJA (RBAC)
   // =========================================================================
 
-  // GET /api/:slug/users (Listar operadores da loja)
+  // GET /api/:slug/users (Listar operadores da loja — nunca retorna PIN)
   const getUsersMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/users$/);
   if (getUsersMatch && method === 'GET') {
     const slug = getUsersMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
-    let users = db.prepare('SELECT id, tenant_slug, name, pin, role, is_active, created_at FROM store_users WHERE tenant_slug = ? ORDER BY role, name').all(slug);
+    if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
+    let users = db.prepare('SELECT id, tenant_slug, name, role, is_active, created_at FROM store_users WHERE tenant_slug = ? ORDER BY role, name').all(slug);
     if (!users || users.length === 0) {
       const defaultUsers = [
         { id: 'usr_' + Date.now() + '_1', tenant_slug: slug, name: 'Gerente Geral', pin: '1234', role: 'ADMIN', is_active: 1 },
@@ -2995,44 +3339,48 @@ const server = http.createServer(async (req, res) => {
       ];
       for (const u of defaultUsers) {
         db.prepare('INSERT INTO store_users (id, tenant_slug, name, pin, role, is_active) VALUES (?, ?, ?, ?, ?, ?)').run(
-          u.id, u.tenant_slug, u.name, u.pin, u.role, u.is_active
+          u.id, u.tenant_slug, u.name, hashPassword(u.pin), u.role, u.is_active
         );
       }
-      users = db.prepare('SELECT id, tenant_slug, name, pin, role, is_active, created_at FROM store_users WHERE tenant_slug = ? ORDER BY role, name').all(slug);
+      users = db.prepare('SELECT id, tenant_slug, name, role, is_active, created_at FROM store_users WHERE tenant_slug = ? ORDER BY role, name').all(slug);
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(users));
     return;
   }
 
-  // POST /api/:slug/users (Criar novo operador)
+  // POST /api/:slug/users (Criar novo operador com PIN protegido por scrypt)
   if (getUsersMatch && method === 'POST') {
     try {
       const slug = getUsersMatch[1];
-      if (!requireTenantAuth(req, res, slug)) return;
+      if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
       const data = await parseJsonBody(req);
-      if (!data.name || !data.pin) {
+      const rawPin = String(data.pin || '').trim();
+      if (!data.name || !rawPin || rawPin.length < 4) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Nome e PIN são obrigatórios.' }));
+        res.end(JSON.stringify({ error: 'Nome e PIN (mínimo 4 dígitos) são obrigatórios.' }));
         return;
       }
 
-      // Verificar se PIN já existe na mesma loja
-      const existingPin = db.prepare('SELECT id FROM store_users WHERE tenant_slug = ? AND pin = ?').get(slug, String(data.pin).trim());
-      if (existingPin) {
+      // Verificar se PIN já existe na mesma loja usando verifyPassword
+      const existingUsers = db.prepare('SELECT id, pin FROM store_users WHERE tenant_slug = ?').all(slug);
+      const pinConflict = existingUsers.some(u => verifyPassword(rawPin, u.pin));
+      if (pinConflict) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Este PIN já está sendo usado por outro operador desta loja.' }));
         return;
       }
 
       const id = 'usr_' + Date.now();
-      const role = data.role || 'CASHIER';
+      const role = ['ADMIN', 'CASHIER', 'KITCHEN'].includes(String(data.role || '').toUpperCase())
+        ? String(data.role).toUpperCase()
+        : 'CASHIER';
       db.prepare(`
         INSERT INTO store_users (id, tenant_slug, name, pin, role, is_active)
         VALUES (?, ?, ?, ?, ?, 1)
-      `).run(id, slug, data.name.trim(), String(data.pin).trim(), role);
+      `).run(id, slug, data.name.trim(), hashPassword(rawPin), role);
 
-      const created = db.prepare('SELECT id, tenant_slug, name, pin, role, is_active FROM store_users WHERE id = ?').get(id);
+      const created = db.prepare('SELECT id, tenant_slug, name, role, is_active, created_at FROM store_users WHERE id = ?').get(id);
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, user: created }));
     } catch (e) {
@@ -3050,7 +3398,7 @@ const server = http.createServer(async (req, res) => {
   const getTablesMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/tables$/);
   if (getTablesMatch && method === 'GET') {
     const slug = getTablesMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER', 'KITCHEN'])) return;
     try {
       let tables = db.prepare('SELECT * FROM dining_tables WHERE tenant_slug = ? ORDER BY table_number ASC').all(slug);
       
@@ -3135,7 +3483,7 @@ const server = http.createServer(async (req, res) => {
   // POST /api/:slug/tables (Criar nova mesa ou comanda avulsa)
   if (getTablesMatch && method === 'POST') {
     const slug = getTablesMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     try {
       const data = await parseJsonBody(req);
       const tableNumber = parseInt(data.table_number, 10);
@@ -3177,7 +3525,7 @@ const server = http.createServer(async (req, res) => {
   if (openTableMatch && method === 'POST') {
     const slug = openTableMatch[1];
     const tableId = openTableMatch[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER', 'KITCHEN'])) return;
     try {
       const data = await parseJsonBody(req);
 
@@ -3216,7 +3564,7 @@ const server = http.createServer(async (req, res) => {
   if (orderTableMatch && method === 'POST') {
     const slug = orderTableMatch[1];
     const tableId = orderTableMatch[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER', 'KITCHEN'])) return;
     try {
       const data = await parseJsonBody(req);
 
@@ -3299,7 +3647,7 @@ const server = http.createServer(async (req, res) => {
   if (billTableMatch && method === 'POST') {
     const slug = billTableMatch[1];
     const tableId = billTableMatch[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER', 'KITCHEN'])) return;
     try {
       db.prepare("UPDATE dining_tables SET status = 'BILLING' WHERE id = ? AND tenant_slug = ?").run(tableId, slug);
       broadcastEvent('tables_updated', { action: 'bill_requested', table_id: tableId }, slug);
@@ -3318,7 +3666,7 @@ const server = http.createServer(async (req, res) => {
   if (closeTableMatch && method === 'POST') {
     const slug = closeTableMatch[1];
     const tableId = closeTableMatch[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     try {
       const data = await parseJsonBody(req);
 
@@ -3362,7 +3710,7 @@ const server = http.createServer(async (req, res) => {
   if (editTableMatch && (method === 'PATCH' || method === 'PUT')) {
     const slug = editTableMatch[1];
     const tableId = editTableMatch[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     try {
       const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
       if (!table) {
@@ -3414,7 +3762,7 @@ const server = http.createServer(async (req, res) => {
   if (deleteTableMatch && method === 'DELETE') {
     const slug = deleteTableMatch[1];
     const tableId = deleteTableMatch[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     try {
       const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
       if (!table) {
@@ -3448,7 +3796,7 @@ const server = http.createServer(async (req, res) => {
   const currentCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/current$/);
   if (currentCashShiftMatch && method === 'GET') {
     const slug = currentCashShiftMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     const shift = db.prepare('SELECT * FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\' ORDER BY opened_at DESC LIMIT 1').get(slug);
 
     if (!shift) {
@@ -3504,7 +3852,7 @@ const server = http.createServer(async (req, res) => {
   const openCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/open$/);
   if (openCashShiftMatch && method === 'POST') {
     const slug = openCashShiftMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     try {
       const data = await parseJsonBody(req);
 
@@ -3544,7 +3892,7 @@ const server = http.createServer(async (req, res) => {
   const movementCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/movement$/);
   if (movementCashShiftMatch && method === 'POST') {
     const slug = movementCashShiftMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     try {
       const data = await parseJsonBody(req);
 
@@ -3594,7 +3942,7 @@ const server = http.createServer(async (req, res) => {
   const closeCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/close$/);
   if (closeCashShiftMatch && method === 'POST') {
     const slug = closeCashShiftMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     try {
       const data = await parseJsonBody(req);
 
@@ -3661,7 +4009,7 @@ const server = http.createServer(async (req, res) => {
   const historyCashShiftMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/cash-shift\/history$/);
   if (historyCashShiftMatch && method === 'GET') {
     const slug = historyCashShiftMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     const history = db.prepare(`
       SELECT * FROM cash_shifts 
       WHERE tenant_slug = ? AND status = 'CLOSED' 
@@ -3676,12 +4024,12 @@ const server = http.createServer(async (req, res) => {
 
 
 
-  // PATCH /api/:slug/users/:id (Editar operador)
+  // PATCH /api/:slug/users/:id (Editar operador — nunca retorna PIN)
   const userSingleMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/users\/([^/]+)$/);
   if (userSingleMatch && method === 'PATCH') {
     const slug = userSingleMatch[1];
     const userId = userSingleMatch[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
     try {
       const data = await parseJsonBody(req);
 
@@ -3693,16 +4041,33 @@ const server = http.createServer(async (req, res) => {
       }
 
       const name = data.name !== undefined ? data.name.trim() : currentUser.name;
-      const pin = data.pin !== undefined ? String(data.pin).trim() : currentUser.pin;
-      const role = data.role !== undefined ? data.role : currentUser.role;
+      let nextPinHash = currentUser.pin;
+      if (data.pin !== undefined && String(data.pin).trim() !== '') {
+        const rawPin = String(data.pin).trim();
+        if (rawPin.length < 4) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'O PIN deve ter pelo menos 4 dígitos.' }));
+          return;
+        }
+        const otherUsers = db.prepare('SELECT id, pin FROM store_users WHERE tenant_slug = ? AND id != ?').all(slug, userId);
+        if (otherUsers.some(u => verifyPassword(rawPin, u.pin))) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Este PIN já está sendo usado por outro operador desta loja.' }));
+          return;
+        }
+        nextPinHash = hashPassword(rawPin);
+      }
+      const role = data.role !== undefined
+        ? (['ADMIN', 'CASHIER', 'KITCHEN'].includes(String(data.role).toUpperCase()) ? String(data.role).toUpperCase() : currentUser.role)
+        : currentUser.role;
       const isActive = data.is_active !== undefined ? (data.is_active ? 1 : 0) : currentUser.is_active;
 
       db.prepare(`
         UPDATE store_users SET name = ?, pin = ?, role = ?, is_active = ?
         WHERE id = ? AND tenant_slug = ?
-      `).run(name, pin, role, isActive, userId, slug);
+      `).run(name, nextPinHash, role, isActive, userId, slug);
 
-      const updated = db.prepare('SELECT id, tenant_slug, name, pin, role, is_active FROM store_users WHERE id = ?').get(userId);
+      const updated = db.prepare('SELECT id, tenant_slug, name, role, is_active, created_at FROM store_users WHERE id = ?').get(userId);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: true, user: updated }));
     } catch (e) {
@@ -3716,7 +4081,7 @@ const server = http.createServer(async (req, res) => {
   if (userSingleMatch && method === 'DELETE') {
     const slug = userSingleMatch[1];
     const userId = userSingleMatch[2];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
 
     const adminCount = db.prepare("SELECT COUNT(*) as count FROM store_users WHERE tenant_slug = ? AND role = 'ADMIN'").get(slug).count;
     const userToDelete = db.prepare('SELECT * FROM store_users WHERE id = ? AND tenant_slug = ?').get(userId, slug);
@@ -3733,7 +4098,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // POST /api/:slug/users/switch-pin (Validação rápida de PIN para troca de operador)
+  // POST /api/:slug/users/switch-pin (Validação de PIN com scrypt e emissão de nova sessão RBAC)
   const switchPinMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/users\/switch-pin$/);
   if (switchPinMatch && method === 'POST') {
     const slug = switchPinMatch[1];
@@ -3745,10 +4110,25 @@ const server = http.createServer(async (req, res) => {
       const data = await parseJsonBody(req);
       const pin = String(data.pin || '').trim();
 
-      const user = db.prepare('SELECT id, tenant_slug, name, role, is_active FROM store_users WHERE tenant_slug = ? AND pin = ? AND is_active = 1').get(slug, pin);
-      if (user) {
+      const activeUsers = db.prepare('SELECT id, tenant_slug, name, pin, role, is_active FROM store_users WHERE tenant_slug = ? AND is_active = 1').all(slug);
+      const matched = activeUsers.find(u => verifyPassword(pin, u.pin));
+      if (matched) {
+        const sess = createSession({
+          type: 'TENANT',
+          slug,
+          subject: matched.name,
+          role: matched.role,
+          storeUserId: matched.id
+        });
+        const safeUser = {
+          id: matched.id,
+          tenant_slug: matched.tenant_slug,
+          name: matched.name,
+          role: matched.role,
+          is_active: matched.is_active
+        };
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, user }));
+        res.end(JSON.stringify({ success: true, token: sess.token, user: safeUser }));
       } else {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: false, error: 'PIN incorreto ou operador inativo.' }));
@@ -3780,7 +4160,7 @@ const server = http.createServer(async (req, res) => {
   const getIntegMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/integrations$/);
   if (getIntegMatch && method === 'GET') {
     const slug = getIntegMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
     const tenant = db.prepare('SELECT api_key, webhook_url, webhook_events, webhook_secret FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -3804,7 +4184,7 @@ const server = http.createServer(async (req, res) => {
   const patchIntegMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/integrations\/webhook$/);
   if (patchIntegMatch && method === 'PATCH') {
     const slug = patchIntegMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
     try {
       const data = await parseJsonBody(req);
       let webhookUrl = data.webhook_url ? String(data.webhook_url).trim() : null;
@@ -3849,7 +4229,7 @@ const server = http.createServer(async (req, res) => {
   const regenKeyMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/integrations\/api-key\/regenerate$/);
   if (regenKeyMatch && method === 'POST') {
     const slug = regenKeyMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
     const newKey = 'sk_live_' + crypto.randomBytes(16).toString('hex');
     db.prepare('UPDATE tenants SET api_key = ? WHERE slug = ?').run(newKey, slug);
 
@@ -3862,7 +4242,7 @@ const server = http.createServer(async (req, res) => {
   const testWhMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/integrations\/webhook\/test$/);
   if (testWhMatch && method === 'POST') {
     const slug = testWhMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
     const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
     if (!tenant || !tenant.webhook_url) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -4034,7 +4414,7 @@ const server = http.createServer(async (req, res) => {
   const posOrderMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/pos\/order$/);
   if (posOrderMatch && method === 'POST') {
     const slug = posOrderMatch[1];
-    if (!requireTenantAuth(req, res, slug)) return;
+    if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     try {
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
@@ -4151,27 +4531,69 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const data = await parseJsonBody(req);
-      console.log('🔔 [WEBHOOK ASAAS RECEBIDO]:', data.event, data.payment?.id || data.id);
+      const evt = String(data.event || '').toUpperCase();
+      const paymentId = data.payment?.id || data.id || null;
+      const subscriptionId = data.payment?.subscription || null;
+      const extRef = data.payment?.externalReference ? String(data.payment.externalReference).trim() : null;
+      console.log('🔔 [WEBHOOK ASAAS RECEBIDO]:', evt, paymentId);
 
-      if (data.event === 'PAYMENT_RECEIVED' || data.event === 'PAYMENT_CONFIRMED') {
-        const paymentId = data.payment?.id || data.id;
-        const order = db.prepare('SELECT * FROM orders WHERE payment_id = ?').get(paymentId);
-        
-        if (order) {
-          db.prepare("UPDATE orders SET payment_status = 'PAID', status = 'NEW' WHERE id = ?").run(order.id);
+      const order = paymentId ? db.prepare('SELECT * FROM orders WHERE payment_id = ?').get(paymentId) : null;
+      let subTenant = null;
+      if (paymentId) subTenant = db.prepare('SELECT * FROM tenants WHERE subscription_payment_id = ?').get(paymentId);
+      if (!subTenant && subscriptionId) subTenant = db.prepare('SELECT * FROM tenants WHERE subscription_id = ?').get(subscriptionId);
+      if (!subTenant && extRef && !order) subTenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(extRef);
+
+      if (evt === 'PAYMENT_RECEIVED' || evt === 'PAYMENT_CONFIRMED') {
+        if (order && order.payment_status !== 'PAID') {
+          db.prepare("UPDATE orders SET payment_status = 'PAID', status = CASE WHEN status = 'AWAITING_PAYMENT' THEN 'NEW' ELSE status END WHERE id = ?").run(order.id);
           const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id);
           const formatted = { ...updated, items: JSON.parse(updated.items_json || '[]') };
 
           broadcastEvent('PAYMENT_CONFIRMED', { orderId: order.id, paymentId }, order.tenant_slug);
           broadcastEvent('ORDER_CREATED', formatted, order.tenant_slug);
           
-          // Disparar WhatsApp de confirmação de pagamento
           const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(order.tenant_slug);
           whatsapp.notifyPaymentApproved(tenant, formatted).then(log => {
             broadcastEvent('WHATSAPP_SENT', log, order.tenant_slug);
           }).catch(() => {});
 
           console.log(`✅ [ASAAS] Pedido #${order.order_number} PAGO via PIX! Alarme disparado no KDS.`);
+        }
+
+        if (subTenant && subTenant.subscription_status !== 'ACTIVE') {
+          const paidAt = new Date().toISOString();
+          db.prepare(`
+            UPDATE tenants
+            SET subscription_status = 'ACTIVE',
+                subscription_paid_at = ?,
+                trial_ends_at = NULL
+            WHERE slug = ?
+          `).run(paidAt, subTenant.slug);
+          broadcastEvent('SUBSCRIPTION_ACTIVATED', {
+            slug: subTenant.slug,
+            status: 'ACTIVE',
+            cycle: subTenant.subscription_cycle || 'MONTHLY',
+            paymentId
+          }, subTenant.slug);
+          console.log(`✅ [ASAAS] Assinatura SaaS da loja ${subTenant.slug} ativada via webhook!`);
+        }
+      } else if (evt === 'PAYMENT_OVERDUE') {
+        if (order && order.payment_status !== 'PAID') {
+          db.prepare("UPDATE orders SET payment_status = 'OVERDUE' WHERE id = ?").run(order.id);
+          broadcastEvent('PAYMENT_OVERDUE', { orderId: order.id, paymentId }, order.tenant_slug);
+        }
+        if (subTenant) {
+          db.prepare("UPDATE tenants SET subscription_status = 'PAST_DUE' WHERE slug = ?").run(subTenant.slug);
+          broadcastEvent('TENANT_STATUS_CHANGED', { slug: subTenant.slug, subscription_status: 'PAST_DUE' }, subTenant.slug);
+        }
+      } else if (evt === 'PAYMENT_REFUNDED' || evt === 'PAYMENT_CHARGEBACK_REQUESTED' || evt === 'PAYMENT_DELETED') {
+        if (order) {
+          db.prepare("UPDATE orders SET payment_status = 'REFUNDED', status = 'CANCELLED' WHERE id = ?").run(order.id);
+          broadcastEvent('ORDER_STATUS_CHANGED', { orderId: order.id, status: 'CANCELLED', payment_status: 'REFUNDED' }, order.tenant_slug);
+        }
+        if (subTenant) {
+          db.prepare("UPDATE tenants SET subscription_status = 'SUSPENDED' WHERE slug = ?").run(subTenant.slug);
+          broadcastEvent('TENANT_STATUS_CHANGED', { slug: subTenant.slug, subscription_status: 'SUSPENDED' }, subTenant.slug);
         }
       }
 
@@ -4190,7 +4612,7 @@ const server = http.createServer(async (req, res) => {
 
   // SIMULADOR DE WEBHOOK DO ASAAS (Bloqueado em produção quando Asaas está live)
   if (pathname === '/api/asaas/simulate-webhook' && method === 'POST') {
-    if (IS_PROD && String(asaas.ASAAS_ENV || '').toLowerCase() === 'production') {
+    if (IS_PROD && asaas.IS_ASAAS_PROD) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Simulador de pagamento desabilitado em ambiente de produção Asaas.' }));
       return;
@@ -4210,7 +4632,9 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      db.prepare("UPDATE orders SET payment_status = 'PAID', status = 'NEW' WHERE id = ?").run(order.id);
+      if (order.payment_status !== 'PAID') {
+        db.prepare("UPDATE orders SET payment_status = 'PAID', status = CASE WHEN status = 'AWAITING_PAYMENT' THEN 'NEW' ELSE status END WHERE id = ?").run(order.id);
+      }
       const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id);
       const formatted = { ...updated, items: JSON.parse(updated.items_json || '[]') };
 
@@ -4262,7 +4686,7 @@ const server = http.createServer(async (req, res) => {
     const ordersIdx = parts.indexOf('orders');
     const orderId = ordersIdx !== -1 ? parts[ordersIdx + 1] : null;
     const urlSlug = (parts[1] === 'api' && parts[3] === 'orders') ? parts[2] : null;
-    if (!requireTenantAuth(req, res, urlSlug)) return;
+    if (!requireTenantAuth(req, res, urlSlug, ['ADMIN', 'CASHIER', 'KITCHEN'])) return;
     if (!orderId) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'ID do pedido não informado.' }));
@@ -4280,7 +4704,7 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Pedido não pertence a esta loja.' }));
         return;
       }
-      if (!requireTenantAuth(req, res, existing.tenant_slug)) return;
+      if (!requireTenantAuth(req, res, existing.tenant_slug, ['ADMIN', 'CASHIER', 'KITCHEN'])) return;
 
       const body = await parseJsonBody(req);
       const status = body.status;
@@ -4312,7 +4736,7 @@ const server = http.createServer(async (req, res) => {
   if ((pathname.endsWith('/dispatch-route') || pathname === '/api/routes/dispatch') && method === 'POST') {
     const urlDispatchMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/orders\/dispatch-route$/);
     const urlSlug = urlDispatchMatch ? urlDispatchMatch[1] : null;
-    if (!requireTenantAuth(req, res, urlSlug)) return;
+    if (!requireTenantAuth(req, res, urlSlug, ['ADMIN', 'CASHIER'])) return;
     try {
       const body = await parseJsonBody(req);
       const driver_id = body.driver_id || body.driverId;
@@ -4324,7 +4748,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      const driver = db.prepare('SELECT * FROM drivers WHERE id = ?').get(driver_id);
+      const driver = db.prepare('SELECT id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, lat, lng FROM drivers WHERE id = ?').get(driver_id);
       if (!driver) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Motoboy não encontrado' }));
@@ -4335,7 +4759,7 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Motoboy não pertence a esta loja.' }));
         return;
       }
-      if (!requireTenantAuth(req, res, driver.tenant_slug)) return;
+      if (!requireTenantAuth(req, res, driver.tenant_slug, ['ADMIN', 'CASHIER'])) return;
 
       db.prepare("UPDATE drivers SET status = 'BUSY' WHERE id = ? AND tenant_slug = ?").run(driver_id, driver.tenant_slug);
 
@@ -4381,7 +4805,7 @@ const server = http.createServer(async (req, res) => {
 
   
 
-  // POST /api/orders/:id/verify-pin
+  // POST /api/orders/:id/verify-pin (Exige sessão autenticada do entregador atribuído ou da loja)
   if (pathname.includes('/orders/') && pathname.endsWith('/verify-pin') && method === 'POST') {
     const parts = pathname.split('/');
     const orderId = parts[parts.indexOf('orders') + 1];
@@ -4389,7 +4813,6 @@ const server = http.createServer(async (req, res) => {
       return sendRateLimited(res);
     }
     try {
-      const { pin } = await parseJsonBody(req);
       const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
       if (!order) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -4397,6 +4820,15 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      const sess = requireDriverOrTenantAuth(req, res, order.tenant_slug);
+      if (!sess) return;
+      if (sess.type === 'DRIVER' && order.driver_id !== sess.subject) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Este pedido não está atribuído a você.' }));
+        return;
+      }
+
+      const { pin } = await parseJsonBody(req);
       if (!safeCompareSecret(order.pin_code, String(pin || '').trim())) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: false, error: 'Código PIN incorreto' }));
@@ -4434,7 +4866,7 @@ const server = http.createServer(async (req, res) => {
   // GET /api/:slug/whatsapp-logs
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/whatsapp-logs$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
-    const sess = requireTenantAuth(req, res, slug);
+    const sess = requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER']);
     if (!sess) return;
     const logs = whatsapp.getLogs().filter(l => l.tenantSlug === slug || (sess.type === 'SUPERADMIN' && l.tenantSlug === 'global'));
     res.writeHead(200, { 'Content-Type': 'application/json' });

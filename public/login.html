@@ -14,15 +14,15 @@
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen flex items-center justify-center p-4 relative overflow-x-hidden">
   
-  {/* Elementos visuais de fundo */}
+  <!-- Elementos visuais de fundo -->
   <div class="absolute -top-40 -left-40 w-96 h-96 bg-red-600/10 rounded-full blur-3xl pointer-events-none"></div>
   <div class="absolute -bottom-40 -right-40 w-96 h-96 bg-orange-600/10 rounded-full blur-3xl pointer-events-none"></div>
 
   <div class="w-full max-w-md relative z-10">
     
-    {/* Logotipo */}
+    <!-- Logotipo -->
     <div class="text-center mb-8">
-      <div className="inline-flex items-center gap-2 mb-3">
+      <div class="inline-flex items-center gap-2 mb-3">
         <div class="w-12 h-12 rounded-2xl bg-gradient-to-tr from-red-600 to-orange-500 flex items-center justify-center shadow-lg shadow-red-950/50 mx-auto">
           <i class="fa-solid fa-fire text-2xl text-white"></i>
         </div>
@@ -31,12 +31,12 @@
       <p class="text-xs text-slate-400 mt-1">Acesse o Painel KDS da sua cozinha e pedidos</p>
     </div>
 
-    {/* Card do Formulário */}
+    <!-- Card do Formulário -->
     <div class="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 md:p-8 shadow-2xl backdrop-blur-xl">
       <form id="loginForm" class="space-y-4">
         
         <div>
-          <label class="block text-xs font-bold text-slate-300 mb-1.5">Link da Loja ou E-mail</label>
+          <label for="emailOrSlug" class="block text-xs font-bold text-slate-300 mb-1.5">Link da Loja ou E-mail</label>
           <div class="relative">
             <i class="fa-solid fa-store absolute left-3.5 top-3.5 text-slate-500 text-xs"></i>
             <input 
@@ -50,9 +50,9 @@
         </div>
 
         <div>
-          <label class="block text-xs font-bold text-slate-300 mb-1.5 flex items-center justify-between">
+          <label for="password" class="block text-xs font-bold text-slate-300 mb-1.5 flex items-center justify-between">
             <span>Senha de Acesso</span>
-            <span class="text-[10px] text-slate-500">Padrão demo: 123456</span>
+            <span id="demoHint" class="hidden text-[10px] text-slate-500">Padrão demo: 123456</span>
           </label>
           <div class="relative">
             <i class="fa-solid fa-lock absolute left-3.5 top-3.5 text-slate-500 text-xs"></i>
@@ -66,6 +66,7 @@
             <button 
               type="button" 
               id="togglePassword" 
+              aria-label="Mostrar ou ocultar senha"
               class="absolute right-3.5 top-3 text-slate-500 hover:text-slate-300 transition text-xs"
             >
               <i class="fa-regular fa-eye"></i>
@@ -73,7 +74,7 @@
           </div>
         </div>
 
-        {/* Mensagem de Erro */}
+        <!-- Mensagem de Erro -->
         <div id="errorMsg" class="hidden p-3 rounded-xl bg-red-950/60 border border-red-500/40 text-red-300 text-xs flex items-center gap-2">
           <i class="fa-solid fa-circle-exclamation text-red-400"></i>
           <span id="errorText">Dados incorretos</span>
@@ -90,8 +91,8 @@
 
       </form>
 
-      {/* Acessos Rápidos de Demonstração */}
-      <div class="mt-6 pt-5 border-t border-slate-800/80">
+      <!-- Acessos Rápidos de Demonstração (ocultos em produção) -->
+      <div id="quickLoginBox" class="hidden mt-6 pt-5 border-t border-slate-800/80">
         <p class="text-[11px] text-slate-400 font-bold mb-2 text-center uppercase tracking-wider">Acesso Rápido de Teste:</p>
         <div class="grid grid-cols-2 gap-2">
           <button 
@@ -115,7 +116,7 @@
 
     </div>
 
-    {/* Rodapé com link de cadastro */}
+    <!-- Rodapé com link de cadastro -->
     <div class="text-center mt-6 text-xs text-slate-400">
       Ainda não tem conta? 
       <a href="/cadastrar" class="text-orange-400 font-bold hover:underline ml-1">
@@ -126,6 +127,16 @@
   </div>
 
   <script>
+    fetch('/api/public-config')
+      .then(r => r.ok ? r.json() : null)
+      .then(cfg => {
+        if (cfg && cfg.is_production === false) {
+          document.getElementById('demoHint')?.classList.remove('hidden');
+          document.getElementById('quickLoginBox')?.classList.remove('hidden');
+        }
+      })
+      .catch(() => {});
+
     // Mostrar/ocultar senha
     const toggleBtn = document.getElementById('togglePassword');
     const passInput = document.getElementById('password');
