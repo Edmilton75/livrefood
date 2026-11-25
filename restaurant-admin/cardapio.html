@@ -57,6 +57,50 @@
       }
     }
 
+    async function resizeAndUploadCardapioImage(file, tenantSlug, token, maxW = 800, maxH = 600) {
+      return new Promise((resolve, reject) => {
+        if (!file || !file.type || !file.type.startsWith('image/')) {
+          reject(new Error('Selecione um arquivo de imagem (PNG, JPG ou WEBP).'));
+          return;
+        }
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Não foi possível ler o arquivo selecionado.'));
+        reader.onload = () => {
+          const img = new Image();
+          img.onerror = () => reject(new Error('Arquivo de imagem inválido ou corrompido.'));
+          img.onload = async () => {
+            try {
+              const scale = Math.min(1, maxW / img.width, maxH / img.height);
+              const w = Math.max(1, Math.round(img.width * scale));
+              const h = Math.max(1, Math.round(img.height * scale));
+              const canvas = document.createElement('canvas');
+              canvas.width = w;
+              canvas.height = h;
+              canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+              const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
+              const headers = { 'Content-Type': 'application/json' };
+              if (token) headers['Authorization'] = `Bearer ${token}`;
+              const res = await fetch(`/api/${tenantSlug}/upload`, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ dataUrl, kind: 'product' })
+              });
+              const data = await res.json();
+              if (!res.ok || !data.url) {
+                reject(new Error(data.error || 'Erro ao enviar foto para o servidor.'));
+                return;
+              }
+              resolve(data.url);
+            } catch (err) {
+              reject(err);
+            }
+          };
+          img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
     function App() {
       const tenantSlug = getTenantSlug();
       const [store, setStore] = useState(null);
@@ -67,6 +111,7 @@
       // Drawer / Modal State
       const [isDrawerOpen, setIsDrawerOpen] = useState(false);
       const [editingProduct, setEditingProduct] = useState(null);
+      const [uploadingImage, setUploadingImage] = useState(false);
       const [formData, setFormData] = useState({
         name: '',
         category: 'pizzas',
@@ -80,6 +125,20 @@
       const showToast = (message, type = 'info') => {
         setToast({ message, type });
         setTimeout(() => setToast(null), 3500);
+      };
+
+      const handleProductImageUpload = async (file) => {
+        if (!file) return;
+        setUploadingImage(true);
+        try {
+          const url = await resizeAndUploadCardapioImage(file, tenantSlug, getStoreToken(tenantSlug));
+          setFormData(prev => ({ ...prev, image_url: url }));
+          showToast('📸 Foto do produto enviada com sucesso!', 'success');
+        } catch (err) {
+          showToast(err.message || 'Erro ao enviar foto do produto.', 'error');
+        } finally {
+          setUploadingImage(false);
+        }
       };
 
       const authFetch = async (url, options = {}) => {
@@ -533,27 +592,56 @@
                           />
                         </div>
 
-                        <div>
-                          <label className="block font-bold text-slate-300 mb-1">URL da Foto</label>
-                          <input
-                            type="url"
-                            placeholder="https://images.unsplash.com/..."
-                            value={formData.image_url}
-                            onChange={e => setFormData({ ...formData, image_url: e.target.value })}
-                            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-red-500"
-                          />
-                        </div>
-
-                        {formData.image_url && (
-                          <div className="mt-2">
-                            <span className="block font-bold text-slate-500 mb-1 text-[10px]">Prévia da Imagem:</span>
-                            <img
-                              src={formData.image_url}
-                              alt="Preview"
-                              className="w-full h-32 object-cover rounded-xl border border-slate-800"
+                        <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3 space-y-2.5">
+                          <label className="block font-bold text-slate-200">Foto do Produto</label>
+                          <div className="flex items-center gap-3">
+                            <div className="w-16 h-16 rounded-xl bg-slate-900 border border-slate-700 overflow-hidden flex items-center justify-center flex-shrink-0">
+                              {formData.image_url ? (
+                                <img src={formData.image_url} alt="Prévia" className="w-full h-full object-cover" />
+                              ) : (
+                                <i className="fa-solid fa-camera text-slate-600 text-lg"></i>
+                              )}
+                            </div>
+                            <label className={`flex-1 py-2.5 px-3 rounded-xl font-black text-center flex items-center justify-center gap-2 transition cursor-pointer ${
+                              uploadingImage
+                                ? 'bg-slate-800 text-amber-300 border border-amber-500/30'
+                                : 'bg-red-600 hover:bg-red-500 text-white shadow'
+                            }`}>
+                              {uploadingImage ? (
+                                <>
+                                  <i className="fa-solid fa-circle-notch animate-spin"></i>
+                                  <span>Subindo...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <i className="fa-solid fa-cloud-arrow-up"></i>
+                                  <span>Subir Foto do Produto</span>
+                                </>
+                              )}
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp,image/gif"
+                                className="hidden"
+                                disabled={uploadingImage}
+                                onChange={e => {
+                                  const f = e.target.files?.[0];
+                                  e.target.value = '';
+                                  if (f) handleProductImageUpload(f);
+                                }}
+                              />
+                            </label>
+                          </div>
+                          <div>
+                            <label className="block font-bold text-slate-400 mb-1 text-[10px]">Ou cole o link da foto (opcional)</label>
+                            <input
+                              type="text"
+                              placeholder="https://... ou /uploads/..."
+                              value={formData.image_url}
+                              onChange={e => setFormData({ ...formData, image_url: e.target.value })}
+                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-red-500"
                             />
                           </div>
-                        )}
+                        </div>
                       </form>
                     </div>
 
@@ -569,7 +657,8 @@
                       <button
                         type="submit"
                         form="productForm"
-                        className="flex-1 py-3 rounded-xl text-xs font-bold bg-red-600 hover:bg-red-500 text-white shadow-lg shadow-red-950/50 transition flex items-center justify-center gap-2"
+                        disabled={uploadingImage}
+                        className="flex-1 py-3 rounded-xl text-xs font-bold bg-red-600 hover:bg-red-500 text-white shadow-lg shadow-red-950/50 transition flex items-center justify-center gap-2 disabled:opacity-50"
                       >
                         <i className="fa-solid fa-check"></i>
                         <span>{editingProduct ? 'Atualizar Item' : 'Criar Item'}</span>

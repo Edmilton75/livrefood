@@ -2660,6 +2660,8 @@ const server = http.createServer(async (req, res) => {
       const optionsJson = data.options 
         ? (typeof data.options === 'string' ? data.options : JSON.stringify(data.options))
         : (data.options_json || null);
+      const defaultProductImg = 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80';
+      const safeImageUrl = sanitizeImageUrl(data.image_url, '') || defaultProductImg;
 
       if (data.id) {
         // Atualizar produto existente
@@ -2672,7 +2674,7 @@ const server = http.createServer(async (req, res) => {
           data.description || '',
           parsedPrice,
           data.category || 'geral',
-          data.image_url || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80',
+          safeImageUrl,
           optionsJson,
           data.id,
           slug
@@ -2700,7 +2702,7 @@ const server = http.createServer(async (req, res) => {
         data.description || '',
         parsedPrice,
         data.category || 'geral',
-        data.image_url || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80',
+        safeImageUrl,
         optionsJson
       );
 
@@ -2710,7 +2712,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(created));
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message }));
     }
     return;
