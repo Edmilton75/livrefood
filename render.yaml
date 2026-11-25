@@ -24,6 +24,10 @@ services:
         value: America/Sao_Paulo
       - key: DB_PATH
         value: /app/data/delivery.db
+      - key: UPLOADS_DIR
+        value: /app/data/uploads
+      - key: ALLOW_TEST_OTP
+        value: "false"
       - key: SUPERADMIN_EMAIL
         value: admin@delivery.com.br
       - key: SUPERADMIN_PASSWORD
@@ -34,5 +38,15 @@ services:
         value: sandbox # Troque para production ao configurar ASAAS_API_KEY live
       - key: ASAAS_API_KEY
         sync: false
+      - key: ASAAS_SUPERADMIN_KEY
+        sync: false
+      - key: ASAAS_WALLET_ID
+        sync: false
       - key: ALLOWED_ORIGINS
         sync: false
+      - key: WHATSAPP_API_URL
+        sync: false
+      - key: WHATSAPP_API_KEY
+        sync: false
+      - key: WHATSAPP_INSTANCE
+        value: delivery

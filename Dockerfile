@@ -20,13 +20,14 @@ RUN npm ci
 COPY . .
 RUN npm run build && npm prune --omit=dev
 
-# Cria os diretórios necessários para persistência de dados e backups
-RUN mkdir -p /app/data /app/backups
+# Cria os diretórios necessários para persistência de dados, uploads e backups
+RUN mkdir -p /app/data /app/data/uploads /app/backups
 
 # Define as variáveis de ambiente padrão para container
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV DB_PATH=/app/data/delivery.db
+ENV UPLOADS_DIR=/app/data/uploads
 
 # Expõe a porta interna da aplicação
 EXPOSE 3000

@@ -14,15 +14,23 @@ services:
     environment:
       - NODE_ENV=production
       - PORT=3000
+      - TZ=${TZ:-America/Sao_Paulo}
       - DB_PATH=/app/data/delivery.db
+      - UPLOADS_DIR=/app/data/uploads
+      - BACKUP_DIR=/app/backups
+      - ALLOW_TEST_OTP=${ALLOW_TEST_OTP:-false}
       - DOMAIN=${DOMAIN:-localhost}
-      - ASAAS_ENV=${ASAAS_ENV:-SANDBOX}
+      - ASAAS_ENV=${ASAAS_ENV:-sandbox}
       - ASAAS_API_KEY=${ASAAS_API_KEY:-}
+      - ASAAS_SUPERADMIN_KEY=${ASAAS_SUPERADMIN_KEY:-}
       - ASAAS_WALLET_ID=${ASAAS_WALLET_ID:-}
       - SUPERADMIN_EMAIL=${SUPERADMIN_EMAIL:-admin@delivery.com.br}
       - SUPERADMIN_PASSWORD=${SUPERADMIN_PASSWORD:-}
       - ASAAS_WEBHOOK_TOKEN=${ASAAS_WEBHOOK_TOKEN:-}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      - WHATSAPP_API_URL=${WHATSAPP_API_URL:-}
+      - WHATSAPP_API_KEY=${WHATSAPP_API_KEY:-}
+      - WHATSAPP_INSTANCE=${WHATSAPP_INSTANCE:-delivery}
     volumes:
       # Volume persistente para o banco SQLite (WAL) e arquivos enviados
       - delivery_data:/app/data
