@@ -5130,6 +5130,7 @@ const server = http.createServer(async (req, res) => {
     const distMap = {
       [path.join(ROOT_DIR, 'customer-pwa', 'index.html')]: path.join(ROOT_DIR, 'dist', 'customer-pwa.html'),
       [path.join(ROOT_DIR, 'restaurant-kds', 'index.html')]: path.join(ROOT_DIR, 'dist', 'restaurant-kds.html'),
+      [path.join(ROOT_DIR, 'restaurant-admin', 'cardapio.html')]: path.join(ROOT_DIR, 'dist', 'restaurant-cardapio.html'),
       [path.join(ROOT_DIR, 'superadmin', 'index.html')]: path.join(ROOT_DIR, 'dist', 'superadmin.html'),
       [path.join(ROOT_DIR, 'driver-app', 'index.html')]: path.join(ROOT_DIR, 'dist', 'driver-app.html')
     };

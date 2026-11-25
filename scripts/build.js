@@ -15,6 +15,7 @@ fs.mkdirSync(ASSETS, { recursive: true });
 const targets = [
   { name: 'customer-pwa', src: path.join(ROOT, 'customer-pwa', 'index.html'), outHtml: 'customer-pwa.html' },
   { name: 'restaurant-kds', src: path.join(ROOT, 'restaurant-kds', 'index.html'), outHtml: 'restaurant-kds.html' },
+  { name: 'restaurant-cardapio', src: path.join(ROOT, 'restaurant-admin', 'cardapio.html'), outHtml: 'restaurant-cardapio.html' },
   { name: 'superadmin', src: path.join(ROOT, 'superadmin', 'index.html'), outHtml: 'superadmin.html' },
   { name: 'driver-app', src: path.join(ROOT, 'driver-app', 'index.html'), outHtml: 'driver-app.html' }
 ];
