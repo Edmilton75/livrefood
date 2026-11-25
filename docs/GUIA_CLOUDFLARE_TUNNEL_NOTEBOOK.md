@@ -9,21 +9,39 @@ O **Cloudflare Tunnels** permite que você exponha a sua aplicação rodando no 
 
 Se você quiser testar agora pelo seu celular na rede 4G/5G sem nem ter comprado o domínio ainda:
 
-1. Certifique-se de que o servidor está rodando (`node server/index.js` ou dê dois cliques em `iniciar-servidor.bat`).
-2. Dê dois cliques em **`iniciar-cloudflare-tunnel.bat`**.
-3. A Cloudflare irá gerar uma URL pública temporária com SSL automático, parecida com:
+1. Na primeira vez, rode `npm ci` e `npm run build` para gerar os arquivos otimizados em `dist/`.
+2. Certifique-se de que o servidor está rodando (`npm start` ou dê dois cliques em `iniciar-servidor.bat`).
+3. Dê dois cliques em **`iniciar-cloudflare-tunnel.bat`**.
+4. A Cloudflare irá gerar uma URL pública temporária com SSL automático, parecida com:
    ```
    https://sua-url-aleatoria.trycloudflare.com
    ```
-4. Abra esse link no navegador de qualquer celular do mundo e você verá sua plataforma funcionando perfeitamente!
+5. Abra esse link no navegador de qualquer celular do mundo e você verá sua plataforma funcionando perfeitamente!
 
 ---
 
 ## 🌐 2. Como Configurar com seu Domínio Próprio (.com.br) Definitivo
 
-Quando você tiver seu domínio (ex: `livrefood.com.br`) configurado na Cloudflare, siga estes 4 passos simples:
+Quando você tiver seu domínio (ex: `livrefood.com.br`) configurado na Cloudflare, siga estes passos simples:
 
-### Passo 1: Criar o Túnel no Painel da Cloudflare
+### Passo 1: Preparar o `.env` de Produção
+1. Copie `.env.example` para `.env`:
+   ```cmd
+   copy .env.example .env
+   ```
+2. Preencha no `.env`:
+   - `NODE_ENV=production`
+   - `TZ=America/Sao_Paulo`
+   - `DB_PATH=./server/delivery.db` e `UPLOADS_DIR=./server/uploads`
+   - `SUPERADMIN_EMAIL` e `SUPERADMIN_PASSWORD` (senha forte)
+   - `ASAAS_ENV=production`, `ASAAS_API_KEY`, `ASAAS_WEBHOOK_TOKEN`
+   - `WHATSAPP_API_URL`, `WHATSAPP_API_KEY`, `WHATSAPP_INSTANCE`
+   - `ALLOWED_ORIGINS=https://livrefood.com.br,https://www.livrefood.com.br`
+   - `ALLOW_TEST_OTP=false`
+
+*(O servidor carrega o arquivo `.env` automaticamente na inicialização e reconhece o IP real do cliente pelo cabeçalho `cf-connecting-ip` da Cloudflare.)*
+
+### Passo 2: Criar o Túnel no Painel da Cloudflare
 1. Acesse o [Painel da Cloudflare](https://dash.cloudflare.com) com sua conta.
 2. No menu lateral esquerdo, clique em **Zero Trust** (é 100% gratuito).
 3. Vá em **Networks** > **Tunnels**.
@@ -31,28 +49,25 @@ Quando você tiver seu domínio (ex: `livrefood.com.br`) configurado na Cloudfla
 5. Escolha a opção **Cloudflared** e clique em **Next**.
 6. Dê um nome para o túnel (ex: `livrefood-notebook`) e clique em **Save tunnel**.
 
-### Passo 2: Instalar o Conector no seu Notebook
-A Cloudflare exibirá uma tela com o comando de instalação para **Windows**. Ela te dará um comando com o seu token secreto, por exemplo:
+### Passo 3: Conectar no seu Notebook (Serviço ou `.env`)
+Você tem duas formas de rodar o túnel definitivo:
+- **Opção A (Serviço automático do Windows — recomendado para 24/7):** execute o comando exibido na Cloudflare no PowerShell como Administrador:
+  ```cmd
+  tools\cloudflared.exe service install SEU_TOKEN_AQUI
+  ```
+- **Opção B (Manual com 1 clique):** cole o token em `CLOUDFLARE_TUNNEL_TOKEN=SEU_TOKEN_AQUI` no `.env` e dê dois cliques em **`iniciar-cloudflare-tunnel.bat`**.
 
-```cmd
-tools\cloudflared.exe service install eyJhIjoiY2...SEU_TOKEN_AQUI...
-```
-
-Copie e execute esse comando no PowerShell ou Prompt de Comando (como Administrador). Isso instala o Cloudflare Tunnel como um **Serviço do Windows**, o que significa que:
-- O túnel iniciará sozinho sempre que o notebook for ligado.
-- Funciona mesmo com o Windows na tela de bloqueio.
-
-### Passo 3: Apontar o Domínio para a Aplicação
-Na mesma tela da Cloudflare, avance para a aba **Public Hostnames** e configure:
+### Passo 4: Apontar o Domínio para a Aplicação
+Na aba **Public Hostnames** do túnel na Cloudflare, configure:
 - **Subdomain:** Vazio (ou `app` se preferir `app.livrefood.com.br`).
 - **Domain:** Selecione seu domínio registrado (ex: `livrefood.com.br`).
 - **Path:** Deixe vazio.
 - **Type:** `HTTP`
-- **URL:** `localhost:3000` (ou `127.0.0.1:3000`).
+- **URL:** `http://127.0.0.1:3000` (ou `localhost:3000`).
 
 Clique em **Save Hostname**.
 
-**Pronto!** Em menos de 10 segundos, qualquer pessoa que acessar `https://livrefood.com.br` estará acessando seu notebook, com SSL verde, HTTP/2 e proteção de ponta da Cloudflare.
+**Pronto!** Em menos de 10 segundos, qualquer pessoa que acessar `https://livrefood.com.br` estará acessando seu notebook, com SSL verde, HTTP/2, SSE em tempo real e proteção de ponta da Cloudflare.
 
 ---
 

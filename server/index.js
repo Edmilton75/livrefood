@@ -1,5 +1,32 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const zlib = require('node:zlib');
+const { DatabaseSync } = require('node:sqlite');
+
+// Carregar .env local automaticamente (sem sobrescrever variáveis já definidas no ambiente)
+(() => {
+  try {
+    const envPath = path.join(__dirname, '..', '.env');
+    if (!fs.existsSync(envPath)) return;
+    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eqIdx = line.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = line.slice(0, eqIdx).trim();
+      let val = line.slice(eqIdx + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (key && process.env[key] === undefined) {
+        process.env[key] = val;
+      }
+    }
+  } catch (e) {}
+})();
 
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -34,10 +61,6 @@ const activeSessions = new Map();
 const customerOtpStore = new Map(); // phone -> { code, name, expiresAt }
 const rateLimitStore = new Map(); // key -> { count, resetAt }
 const geoCache = new Map(); // cacheKey -> { data, expiresAt }
-const fs = require('node:fs');
-const path = require('node:path');
-const zlib = require('node:zlib');
-const { DatabaseSync } = require('node:sqlite');
 const asaas = require('./asaas');
 const whatsapp = require('./whatsapp');
 
@@ -45,7 +68,7 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const PORT = process.env.PORT || 3000;
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'delivery.db');
 
-// Garantir que o diretório do banco de dados e uploads existam (necessário para volumes persistentes Docker / Render)
+// Garantir que o diretório do banco de dados e uploads existam (persistência local / Cloudflare Tunnel / Docker)
 const dbDir = path.dirname(DB_PATH);
 if (!fs.existsSync(dbDir)) {
   fs.mkdirSync(dbDir, { recursive: true });
@@ -402,6 +425,8 @@ try { db.exec('ALTER TABLE sessions ADD COLUMN store_user_id TEXT;'); } catch (e
 try { db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now()); } catch (e) {}
 
 function getClientIp(req) {
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (cfIp) return String(cfIp).split(',')[0].trim();
   const xff = req.headers['x-forwarded-for'];
   if (xff) return String(xff).split(',')[0].trim();
   const xri = req.headers['x-real-ip'];
