@@ -2815,13 +2815,16 @@ const server = http.createServer(async (req, res) => {
 
       let driver = null;
       if (driverId) {
-        driver = db.prepare('SELECT * FROM drivers WHERE id = ? AND tenant_slug = ?').get(driverId, slug);
+        const candidate = db.prepare('SELECT * FROM drivers WHERE id = ? AND tenant_slug = ?').get(driverId, slug);
+        if (candidate && candidate.pin_hash && verifyPassword(pin, candidate.pin_hash)) {
+          driver = candidate;
+        }
       } else {
         const list = db.prepare('SELECT * FROM drivers WHERE tenant_slug = ?').all(slug);
-        driver = list.find(d => String(d.phone || '').replace(/\D/g, '') === rawPhone) || null;
+        driver = list.find(d => String(d.phone || '').replace(/\D/g, '') === rawPhone && d.pin_hash && verifyPassword(pin, d.pin_hash)) || null;
       }
 
-      if (!driver || !driver.pin_hash || !verifyPassword(pin, driver.pin_hash)) {
+      if (!driver) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'PIN de entregador inválido.' }));
         return;
@@ -2889,6 +2892,18 @@ const server = http.createServer(async (req, res) => {
       const rawPin = String(data.pin || '1234').trim();
       const pinHash = hashPassword(rawPin);
 
+      const rawFee = data.fee_per_delivery;
+      let feePerDelivery = null;
+      if (rawFee !== undefined && rawFee !== null && String(rawFee).trim() !== '') {
+        const parsedFee = parseFloat(String(rawFee).replace(',', '.'));
+        if (!Number.isFinite(parsedFee) || parsedFee < 0) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Taxa fixa inválida. Informe um valor >= 0 ou deixe vazio para usar a taxa do pedido.' }));
+          return;
+        }
+        feePerDelivery = parsedFee;
+      }
+
       db.prepare(`
         INSERT INTO drivers (id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, lat, lng, pin_hash)
         VALUES (?, ?, ?, ?, ?, ?, 'AVAILABLE', ?, ?, ?)
@@ -2898,7 +2913,7 @@ const server = http.createServer(async (req, res) => {
         data.name.trim(),
         data.phone || '',
         data.vehicle || 'Moto',
-        parseFloat(data.fee_per_delivery) || 6.00,
+        feePerDelivery,
         baseLat + (Math.random() - 0.5) * 0.01,
         baseLng + (Math.random() - 0.5) * 0.01,
         pinHash
@@ -2985,10 +3000,23 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (!requireTenantAuth(req, res, driver.tenant_slug, ['ADMIN', 'CASHIER'])) return;
-    db.prepare('DELETE FROM drivers WHERE id = ?').run(driverId);
-    broadcastEvent('DRIVERS_UPDATED', { action: 'DELETED', driverId }, driver.tenant_slug);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, driverId }));
+    try {
+      db.exec('BEGIN');
+      db.prepare('UPDATE orders SET driver_id = NULL WHERE driver_id = ?').run(driverId);
+      db.prepare("DELETE FROM sessions WHERE type = 'DRIVER' AND subject = ?").run(driverId);
+      db.prepare('DELETE FROM drivers WHERE id = ?').run(driverId);
+      db.exec('COMMIT');
+      for (const [tok, s] of activeSessions.entries()) {
+        if (s.type === 'DRIVER' && s.subject === driverId) activeSessions.delete(tok);
+      }
+      broadcastEvent('DRIVERS_UPDATED', { action: 'DELETED', driverId }, driver.tenant_slug);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, driverId }));
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch (e) {}
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Erro ao remover motoboy: ' + err.message }));
+    }
     return;
   }
 
@@ -3041,7 +3069,8 @@ const server = http.createServer(async (req, res) => {
     if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     const rows = db.prepare(`
       SELECT d.id, d.name, d.vehicle, d.phone, d.fee_per_delivery,
-             COUNT(o.id) as deliveries_count
+             COUNT(o.id) as deliveries_count,
+             COALESCE(SUM(o.delivery_fee), 0) as order_fees_sum
       FROM drivers d
       LEFT JOIN orders o
         ON o.tenant_slug = d.tenant_slug AND o.driver_id = d.id AND o.status = 'DELIVERED'
@@ -3051,16 +3080,21 @@ const server = http.createServer(async (req, res) => {
     `).all(slug);
 
     const report = rows.map(d => {
-      const fee = d.fee_per_delivery || 6.00;
+      const hasFixedFee = d.fee_per_delivery !== null && d.fee_per_delivery !== undefined;
+      const fee = hasFixedFee ? Number(d.fee_per_delivery) : null;
       const deliveries = d.deliveries_count || 0;
+      const totalEarnings = hasFixedFee
+        ? deliveries * fee
+        : Number(d.order_fees_sum || 0);
       return {
         driverId: d.id,
         driverName: d.name,
         vehicle: d.vehicle,
         phone: d.phone,
         deliveriesCount: deliveries,
+        feeMode: hasFixedFee ? 'FIXED' : 'ORDER_FEE',
         feePerDelivery: fee,
-        totalEarnings: deliveries * fee
+        totalEarnings: Number(totalEarnings.toFixed(2))
       };
     });
 
@@ -3097,7 +3131,7 @@ const server = http.createServer(async (req, res) => {
       const activeOrders = isDriver
         ? db.prepare(`
             SELECT id, tenant_slug, order_number, customer_name, customer_address, neighborhood,
-                   total, payment_method, payment_status, change_for, notes, status, driver_id,
+                   delivery_fee, total, payment_method, payment_status, change_for, notes, status, driver_id,
                    route_stop, delivery_mode, lat, lng, created_at
             FROM orders
             WHERE tenant_slug = ? AND driver_id = ? AND status IN ('IN_TRANSIT', 'READY_FOR_PICKUP')
@@ -3106,7 +3140,7 @@ const server = http.createServer(async (req, res) => {
           `).all(slug, sess.subject)
         : db.prepare(`
             SELECT id, tenant_slug, order_number, customer_name, customer_address, neighborhood,
-                   total, payment_method, payment_status, change_for, notes, status, driver_id,
+                   delivery_fee, total, payment_method, payment_status, change_for, notes, status, driver_id,
                    route_stop, delivery_mode, lat, lng, created_at
             FROM orders
             WHERE tenant_slug = ? AND status IN ('IN_TRANSIT', 'READY_FOR_PICKUP')
@@ -3115,14 +3149,14 @@ const server = http.createServer(async (req, res) => {
           `).all(slug);
       const deliveredToday = isDriver
         ? db.prepare(`
-            SELECT id, tenant_slug, order_number, status, driver_id, created_at
+            SELECT id, tenant_slug, order_number, delivery_fee, status, driver_id, created_at
             FROM orders
             WHERE tenant_slug = ? AND driver_id = ? AND status = 'DELIVERED' AND date(created_at, '-3 hours') = date('now', '-3 hours')
             ORDER BY created_at DESC
             LIMIT 200
           `).all(slug, sess.subject)
         : db.prepare(`
-            SELECT id, tenant_slug, order_number, status, driver_id, created_at
+            SELECT id, tenant_slug, order_number, delivery_fee, status, driver_id, created_at
             FROM orders
             WHERE tenant_slug = ? AND status = 'DELIVERED' AND date(created_at, '-3 hours') = date('now', '-3 hours')
             ORDER BY created_at DESC

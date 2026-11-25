@@ -199,7 +199,10 @@
         return (orders || []).filter(o => o && o.driver_id === currentDriver.id && o.status === 'DELIVERED');
       }, [orders, currentDriver]);
 
-      const totalEarnings = ((completedToday || []).length * (currentDriver?.fee_per_delivery || 6.00));
+      const hasFixedFee = currentDriver?.fee_per_delivery !== null && currentDriver?.fee_per_delivery !== undefined;
+      const totalEarnings = hasFixedFee
+        ? ((completedToday || []).length * Number(currentDriver.fee_per_delivery))
+        : (completedToday || []).reduce((acc, o) => acc + Number(o.delivery_fee || 0), 0);
 
       // Capturar evento PWA de instalação no celular
       useEffect(() => {
@@ -758,7 +761,11 @@
                   </div>
                   <div className="flex justify-between">
                     <span>Taxa da sua corrida:</span>
-                    <strong className="text-emerald-400">R$ {(currentDriver?.fee_per_delivery || 6).toFixed(2)} / entrega</strong>
+                    <strong className="text-emerald-400">
+                      {hasFixedFee
+                        ? `R$ ${Number(currentDriver.fee_per_delivery).toFixed(2)} / entrega`
+                        : 'Taxa do pedido (por bairro)'}
+                    </strong>
                   </div>
                 </div>
               </motion.div>
@@ -784,6 +791,9 @@
                       ? `${order.customer_address}${order.neighborhood ? ', ' + order.neighborhood : ''}`
                       : (order.lat && order.lng ? `${order.lat},${order.lng}` : '');
                     const changeForNum = Number(order.change_for || 0);
+                    const stopDriverFee = hasFixedFee
+                      ? Number(currentDriver.fee_per_delivery)
+                      : Number(order.delivery_fee || 0);
                     return (
                     <motion.div
                       key={order.id}
@@ -840,6 +850,10 @@
                               <span>R$ {changeForNum.toFixed(2)}</span>
                             </div>
                           )}
+                          <div className="text-[11px] font-bold text-emerald-400 pt-1 border-t border-slate-800/80 flex items-center justify-between">
+                            <span>Seu ganho nesta entrega:</span>
+                            <span>R$ {stopDriverFee.toFixed(2)}</span>
+                          </div>
                         </div>
                       </div>
 

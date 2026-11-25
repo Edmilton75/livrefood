@@ -490,7 +490,7 @@
       const [newDriverName, setNewDriverName] = useState('');
       const [newDriverPhone, setNewDriverPhone] = useState('');
       const [newDriverVehicle, setNewDriverVehicle] = useState('Honda CG 160');
-      const [newDriverFee, setNewDriverFee] = useState('6.00');
+      const [newDriverFee, setNewDriverFee] = useState('');
       const [newDriverPin, setNewDriverPin] = useState('');
 
       // Notificações Toast
@@ -745,6 +745,16 @@
           return;
         }
         const finalPin = cleanPin || '1234';
+        const rawFee = String(newDriverFee || '').trim().replace(',', '.');
+        let parsedFee = null;
+        if (rawFee !== '') {
+          const n = parseFloat(rawFee);
+          if (!Number.isFinite(n) || n < 0) {
+            showToast("Taxa fixa inválida. Informe um valor >= 0 ou deixe vazio para usar a taxa do pedido.", "error");
+            return;
+          }
+          parsedFee = n;
+        }
 
         try {
           const res = await fetch(`/api/${tenantSlug}/drivers`, {
@@ -754,7 +764,7 @@
               name: newDriverName.trim(),
               phone: newDriverPhone.trim(),
               vehicle: newDriverVehicle.trim(),
-              fee_per_delivery: parseFloat(newDriverFee) || 6.00,
+              fee_per_delivery: parsedFee,
               pin: finalPin
             })
           });
@@ -763,6 +773,7 @@
             showToast(`🛵 ${newDriverName.trim()} cadastrado! PIN do app: ${finalPin} (link em /loja/${tenantSlug}/driver)`, "success");
             setNewDriverName('');
             setNewDriverPhone('');
+            setNewDriverFee('');
             setNewDriverPin('');
             setIsDriverModalOpen(false);
             loadInitialData();
@@ -1638,15 +1649,19 @@
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-bold text-slate-400 mb-1">Taxa p/ Entrega (R$)</label>
+                        <label className="block text-xs font-bold text-slate-400 mb-1">Taxa Fixa p/ Entrega (Opcional)</label>
                         <input
                           type="number"
+                          min="0"
                           step="0.50"
-                          required
+                          placeholder="Vazio = taxa do pedido"
                           value={newDriverFee}
                           onChange={e => setNewDriverFee(e.target.value)}
-                          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-red-500"
+                          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-red-500"
                         />
+                        <p className="text-[10px] text-slate-500 mt-1 leading-tight">
+                          Deixe em branco para repassar a taxa cobrada por bairro/distância.
+                        </p>
                       </div>
                     </div>
 
@@ -2694,7 +2709,11 @@
                       </div>
                       <div className="flex justify-between">
                         <span className="font-semibold text-slate-500">Taxa por Entrega:</span>
-                        <span className="text-emerald-400 font-extrabold">R$ {(driver.fee_per_delivery || 6).toFixed(2)}</span>
+                        <span className="text-emerald-400 font-extrabold">
+                          {(driver.fee_per_delivery !== null && driver.fee_per_delivery !== undefined)
+                            ? `R$ ${Number(driver.fee_per_delivery).toFixed(2)} (fixa)`
+                            : 'Taxa do pedido (bairro)'}
+                        </span>
                       </div>
                       <div className="flex justify-between">
                         <span className="font-semibold text-slate-500">WhatsApp:</span>
@@ -2858,10 +2877,12 @@
                       </span>
                     </td>
                     <td className="py-3.5 px-4 text-right text-slate-400 font-semibold">
-                      R$ {r.feePerDelivery.toFixed(2)}
+                      {(r.feePerDelivery !== null && r.feePerDelivery !== undefined)
+                        ? `R$ ${Number(r.feePerDelivery).toFixed(2)} (fixa)`
+                        : 'Taxa do pedido'}
                     </td>
                     <td className="py-3.5 px-4 text-right font-black text-emerald-400 text-sm">
-                      R$ {r.totalEarnings.toFixed(2)}
+                      R$ {Number(r.totalEarnings || 0).toFixed(2)}
                     </td>
                   </tr>
                 ))}
