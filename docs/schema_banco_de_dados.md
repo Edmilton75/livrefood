@@ -1,6 +1,8 @@
-# Especificação do Banco de Dados Multi-Tenant (PostgreSQL)
+# Especificação do Banco de Dados Multi-Tenant (SQLite WAL)
 
-Esta modelagem garante o isolamento seguro dos dados de cada restaurante através do identificador `tenant_id` em todas as tabelas transacionais, permitindo consultas ultra-rápidas e escalabilidade sem necessidade de múltiplos bancos de dados.
+O sistema utiliza **SQLite nativo do Node.js (`node:sqlite` / `DatabaseSync`)** com `PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON` e `busy_timeout = 5000`. O arquivo padrão fica em `server/delivery.db` (configurável em produção via `DB_PATH`, ex.: `/app/data/delivery.db`).
+
+O isolamento multi-tenant é garantido pela coluna `tenant_slug` combinada com índices compostos e verificação de autenticação/autorização no servidor (`server/index.js`).
 
 ---
 
@@ -8,174 +10,77 @@ Esta modelagem garante o isolamento seguro dos dados de cada restaurante atravé
 
 ```mermaid
 erDiagram
-    TENANTS ||--o{ CATEGORIES : possui
     TENANTS ||--o{ PRODUCTS : possui
     TENANTS ||--o{ DRIVERS : cadastra
     TENANTS ||--o{ ORDERS : recebe
-    
-    CATEGORIES ||--o{ PRODUCTS : organiza
-    PRODUCTS ||--o{ PRODUCT_OPTION_GROUPS : contem
-    PRODUCT_OPTION_GROUPS ||--o{ PRODUCT_OPTIONS : contem
-    
-    CUSTOMERS ||--o{ ORDERS : realiza
+    TENANTS ||--o{ DELIVERY_ZONES : define
+    TENANTS ||--o{ DINING_TABLES : organiza
+    TENANTS ||--o{ STORE_USERS : gerencia
+    TENANTS ||--o{ CASH_SHIFTS : abre
+    TENANTS ||--o{ COUPONS : oferece
+    TENANTS ||--o{ BUSINESS_HOURS : configura
+    TENANTS ||--o{ WEBHOOK_LOGS : registra
     DRIVERS ||--o{ ORDERS : entrega
-    
-    ORDERS ||--o{ ORDER_ITEMS : contem
-    ORDER_ITEMS ||--o{ ORDER_ITEM_OPTIONS : inclui
+    CASH_SHIFTS ||--o{ CASH_MOVEMENTS : movimenta
 ```
 
 ---
 
-## 2. Estrutura das Tabelas Principais (DDL SQL)
+## 2. Tabelas Reais (`server/index.js`)
 
-### Tabela: `tenants` (Restaurantes)
-```sql
-CREATE TABLE tenants (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    slug VARCHAR(100) UNIQUE NOT NULL,            -- ex: "pizzaria-do-joao" (usado no link PWA)
-    name VARCHAR(255) NOT NULL,
-    document VARCHAR(20) NOT NULL,                -- CNPJ ou CPF
-    phone VARCHAR(20) NOT NULL,                   -- WhatsApp de contato
-    logo_url TEXT,
-    banner_url TEXT,
-    
-    -- Localização da Loja
-    address_street VARCHAR(255) NOT NULL,
-    address_number VARCHAR(50) NOT NULL,
-    address_neighborhood VARCHAR(100) NOT NULL,
-    address_city VARCHAR(100) NOT NULL,
-    address_state VARCHAR(2) NOT NULL,
-    address_zipcode VARCHAR(10) NOT NULL,
-    latitude DECIMAL(10, 8),
-    longitude DECIMAL(11, 8),
-    
-    -- Regras de Operação e Frete
-    delivery_radius_km DECIMAL(5, 2) DEFAULT 7.00,
-    base_delivery_fee DECIMAL(10, 2) DEFAULT 5.00,
-    fee_per_km DECIMAL(10, 2) DEFAULT 1.50,
-    avg_prep_time_minutes INT DEFAULT 40,
-    is_open BOOLEAN DEFAULT FALSE,
-    
-    -- Integração Asaas (Cobrança do Lojista e PIX do Pedido)
-    asaas_wallet_id VARCHAR(100),                 -- Subconta Asaas do Lojista
-    subscription_status VARCHAR(50) DEFAULT 'ACTIVE', -- ACTIVE, OVERDUE, SUSPENDED
-    
-    -- Configurações de Impressão
-    printer_paper_width VARCHAR(10) DEFAULT '80mm', -- '80mm' ou '58mm'
-    auto_print_kitchen BOOLEAN DEFAULT TRUE,
-    auto_print_delivery BOOLEAN DEFAULT TRUE,
-    
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-);
-```
+### `tenants` — Restaurantes e Assinatura SaaS
+Armazena configurações da loja, plano SaaS (`START` / `PRO` / `ENTERPRISE`), credenciais, subconta Asaas, endereço/coordenadas e chaves de Open API / Webhook.
+- **Chave:** `id` (`TEXT PRIMARY KEY`), `slug` (`TEXT UNIQUE NOT NULL`)
+- **Identidade & Contato:** `name`, `phone`, `email`, `segment`, `logo_url`, `banner_url`, `cep`, `address`, `lat`, `lng`
+- **Plano & Assinatura:** `plan_tier` (`START` | `PRO` | `ENTERPRISE`), `plan_price`, `subscription_status` (`ACTIVE` | `TRIAL` | `PAST_DUE` | `SUSPENDED`), `trial_ends_at`, `subscription_id`, `subscription_cycle`, `subscription_billing_type`, `subscription_payment_id`, `subscription_paid_at`
+- **Operação & Segurança:** `password_hash` (`scrypt$...`), `is_open`, `allow_pickup`, `asaas_api_key`, `asaas_wallet_id`, `api_key`, `webhook_url`, `webhook_events`, `webhook_secret`, `created_at`
 
-### Tabela: `drivers` (Entregadores da Loja)
-```sql
-CREATE TABLE drivers (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    name VARCHAR(150) NOT NULL,
-    phone VARCHAR(20) NOT NULL,
-    password_hash VARCHAR(255) NOT NULL,
-    vehicle_plate VARCHAR(10),                    -- Placa da moto
-    
-    -- Status e Localização em Tempo Real
-    status VARCHAR(30) DEFAULT 'OFFLINE',         -- OFFLINE, AVAILABLE, IN_DELIVERY
-    current_lat DECIMAL(10, 8),
-    current_lng DECIMAL(11, 8),
-    last_ping_at TIMESTAMP WITH TIME ZONE,
-    
-    -- Acerto Financeiro da Noite
-    delivery_commission_rate DECIMAL(10, 2) DEFAULT 5.00, -- Valor pago por corrida (ex: R$ 5,00)
-    
-    is_active BOOLEAN DEFAULT TRUE,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-);
-```
+### `products` — Cardápio e Adicionais
+- **Colunas:** `id` (`TEXT PRIMARY KEY`), `tenant_slug`, `name`, `description`, `price`, `category`, `image_url`, `is_paused` (`0 | 1`), `options_json` (JSON com grupos de bordas/adicionais validado no servidor em `POST /api/:slug/orders`).
 
-### Tabelas do Cardápio: `categories`, `products` e `product_options`
-```sql
-CREATE TABLE categories (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    name VARCHAR(100) NOT NULL,
-    display_order INT DEFAULT 0,
-    is_active BOOLEAN DEFAULT TRUE
-);
+### `drivers` — Frota de Entregadores
+- **Colunas:** `id` (`TEXT PRIMARY KEY`), `tenant_slug`, `name`, `phone`, `vehicle`, `fee_per_delivery`, `status` (`AVAILABLE` | `BUSY` | `OFFLINE`), `lat`, `lng`, `pin_hash` (`scrypt$...`).
 
-CREATE TABLE products (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    category_id UUID REFERENCES categories(id) ON DELETE SET NULL,
-    name VARCHAR(200) NOT NULL,
-    description TEXT,
-    price DECIMAL(10, 2) NOT NULL,
-    image_url TEXT,
-    is_active BOOLEAN DEFAULT TRUE,
-    is_paused_today BOOLEAN DEFAULT FALSE,        -- Botão rápido "Pausar item hoje"
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-);
+### `orders` — Pedidos (Delivery, Balcão/PDV e Mesa)
+- **Colunas:** `id` (`TEXT PRIMARY KEY`), `tenant_slug`, `order_number`, `order_source` (`ONLINE` | `POS_PHONE` | `POS_COUNTER` | `POS_TABLE` | `OPEN_API`), `order_type`, `delivery_mode` (`DELIVERY` | `PICKUP` | `DINE_IN`), `table_number`
+- **Cliente & Entrega:** `customer_name`, `customer_phone`, `customer_address`, `neighborhood`, `lat`, `lng`, `driver_id` (FK `drivers`), `route_stop`, `pin_code` (4 dígitos para validação na entrega)
+- **Itens & Valores:** `items_json`, `subtotal`, `delivery_fee`, `discount`, `coupon_code`, `total`, `change_for`, `notes`
+- **Pagamento & Status:** `payment_method`, `payment_status`, `payment_id`, `pix_payload`, `pix_qrcode_url`, `status` (`AWAITING_PAYMENT` | `NEW` | `PREPARING` | `READY_FOR_PICKUP` | `IN_TRANSIT` | `DELIVERED` | `CANCELLED`), `created_at`
 
--- Grupos de Adicionais (ex: "Escolha até 2 sabores", "Adicionar Borda?")
-CREATE TABLE product_option_groups (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    product_id UUID NOT NULL REFERENCES products(id) ON DELETE CASCADE,
-    title VARCHAR(150) NOT NULL,
-    min_selection INT DEFAULT 0,                  -- 0 = Opcional; 1 = Obrigatório
-    max_selection INT DEFAULT 1,
-    display_order INT DEFAULT 0
-);
+### `delivery_zones` — Taxas por Bairro
+- **Colunas:** `id`, `tenant_slug` (FK `tenants`), `name`, `fee`, `min_order`, `estimated_time`, `is_active`, `created_at`
 
--- Opções do Grupo (ex: "Borda Catupiry (+R$ 10,00)")
-CREATE TABLE product_options (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    group_id UUID NOT NULL REFERENCES product_option_groups(id) ON DELETE CASCADE,
-    name VARCHAR(150) NOT NULL,
-    additional_price DECIMAL(10, 2) DEFAULT 0.00,
-    is_available BOOLEAN DEFAULT TRUE
-);
-```
+### `dining_tables` — Mesas e Comandas do Salão
+- **Colunas:** `id`, `tenant_slug`, `table_number`, `name`, `capacity`, `status`, `customer_name`, `people_count`, `waiter_name`, `opened_at`, `total_amount`, `notes`, `created_at`
 
-### Tabela: `orders` (Pedidos)
-```sql
-CREATE TABLE orders (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    driver_id UUID REFERENCES drivers(id) ON DELETE SET NULL,
-    order_number SERIAL,                          -- Número sequencial diário (#1001, #1002)
-    
-    -- Dados do Cliente
-    customer_name VARCHAR(150) NOT NULL,
-    customer_phone VARCHAR(20) NOT NULL,
-    delivery_street VARCHAR(255) NOT NULL,
-    delivery_number VARCHAR(50) NOT NULL,
-    delivery_neighborhood VARCHAR(100) NOT NULL,
-    delivery_complement VARCHAR(150),
-    delivery_reference TEXT,
-    delivery_lat DECIMAL(10, 8),
-    delivery_lng DECIMAL(11, 8),
-    
-    -- Valores Financeiros
-    subtotal DECIMAL(10, 2) NOT NULL,
-    delivery_fee DECIMAL(10, 2) NOT NULL,
-    discount DECIMAL(10, 2) DEFAULT 0.00,
-    total DECIMAL(10, 2) NOT NULL,
-    
-    -- Pagamento
-    payment_method VARCHAR(50) NOT NULL,          -- PIX, CASH, CREDIT_CARD, DEBIT_CARD
-    payment_status VARCHAR(50) DEFAULT 'PENDING', -- PENDING, PAID, REFUNDED, FAILED
-    asaas_payment_id VARCHAR(100),
-    cash_change_for DECIMAL(10, 2),               -- Troco para quanto?
-    
-    -- Ciclo de Vida e Segurança
-    status VARCHAR(50) DEFAULT 'WAITING_PAYMENT',
-    pin_code VARCHAR(4) NOT NULL,                 -- Código de confirmação da entrega
-    
-    kitchen_notes TEXT,                           -- Observação geral do cliente
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-    accepted_at TIMESTAMP WITH TIME ZONE,
-    dispatched_at TIMESTAMP WITH TIME ZONE,
-    delivered_at TIMESTAMP WITH TIME ZONE
-);
-```
+### `store_users` — Operadores com RBAC por PIN
+- **Colunas:** `id`, `tenant_slug`, `name`, `pin` (armazenado como hash `scrypt$...`), `role` (`ADMIN` | `CASHIER` | `KITCHEN`), `is_active`, `created_at`
+
+### `cash_shifts` e `cash_movements` — Controle de Turno de Caixa
+- **`cash_shifts`:** `id`, `tenant_slug`, `shift_number`, `opened_by`, `closed_by`, `opened_at`, `closed_at`, `initial_balance`, `expected_cash`, `final_cash_counted`, `final_credit_counted`, `final_debit_counted`, `final_pix_counted`, `difference_cash`, `status` (`OPEN` | `CLOSED`), `notes`, `created_at`
+- **`cash_movements`:** `id`, `tenant_slug`, `shift_id` (FK `cash_shifts`), `type`, `amount`, `reason`, `operator_name`, `created_at`
+
+### `coupons` e `business_hours`
+- **`coupons`:** `id`, `tenant_slug`, `code`, `discount_type` (`PERCENT` | `FIXED`), `discount_value`, `min_order`, `max_uses`, `times_used`, `is_active`, `expires_at`, `created_at`
+- **`business_hours`:** `id`, `tenant_slug`, `day_of_week` (`0..6` no fuso `America/Sao_Paulo`), `open_time`, `close_time`, `is_active`
+
+### `sessions` e `webhook_logs`
+- **`sessions`:** `token` (`TEXT PRIMARY KEY`, prefixos `sa_`, `tok_`, `drv_`, `cust_`), `type` (`SUPERADMIN` | `TENANT` | `DRIVER` | `CUSTOMER`), `slug`, `subject`, `role`, `store_user_id`, `expires_at`, `created_at`
+- **`webhook_logs`:** `id`, `tenant_slug`, `event`, `payload_json`, `target_url`, `response_status`, `response_body`, `error_message`, `sent_at`
+
+---
+
+## 3. Índices Compostos Criados na Inicialização
+
+- `idx_orders_tenant_created` `(tenant_slug, created_at DESC)`
+- `idx_orders_tenant_driver_status` `(tenant_slug, driver_id, status)`
+- `idx_orders_tenant_table` `(tenant_slug, table_number, status, payment_status)`
+- `idx_orders_payment_id` `(payment_id)`
+- `idx_products_tenant_cat` `(tenant_slug, category, name)`
+- `idx_delivery_zones_tenant_fee` `(tenant_slug, fee)`
+- `idx_dining_tables_tenant_num` `(tenant_slug, table_number)`
+- `idx_drivers_tenant` `(tenant_slug, name)`
+- `idx_coupons_tenant_code` `(tenant_slug, code)`
+- `idx_store_users_tenant_pin` `(tenant_slug, pin)`
+- `idx_cash_shifts_tenant_status` `(tenant_slug, status, opened_at DESC)`
+- `idx_cash_movements_shift` `(shift_id, created_at)`

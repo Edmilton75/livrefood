@@ -1,71 +1,55 @@
-# Guia Completo da Integração Asaas (PIX Dinâmico & Mensalidades do SaaS)
+# Integração Asaas (PIX de Pedidos & Assinaturas SaaS)
 
-A plataforma Delivery SaaS utiliza o **Asaas** como gateway bancário e emissor de cobranças financeiras. A integração suporta tanto **modo Sandbox de testes** (com simulação instantânea de aprovação via Webhook) quanto **produção ao vivo** via Subcontas White-Label.
+O LivreFood usa [server/asaas.js](server/asaas.js) integrado ao [server/index.js](server/index.js) para processar dois fluxos financeiros:
+1. **Pedidos dos clientes (PIX dinâmico)** no cardápio PWA.
+2. **Assinaturas recorrentes dos restaurantes** nos planos **Start** (`R$ 79/mês` ou `R$ 708/ano`), **Pro** (`R$ 149/mês` ou `R$ 1.188/ano`) e **Enterprise VIP** (`R$ 249/mês` ou `R$ 2.148/ano`), via PIX ou Cartão de Crédito.
+
+Quando `ASAAS_API_KEY` não está configurada fora de produção, o motor opera automaticamente em **modo Sandbox simulado**.
 
 ---
 
-## 📌 Status Atual da Implementação
+## Variáveis de Ambiente
 
-| Recurso | Status | Descrição |
+```env
+# 'sandbox' (padrão) ou 'production' (comparação exata em minúsculo)
+ASAAS_ENV=sandbox
+ASAAS_API_KEY=$aact_...
+ASAAS_SUPERADMIN_KEY=
+ASAAS_WALLET_ID=wal_...
+ASAAS_WEBHOOK_TOKEN=seu-token-secreto-do-webhook
+```
+
+> **Atenção:** `ASAAS_ENV` deve usar `production` (minúsculo) para apontar para `https://api.asaas.com/v3`. Qualquer outro valor usa `https://sandbox.asaas.com/api/v3`.
+> Em produção (`NODE_ENV=production`), `ASAAS_WEBHOOK_TOKEN` é obrigatório no header `asaas-access-token` ou `x-webhook-token`.
+
+---
+
+## Endpoints de Pagamento & Assinatura
+
+### 1. Pedidos com PIX (`POST /api/:slug/orders`)
+- Recalcula subtotal, adicionais e taxa de entrega no servidor (nunca confia em preços enviados pelo cliente).
+- Quando `payment_method === 'PIX'`, gera cobrança no Asaas (usando `tenant.asaas_api_key` se configurada, ou `ASAAS_API_KEY` global) e grava `payment_id`, `pix_payload` e `pix_qrcode_url` na tabela `orders`.
+- O pedido inicia com `status = 'AWAITING_PAYMENT'` e `payment_status = 'WAITING_PAYMENT'`.
+
+### 2. Assinatura da Loja (`POST /api/:slug/subscribe`)
+- Requer token de loja com papel `ADMIN`.
+- Aceita `{ plan_tier: 'START' | 'PRO' | 'ENTERPRISE', cycle: 'MONTHLY' | 'YEARLY', billingType: 'PIX' | 'CREDIT_CARD', creditCard? }`.
+- Calcula o valor no servidor a partir do plano/ciclo, cria a assinatura no Asaas com `externalReference: slug` e grava `subscription_id`, `subscription_payment_id`, `plan_tier` e `plan_price`.
+- Se `billingType === 'CREDIT_CARD'`, ativa imediatamente (`subscription_status = 'ACTIVE'`); em `PIX`, aguarda confirmação via webhook.
+
+### 3. Troca Rápida de Plano (`POST /api/:slug/plan`)
+- Requer token de loja com papel `ADMIN` (ou SuperAdmin em `PATCH /api/tenants/:slug`).
+- Altera `plan_tier` e `plan_price` e emite eventos SSE `PLAN_UPDATED` e `TENANT_UPDATED`.
+
+### 4. Webhook Oficial do Asaas (`POST /api/webhooks/asaas`)
+Valida `ASAAS_WEBHOOK_TOKEN` (com comparação em tempo constante) e processa tanto **pedidos** (`orders.payment_id`) quanto **assinaturas SaaS** (`tenants.subscription_payment_id`, `subscription_id` ou `externalReference`):
+
+| Evento Asaas | Efeito em Pedidos (`orders`) | Efeito em Assinaturas (`tenants`) |
 | :--- | :--- | :--- |
-| **Geração de Cobrança PIX** | ✅ 100% Funcional | Cria cobrança com QR Code dinâmico e chave Copia-e-Cola padrão EMV/Banco Central. |
-| **Modal / Drawer do PIX no PWA** | ✅ 100% Funcional | Exibe o QR Code, botão de cópia com 1 clique e contador regressivo de 15 minutos. |
-| **Webhook em Tempo Real** | ✅ 100% Funcional | Endpoint `POST /api/webhooks/asaas` recebe `PAYMENT_RECEIVED` e notifica KDS e PWA via SSE. |
-| **Simulador de Aprovação Bancária** | ✅ 100% Funcional | Botão *"🧪 Simular Aprovação no Banco"* no app do cliente para testar sem gastar R$ 0,01. |
-| **Alarme Sonoro no Balcão** | ✅ 100% Funcional | Assim que o PIX é aprovado, a campainha toca no balcão e o pedido entra na coluna *1. Novos Pedidos*. |
-| **Subcontas por Restaurante** | ✅ Suportado | Campo `asaas_api_key` na tabela de cada loja, garantindo isolamento fiscal entre o SaaS e a comida. |
+| `PAYMENT_RECEIVED` / `PAYMENT_CONFIRMED` | Marca `payment_status = 'PAID'`, move `AWAITING_PAYMENT` -> `NEW`, dispara SSE e WhatsApp | Ativa loja (`subscription_status = 'ACTIVE'`), limpa `trial_ends_at`, dispara SSE `SUBSCRIPTION_ACTIVATED` |
+| `PAYMENT_OVERDUE` | Marca `payment_status = 'OVERDUE'` e dispara SSE | Marca `subscription_status = 'PAST_DUE'` |
+| `PAYMENT_REFUNDED` / `PAYMENT_CHARGEBACK_REQUESTED` / `PAYMENT_DELETED` | Marca `payment_status = 'REFUNDED'` e `status = 'CANCELLED'` | Suspende loja (`subscription_status = 'SUSPENDED'`) |
 
----
-
-## 🛠️ Endpoints Disponíveis no Servidor
-
-### 1. Criar Pedido com Cobrança PIX
-* **Rota:** `POST /api/:slug/orders`
-* **Payload:**
-  ```json
-  {
-    "customer_name": "Ana Beatriz Souza",
-    "customer_phone": "(11) 98111-2233",
-    "customer_address": "Rua das Flores, 140",
-    "neighborhood": "Centro",
-    "items": [{ "name": "Pizza Calabresa", "price": 49.90, "qty": 1 }],
-    "payment_method": "PIX"
-  }
-  ```
-* **Retorno:**
-  ```json
-  {
-    "id": "ord_1763750000000",
-    "order_number": 1004,
-    "payment_id": "pay_sbx_1763750000000",
-    "payment_status": "WAITING_PAYMENT",
-    "status": "AWAITING_PAYMENT",
-    "pix_payload": "00020126580014br.gov.bcb.pix...",
-    "pix_qrcode_url": "https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=...",
-    "is_live_asaas": false
-  }
-  ```
-
-### 2. Webhook Oficial do Asaas
-* **Rota:** `POST /api/webhooks/asaas`
-* **Descrição:** Cadastre esta URL no painel do Asaas (*Configurações > Integrações > Webhooks*).
-* **Eventos Suportados:** `PAYMENT_RECEIVED`, `PAYMENT_CONFIRMED`, `PAYMENT_OVERDUE`.
-* **Ação:** Altera o pedido para `PAID` e `status = 'NEW'`, dispara SSE e toca a campainha da cozinha.
-
-### 3. Simulador de Webhook (Sandbox)
-* **Rota:** `POST /api/asaas/simulate-webhook`
-* **Payload:** `{ "orderId": "ord_...", "paymentId": "pay_..." }`
-* **Uso:** Disparado pelo botão de teste no app do cliente ou pelo simulador de pedidos autônomo.
-
----
-
-## 🔑 Como Ativar uma Chave Real da Sandbox do Asaas
-
-1. Crie uma conta gratuita em [https://sandbox.asaas.com](https://sandbox.asaas.com).
-2. Vá em **Minha Conta > Integrações > Gerar Chave de API**.
-3. No arquivo `.env` (ou nas variáveis de ambiente do servidor), adicione:
-   ```env
-   ASAAS_API_KEY=$aact_Y2...sua_chave_sandbox_aqui
-   ASAAS_ENV=sandbox
-   ```
-4. Pronto! O servidor passará a chamar a API oficial do Asaas automaticamente, gerando QR Codes bancários reais.
+### 5. Simuladores de Teste (Bloqueados em Produção Live)
+- `POST /api/asaas/simulate-webhook` — Simula aprovação de PIX de um pedido em sandbox/dev.
+- `POST /api/:slug/simulate-subscription-payment` — Simula pagamento instantâneo da assinatura SaaS em sandbox/dev (requer `ADMIN`).
