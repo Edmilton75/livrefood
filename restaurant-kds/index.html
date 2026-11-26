@@ -106,6 +106,55 @@
       return params.get('tenant') || 'bella-italia';
     }
 
+    function useHorizontalScroll() {
+      const elRef = useRef(null);
+      const wheelCleanupRef = useRef(null);
+      const dragRef = useRef({ down: false, startX: 0, scrollLeft: 0, dragged: false });
+      const ref = React.useCallback((node) => {
+        if (wheelCleanupRef.current) {
+          wheelCleanupRef.current();
+          wheelCleanupRef.current = null;
+        }
+        elRef.current = node;
+        if (node) {
+          const onWheel = (e) => {
+            if (node.scrollWidth <= node.clientWidth) return;
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+              e.preventDefault();
+              node.scrollLeft += e.deltaY;
+            }
+          };
+          node.addEventListener('wheel', onWheel, { passive: false });
+          wheelCleanupRef.current = () => node.removeEventListener('wheel', onWheel);
+        }
+      }, []);
+      const handlers = {
+        onMouseDown: (e) => {
+          const el = elRef.current;
+          if (!el) return;
+          dragRef.current = { down: true, startX: e.clientX, scrollLeft: el.scrollLeft, dragged: false };
+        },
+        onMouseMove: (e) => {
+          const st = dragRef.current;
+          const el = elRef.current;
+          if (!st.down || !el) return;
+          const dx = e.clientX - st.startX;
+          if (Math.abs(dx) > 4) st.dragged = true;
+          if (st.dragged) el.scrollLeft = st.scrollLeft - dx;
+        },
+        onMouseUp: () => { dragRef.current.down = false; },
+        onMouseLeave: () => { dragRef.current.down = false; },
+        onClickCapture: (e) => {
+          if (dragRef.current.dragged) {
+            e.preventDefault();
+            e.stopPropagation();
+            dragRef.current.dragged = false;
+          }
+        }
+      };
+      return { ref, handlers };
+    }
+
     (function installKdsAuthFetch() {
       if (window.__kdsFetchInstalled) return;
       window.__kdsFetchInstalled = true;
@@ -499,6 +548,17 @@
         setToast({ message, type });
         setTimeout(() => setToast(null), 3500);
       };
+
+      useEffect(() => {
+        const onKey = (e) => {
+          if (e.key !== 'Escape') return;
+          if (previewOrder) setPreviewOrder(null);
+          else if (isDriverModalOpen) setIsDriverModalOpen(false);
+          else if (isManagementOpen) setIsManagementOpen(false);
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [previewOrder, isDriverModalOpen, isManagementOpen]);
 
       // Carregar dados iniciais de forma robusta e defensiva
       const loadInitialData = async () => {
@@ -1523,21 +1583,23 @@
           </main>
 
           {/* MODAL: FRENTE DE CAIXA PDV (BALCÃO, TELEFONE E MESAS) */}
-          <POSModal
-            isOpen={isPOSModalOpen}
-            onClose={() => setIsPOSModalOpen(false)}
-            store={store}
-            tenantSlug={tenantSlug}
-            products={products}
-            zones={zones}
-            showToast={showToast}
-            onOrderCreated={(newOrder) => {
-              loadInitialData();
-            }}
-            onPrintOrder={(order) => {
-              setPrintOrder(order);
-            }}
-          />
+          {isPOSModalOpen && (
+            <POSModal
+              isOpen={isPOSModalOpen}
+              onClose={() => setIsPOSModalOpen(false)}
+              store={store}
+              tenantSlug={tenantSlug}
+              products={products}
+              zones={zones}
+              showToast={showToast}
+              onOrderCreated={(newOrder) => {
+                loadInitialData();
+              }}
+              onPrintOrder={(order) => {
+                setPrintOrder(order);
+              }}
+            />
+          )}
 
           {/* MODAL: TROCAR OPERADOR VIA PIN */}
           <SwitchUserModal
@@ -1598,6 +1660,7 @@
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
+                onClick={(e) => { if (e.target === e.currentTarget) setIsDriverModalOpen(false); }}
                 className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4"
               >
                 <motion.div
@@ -1844,7 +1907,7 @@
           {/* MODAL DE PRÉ-VISUALIZAÇÃO DA COMANDA TÉRMICA */}
           <AnimatePresence>
             {previewOrder && (
-              <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+              <div onClick={(e) => { if (e.target === e.currentTarget) setPreviewOrder(null); }} className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
                 <motion.div
                   initial={{ scale: 0.95, opacity: 0 }}
                   animate={{ scale: 1, opacity: 1 }}
@@ -2059,6 +2122,7 @@
       const orderList = Array.isArray(orders) ? orders : [];
       const driverList = Array.isArray(drivers) ? drivers : [];
       const [mobileCol, setMobileCol] = useState('ALL');
+      const catScroll = useHorizontalScroll();
 
       const columns = [
         { id: 'NEW', shortTitle: 'Novos', title: '1. Novos Pedidos', color: 'border-amber-500/40 text-amber-400 bg-amber-500/10', count: orderList.filter(o => o.status === 'NEW').length },
@@ -2076,7 +2140,7 @@
           className="flex flex-col h-full"
         >
           {/* BARRA DE FILTROS POR COLUNA NO MOBILE (< 768px) */}
-          <div className="md:hidden flex items-center gap-1.5 overflow-x-auto pb-2 mb-2 no-scrollbar">
+          <div ref={catScroll.ref} {...catScroll.handlers} className="md:hidden flex items-center gap-1.5 overflow-x-auto pb-2 mb-2 no-scrollbar cursor-grab active:cursor-grabbing">
             <button
               onClick={() => setMobileCol('ALL')}
               className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition ${
@@ -3249,11 +3313,24 @@
     // COMPONENTE: KdsLoginScreen (Tela de Bloqueio & Senha do KDS)
     // ==========================================
     function KdsLoginScreen({ store, slug, onSuccess }) {
+      const [mode, setMode] = useState('login'); // 'login' | 'forgot' | 'reset'
       const [password, setPassword] = useState('');
       const [loading, setLoading] = useState(false);
       const [error, setError] = useState(null);
+      const [successMsg, setSuccessMsg] = useState(null);
       const [showPass, setShowPass] = useState(false);
       const [isDevEnv, setIsDevEnv] = useState(false);
+
+      // Estado de recuperação de senha
+      const [resetIdentifier, setResetIdentifier] = useState(slug || '');
+      const [resetMeta, setResetMeta] = useState(null);
+      const [resetCode, setResetCode] = useState('');
+      const [newPassword, setNewPassword] = useState('');
+      const [confirmPassword, setConfirmPassword] = useState('');
+
+      useEffect(() => {
+        if (slug) setResetIdentifier(prev => prev || slug);
+      }, [slug]);
 
       useEffect(() => {
         fetch('/api/public-config')
@@ -3267,6 +3344,7 @@
         if (!password) return;
         setLoading(true);
         setError(null);
+        setSuccessMsg(null);
         try {
           const res = await fetch('/api/auth/login', {
             method: 'POST',
@@ -3290,6 +3368,78 @@
         setLoading(false);
       };
 
+      const handleForgotSubmit = async (e) => {
+        e.preventDefault();
+        const identifier = (resetIdentifier || slug || '').trim();
+        if (!identifier) {
+          setError('Informe o e-mail ou slug da loja.');
+          return;
+        }
+        setLoading(true);
+        setError(null);
+        setSuccessMsg(null);
+        try {
+          const res = await fetch('/api/auth/forgot-password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ emailOrSlug: identifier })
+          });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            setResetMeta(data);
+            setResetCode(data.testCode ? String(data.testCode) : '');
+            setNewPassword('');
+            setConfirmPassword('');
+            setMode('reset');
+          } else {
+            setError(data.error || 'Não foi possível enviar o código de recuperação.');
+          }
+        } catch (err) {
+          setError('Erro de conexão ao solicitar código.');
+        }
+        setLoading(false);
+      };
+
+      const handleResetSubmit = async (e) => {
+        e.preventDefault();
+        if (!resetCode.trim()) {
+          setError('Informe o código de verificação de 6 dígitos.');
+          return;
+        }
+        if (newPassword.length < 8) {
+          setError('A nova senha deve ter no mínimo 8 caracteres.');
+          return;
+        }
+        if (newPassword !== confirmPassword) {
+          setError('As senhas digitadas não coincidem.');
+          return;
+        }
+        setLoading(true);
+        setError(null);
+        try {
+          const res = await fetch('/api/auth/reset-password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              emailOrSlug: resetMeta?.slug || resetIdentifier || slug,
+              code: resetCode.trim(),
+              newPassword
+            })
+          });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            setSuccessMsg('Senha redefinida com sucesso! Entre com sua nova senha.');
+            setPassword('');
+            setMode('login');
+          } else {
+            setError(data.error || 'Código inválido ou expirado.');
+          }
+        } catch (err) {
+          setError('Erro de conexão ao redefinir senha.');
+        }
+        setLoading(false);
+      };
+
       return (
         <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4 relative overflow-hidden text-slate-100">
           <div className="absolute -top-40 -left-40 w-96 h-96 bg-red-600/10 rounded-full blur-3xl pointer-events-none"></div>
@@ -3302,70 +3452,211 @@
           >
             <div className="text-center mb-6">
               <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-red-600 to-orange-500 flex items-center justify-center shadow-lg shadow-red-950/50 mx-auto mb-3">
-                <i className="fa-solid fa-lock text-2xl text-white"></i>
+                <i className={`fa-solid ${mode === 'login' ? 'fa-lock' : 'fa-key'} text-2xl text-white`}></i>
               </div>
               <h2 className="text-xl font-black text-white">{store?.name || 'Painel KDS Cozinha'}</h2>
-              <p className="text-xs text-slate-400 mt-1">Digite sua senha para desbloquear a operação</p>
+              <p className="text-xs text-slate-400 mt-1">
+                {mode === 'login' && 'Digite sua senha para desbloquear a operação'}
+                {mode === 'forgot' && 'Enviaremos um código de 6 dígitos no WhatsApp cadastrado da loja'}
+                {mode === 'reset' && `Digite o código enviado${resetMeta?.maskedPhone ? ` para ${resetMeta.maskedPhone}` : ''}`}
+              </p>
             </div>
 
-            <form onSubmit={handleSubmit} className="space-y-4">
-              <div>
-                <div className="flex justify-between items-center mb-1.5">
-                  <label className="text-xs font-bold text-slate-300">Senha do Restaurante</label>
-                  {isDevEnv && <span className="text-[10px] text-slate-500">Padrão demo: 123456</span>}
+            {mode === 'login' && (
+              <form onSubmit={handleSubmit} className="space-y-4">
+                <div>
+                  <div className="flex justify-between items-center mb-1.5">
+                    <label className="text-xs font-bold text-slate-300">Senha do Restaurante</label>
+                    {isDevEnv && <span className="text-[10px] text-slate-500">Padrão demo: 123456</span>}
+                  </div>
+                  <div className="relative">
+                    <i className="fa-solid fa-key absolute left-3.5 top-3.5 text-slate-500 text-xs"></i>
+                    <input
+                      type={showPass ? 'text' : 'password'}
+                      required
+                      value={password}
+                      onChange={e => setPassword(e.target.value)}
+                      placeholder="Sua senha de acesso"
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-10 py-3 text-xs text-white placeholder-slate-500 outline-none focus:border-red-500 transition"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPass(!showPass)}
+                      className="absolute right-3.5 top-3.5 text-slate-500 hover:text-slate-300 text-xs"
+                    >
+                      <i className={`fa-regular ${showPass ? 'fa-eye-slash' : 'fa-eye'}`}></i>
+                    </button>
+                  </div>
+                  <div className="flex justify-end mt-1.5">
+                    <button
+                      type="button"
+                      onClick={() => { setError(null); setSuccessMsg(null); setResetIdentifier(slug || ''); setMode('forgot'); }}
+                      className="text-[11px] font-semibold text-orange-400 hover:text-orange-300 transition"
+                    >
+                      Esqueci minha senha
+                    </button>
+                  </div>
                 </div>
-                <div className="relative">
-                  <i className="fa-solid fa-key absolute left-3.5 top-3.5 text-slate-500 text-xs"></i>
-                  <input
-                    type={showPass ? 'text' : 'password'}
-                    required
-                    value={password}
-                    onChange={e => setPassword(e.target.value)}
-                    placeholder="Sua senha de acesso"
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-10 py-3 text-xs text-white placeholder-slate-500 outline-none focus:border-red-500 transition"
-                  />
+
+                {successMsg && (
+                  <div className="p-3 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 text-xs flex items-center gap-2">
+                    <i className="fa-solid fa-circle-check text-emerald-400"></i>
+                    <span>{successMsg}</span>
+                  </div>
+                )}
+
+                {error && (
+                  <div className="p-3 rounded-xl bg-red-950/60 border border-red-500/40 text-red-300 text-xs flex items-center gap-2">
+                    <i className="fa-solid fa-circle-exclamation text-red-400"></i>
+                    <span>{error}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full py-3.5 bg-gradient-to-r from-red-600 to-orange-500 hover:from-red-500 hover:to-orange-400 text-white font-black text-xs rounded-xl shadow-lg shadow-red-950/50 transition flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  {loading ? (
+                    <span>Verificando...</span>
+                  ) : (
+                    <>
+                      <i className="fa-solid fa-right-to-bracket"></i>
+                      <span>Entrar no Painel</span>
+                    </>
+                  )}
+                </button>
+
+                {isDevEnv && (
                   <button
                     type="button"
-                    onClick={() => setShowPass(!showPass)}
-                    className="absolute right-3.5 top-3.5 text-slate-500 hover:text-slate-300 text-xs"
+                    onClick={() => setPassword('123456')}
+                    className="w-full py-2 bg-slate-800/80 hover:bg-slate-800 text-slate-400 hover:text-slate-200 text-[11px] font-bold rounded-xl border border-slate-700/60 transition"
                   >
-                    <i className={`fa-regular ${showPass ? 'fa-eye-slash' : 'fa-eye'}`}></i>
+                    ⚡ Preencher Senha Padrão (123456)
                   </button>
-                </div>
-              </div>
-
-              {error && (
-                <div className="p-3 rounded-xl bg-red-950/60 border border-red-500/40 text-red-300 text-xs flex items-center gap-2">
-                  <i className="fa-solid fa-circle-exclamation text-red-400"></i>
-                  <span>{error}</span>
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full py-3.5 bg-gradient-to-r from-red-600 to-orange-500 hover:from-red-500 hover:to-orange-400 text-white font-black text-xs rounded-xl shadow-lg shadow-red-950/50 transition flex items-center justify-center gap-2 disabled:opacity-50"
-              >
-                {loading ? (
-                  <span>Verificando...</span>
-                ) : (
-                  <>
-                    <i className="fa-solid fa-right-to-bracket"></i>
-                    <span>Entrar no Painel</span>
-                  </>
                 )}
-              </button>
+              </form>
+            )}
 
-              {isDevEnv && (
+            {mode === 'forgot' && (
+              <form onSubmit={handleForgotSubmit} className="space-y-4">
+                <div>
+                  <label className="text-xs font-bold text-slate-300 block mb-1.5">E-mail ou Slug da Loja</label>
+                  <input
+                    type="text"
+                    required
+                    value={resetIdentifier}
+                    onChange={e => setResetIdentifier(e.target.value)}
+                    placeholder="Ex: bella-italia ou loja@email.com"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-3 text-xs text-white placeholder-slate-500 outline-none focus:border-orange-500 transition"
+                  />
+                </div>
+
+                {error && (
+                  <div className="p-3 rounded-xl bg-red-950/60 border border-red-500/40 text-red-300 text-xs flex items-center gap-2">
+                    <i className="fa-solid fa-circle-exclamation text-red-400"></i>
+                    <span>{error}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full py-3.5 bg-gradient-to-r from-orange-500 to-red-600 hover:from-orange-400 hover:to-red-500 text-white font-black text-xs rounded-xl shadow-lg transition flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <i className="fa-brands fa-whatsapp"></i>
+                  <span>{loading ? 'Enviando...' : 'Enviar Código no WhatsApp'}</span>
+                </button>
+
                 <button
                   type="button"
-                  onClick={() => setPassword('123456')}
-                  className="w-full py-2 bg-slate-800/80 hover:bg-slate-800 text-slate-400 hover:text-slate-200 text-[11px] font-bold rounded-xl border border-slate-700/60 transition"
+                  onClick={() => { setError(null); setMode('login'); }}
+                  className="w-full py-2 text-xs font-bold text-slate-400 hover:text-white transition"
                 >
-                  ⚡ Preencher Senha Padrão (123456)
+                  ← Voltar para o login
                 </button>
-              )}
-            </form>
+              </form>
+            )}
+
+            {mode === 'reset' && (
+              <form onSubmit={handleResetSubmit} className="space-y-3.5">
+                {resetMeta?.testCode && (
+                  <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[11px] flex items-center justify-between gap-2">
+                    <span>Código de teste (DEV): <strong className="font-mono text-white">{resetMeta.testCode}</strong></span>
+                    <button
+                      type="button"
+                      onClick={() => setResetCode(String(resetMeta.testCode))}
+                      className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 font-bold"
+                    >
+                      Usar
+                    </button>
+                  </div>
+                )}
+
+                <div>
+                  <label className="text-xs font-bold text-slate-300 block mb-1">Código de 6 dígitos</label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={6}
+                    value={resetCode}
+                    onChange={e => setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="000000"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm font-mono tracking-widest text-center text-white outline-none focus:border-orange-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-slate-300 block mb-1">Nova Senha (mín. 8 caracteres)</label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={newPassword}
+                    onChange={e => setNewPassword(e.target.value)}
+                    placeholder="Mínimo 8 caracteres"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none focus:border-orange-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-slate-300 block mb-1">Confirmar Nova Senha</label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={confirmPassword}
+                    onChange={e => setConfirmPassword(e.target.value)}
+                    placeholder="Repita a nova senha"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none focus:border-orange-500"
+                  />
+                </div>
+
+                {error && (
+                  <div className="p-3 rounded-xl bg-red-950/60 border border-red-500/40 text-red-300 text-xs flex items-center gap-2">
+                    <i className="fa-solid fa-circle-exclamation text-red-400"></i>
+                    <span>{error}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full py-3 bg-gradient-to-r from-emerald-600 to-green-500 hover:from-emerald-500 hover:to-green-400 text-white font-black text-xs rounded-xl shadow-lg transition disabled:opacity-50"
+                >
+                  {loading ? 'Salvando...' : 'Redefinir Senha'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => { setError(null); setMode('login'); }}
+                  className="w-full py-2 text-xs font-bold text-slate-400 hover:text-white transition"
+                >
+                  ← Voltar para o login
+                </button>
+              </form>
+            )}
           </motion.div>
         </div>
       );
@@ -3381,6 +3672,13 @@
       const [editingProduct, setEditingProduct] = useState(null);
       const [saving, setSaving] = useState(false);
       const [uploadingProductImg, setUploadingProductImg] = useState(false);
+
+      useEffect(() => {
+        if (!isModalOpen) return;
+        const onKey = (e) => { if (e.key === 'Escape') setIsModalOpen(false); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [isModalOpen]);
 
       const handleProductPhotoUpload = async (file) => {
         if (!file) return;
@@ -3672,7 +3970,7 @@
 
           {/* MODAL: CRIAR OU EDITAR PRODUTO */}
           {isModalOpen && (
-            <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
+            <div onClick={(e) => { if (e.target === e.currentTarget) setIsModalOpen(false); }} className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
               <motion.div
                 initial={{ scale: 0.95, opacity: 0 }}
                 animate={{ scale: 1, opacity: 1 }}
@@ -4034,6 +4332,12 @@
         cpfCnpj: ''
       });
 
+      useEffect(() => {
+        const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [onClose]);
+
       const activePlan = KDS_PLAN_CATALOG[selectedTier] || KDS_PLAN_CATALOG.PRO;
       const planPrice = cycle === 'YEARLY' ? activePlan.yearly : activePlan.monthly;
       const monthlyEquiv = cycle === 'YEARLY' ? (activePlan.yearly / 12) : activePlan.monthly;
@@ -4104,7 +4408,7 @@
       };
 
       return (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-center justify-center p-4 overflow-y-auto">
+        <div onClick={(e) => { if (e.target === e.currentTarget) onClose(); }} className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-center justify-center p-4 overflow-y-auto">
           <motion.div
             initial={{ scale: 0.95, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
@@ -5063,6 +5367,18 @@
       const [activeItemForOptions, setActiveItemForOptions] = useState(null);
       const [selectedAddons, setSelectedAddons] = useState([]);
       const [itemNotes, setItemNotes] = useState('');
+      const posCatScroll = useHorizontalScroll();
+
+      useEffect(() => {
+        if (!isOpen) return;
+        const onKey = (e) => {
+          if (e.key !== 'Escape') return;
+          if (activeItemForOptions) setActiveItemForOptions(null);
+          else onClose();
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [isOpen, activeItemForOptions, onClose]);
 
       // Categorias únicas dos produtos
       const categories = useMemo(() => {
@@ -5261,7 +5577,7 @@
       };
 
       return (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-200">
+        <div onClick={(e) => { if (e.target === e.currentTarget && !activeItemForOptions) onClose(); }} className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 animate-in fade-in duration-200">
           <div className="bg-slate-900 border border-slate-700/80 rounded-3xl shadow-2xl shadow-black/90 w-full max-w-7xl h-[92vh] flex flex-col overflow-hidden text-slate-100">
             
             {/* CABEÇALHO DO PDV */}
@@ -5461,7 +5777,7 @@
                     />
                   </div>
 
-                  <div className="flex items-center gap-1.5 overflow-x-auto max-w-md py-0.5">
+                  <div ref={posCatScroll.ref} {...posCatScroll.handlers} className="flex items-center gap-1.5 overflow-x-auto max-w-md py-0.5 no-scrollbar cursor-grab active:cursor-grabbing">
                     {categories.map(cat => (
                       <button
                         key={cat}
@@ -5771,7 +6087,7 @@
 
           {/* MINI MODAL: ESCOLHA DE ADICIONAIS & OBSERVAÇÃO DO ITEM */}
           {activeItemForOptions && (
-            <div className="fixed inset-0 z-60 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150">
+            <div onClick={(e) => { if (e.target === e.currentTarget) setActiveItemForOptions(null); }} className="fixed inset-0 z-60 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150">
               <div className="bg-slate-900 border border-slate-700 rounded-3xl p-5 max-w-md w-full shadow-2xl space-y-4">
                 <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                   <div>
@@ -6482,7 +6798,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
       if (!isOpen) return null;
 
       return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
+        <div onClick={(e) => { if (e.target === e.currentTarget) onClose(); }} className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 w-full max-w-md shadow-2xl shadow-black/80 flex flex-col items-center relative overflow-hidden">
             
             {/* Botão Fechar */}
@@ -6623,6 +6939,16 @@ PATCH /api/v1/store/menu/p1/toggle-pause
       useEffect(() => {
         loadTeam();
       }, [tenantSlug]);
+
+      useEffect(() => {
+        const onKey = (e) => {
+          if (e.key !== 'Escape') return;
+          if (isEditPinModalOpen) setIsEditPinModalOpen(false);
+          else if (isAddModalOpen) setIsAddModalOpen(false);
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [isEditPinModalOpen, isAddModalOpen]);
 
       const handleTogglePinVisibility = (userId) => {
         setShowPins(prev => ({ ...prev, [userId]: !prev[userId] }));
@@ -6988,7 +7314,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
 
           {/* MODAL: NOVO OPERADOR */}
           {isAddModalOpen && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
+            <div onClick={(e) => { if (e.target === e.currentTarget) setIsAddModalOpen(false); }} className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
               <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-7 w-full max-w-md shadow-2xl relative">
                 <div className="flex items-center justify-between pb-4 border-b border-slate-800 mb-5">
                   <div className="flex items-center gap-3">
@@ -7080,7 +7406,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
 
           {/* MODAL: EDITAR PIN */}
           {isEditPinModalOpen && activeEditingUser && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
+            <div onClick={(e) => { if (e.target === e.currentTarget) setIsEditPinModalOpen(false); }} className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
               <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 w-full max-w-sm shadow-2xl relative">
                 <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-4">
                   <div>
@@ -7202,11 +7528,25 @@ PATCH /api/v1/store/menu/p1/toggle-pause
         }
       };
 
+      const tablesCatScroll = useHorizontalScroll();
+
       useEffect(() => {
         loadTables();
         const interval = setInterval(loadTables, 10000);
         return () => clearInterval(interval);
       }, [tenantSlug]);
+
+      useEffect(() => {
+        const onKey = (e) => {
+          if (e.key !== 'Escape') return;
+          if (isOrderModalOpen) setIsOrderModalOpen(false);
+          else if (isDetailsModalOpen) setIsDetailsModalOpen(false);
+          else if (isOpenModalOpen) setIsOpenModalOpen(false);
+          else if (isAddTableModalOpen) setIsAddTableModalOpen(false);
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [isOrderModalOpen, isDetailsModalOpen, isOpenModalOpen, isAddTableModalOpen]);
 
       // --- AÇÕES ---
       const handleOpenTable = async (e) => {
@@ -7764,7 +8104,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
           {/* MODAL 1: ABRIR MESA */}
           {/* ========================================================================= */}
           {isOpenModalOpen && activeTable && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
+            <div onClick={(e) => { if (e.target === e.currentTarget) setIsOpenModalOpen(false); }} className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
               <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-7 w-full max-w-md shadow-2xl relative">
                 <div className="flex items-center justify-between pb-4 border-b border-slate-800 mb-5">
                   <div className="flex items-center gap-3">
@@ -7865,7 +8205,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
           {/* MODAL 2: LANÇAR ITENS DO CARDÁPIO NA MESA (RODADA COZINHA) */}
           {/* ========================================================================= */}
           {isOrderModalOpen && activeTable && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
+            <div onClick={(e) => { if (e.target === e.currentTarget) setIsOrderModalOpen(false); }} className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
               <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-4xl h-[88vh] flex flex-col shadow-2xl overflow-hidden">
                 
                 {/* Cabeçalho */}
@@ -7908,7 +8248,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                           className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3.5 py-2 text-xs text-white focus:outline-none focus:border-purple-500"
                         />
                       </div>
-                      <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs">
+                      <div ref={tablesCatScroll.ref} {...tablesCatScroll.handlers} className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs no-scrollbar cursor-grab active:cursor-grabbing">
                         {categories.map(c => (
                           <button
                             key={c}
@@ -8037,7 +8377,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
           {/* MODAL 3: EXTRATO COMPLETO DA MESA & FECHAMENTO DE CONTA */}
           {/* ========================================================================= */}
           {isDetailsModalOpen && activeTable && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
+            <div onClick={(e) => { if (e.target === e.currentTarget) setIsDetailsModalOpen(false); }} className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
               <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-2xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
                 
                 <div className="p-5 border-b border-slate-800 flex items-center justify-between bg-slate-900">
@@ -8237,7 +8577,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
           {/* MODAL 4: CADASTRAR NOVA MESA / COMANDA */}
           {/* ========================================================================= */}
           {isAddTableModalOpen && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
+            <div onClick={(e) => { if (e.target === e.currentTarget) setIsAddTableModalOpen(false); }} className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
               <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-7 w-full max-w-md shadow-2xl relative">
                 <div className="flex items-center justify-between pb-4 border-b border-slate-800 mb-5">
                   <div className="flex items-center gap-3">
@@ -8391,6 +8731,17 @@ PATCH /api/v1/store/menu/p1/toggle-pause
         const interval = setInterval(loadShiftData, 10000);
         return () => clearInterval(interval);
       }, [tenantSlug]);
+
+      useEffect(() => {
+        const onKey = (e) => {
+          if (e.key !== 'Escape') return;
+          if (isCloseModalOpen) setIsCloseModalOpen(false);
+          else if (isMovementModalOpen) setIsMovementModalOpen(false);
+          else if (isOpenModalOpen) setIsOpenModalOpen(false);
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [isCloseModalOpen, isMovementModalOpen, isOpenModalOpen]);
 
       // --- AÇÕES ---
       const handleOpenShift = async (e) => {
@@ -8912,7 +9263,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
           {/* MODAL 1: ABRIR CAIXA DO DIA */}
           {/* ========================================================================= */}
           {isOpenModalOpen && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
+            <div onClick={(e) => { if (e.target === e.currentTarget) setIsOpenModalOpen(false); }} className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
               <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-7 w-full max-w-md shadow-2xl relative">
                 <div className="flex items-center justify-between pb-4 border-b border-slate-800 mb-5">
                   <div className="flex items-center gap-3">
@@ -9012,7 +9363,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
           {/* MODAL 2: SANGRIA & SUPRIMENTO DE CAIXA */}
           {/* ========================================================================= */}
           {isMovementModalOpen && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
+            <div onClick={(e) => { if (e.target === e.currentTarget) setIsMovementModalOpen(false); }} className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
               <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-7 w-full max-w-md shadow-2xl relative">
                 <div className="flex items-center justify-between pb-4 border-b border-slate-800 mb-5">
                   <div className="flex items-center gap-3">
@@ -9154,7 +9505,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
           {/* MODAL 3: FECHAMENTO DE TURNO / CAIXA (REDUÇÃO Z & CONFERÊNCIA CEGA) */}
           {/* ========================================================================= */}
           {isCloseModalOpen && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
+            <div onClick={(e) => { if (e.target === e.currentTarget) setIsCloseModalOpen(false); }} className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/80 backdrop-blur-md animate-fadeIn">
               <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
                 
                 {/* Cabeçalho */}
@@ -9441,6 +9792,12 @@ PATCH /api/v1/store/menu/p1/toggle-pause
         ? allItems.filter(it => cashierAllowed.includes(it.id))
         : [];
 
+      useEffect(() => {
+        const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [onClose]);
+
       return (
         <div className="fixed inset-0 z-50 flex flex-col justify-end">
           {/* Backdrop */}
@@ -9593,6 +9950,12 @@ PATCH /api/v1/store/menu/p1/toggle-pause
     function UpgradePlanModal({ currentTier = 'PRO', currentUser = null, slug, gatedFeature, onClose, onPlanChanged, showToast }) {
       const [loadingTier, setLoadingTier] = useState(null);
       const isAdmin = !currentUser?.role || String(currentUser.role).toUpperCase() === 'ADMIN';
+
+      useEffect(() => {
+        const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [onClose]);
 
       const plans = [
         {

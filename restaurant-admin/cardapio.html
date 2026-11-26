@@ -35,7 +35,7 @@
 
   <!-- APLICAÇÃO REACT COMPLETA COM FRAMER MOTION E SLIDE-OVER DRAWER -->
   <script type="text/babel">
-    const { useState, useEffect, useMemo } = React;
+    const { useState, useEffect, useMemo, useRef, useCallback } = React;
     const { motion, AnimatePresence } = window.Motion || window.framerMotion || {
       motion: { div: 'div', button: 'button' },
       AnimatePresence: ({ children }) => children
@@ -107,6 +107,9 @@
       const [products, setProducts] = useState([]);
       const [selectedCategory, setSelectedCategory] = useState('todas');
       const [searchQuery, setSearchQuery] = useState('');
+      const catScrollRef = useRef(null);
+      const catDragRef = useRef({ isDown: false, startX: 0, scrollLeft: 0, didDrag: false });
+      const [catScrollState, setCatScrollState] = useState({ left: false, right: false });
       
       // Drawer / Modal State
       const [isDrawerOpen, setIsDrawerOpen] = useState(false);
@@ -119,6 +122,29 @@
         description: '',
         image_url: ''
       });
+
+      const updateCatScrollArrows = useCallback(() => {
+        const el = catScrollRef.current;
+        if (!el) return;
+        const left = el.scrollLeft > 4;
+        const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+        setCatScrollState(prev => (prev.left === left && prev.right === right) ? prev : { left, right });
+      }, []);
+
+      useEffect(() => {
+        updateCatScrollArrows();
+        window.addEventListener('resize', updateCatScrollArrows);
+        return () => window.removeEventListener('resize', updateCatScrollArrows);
+      }, [products, updateCatScrollArrows]);
+
+      useEffect(() => {
+        if (!isDrawerOpen) return;
+        const onKeyDown = (e) => {
+          if (e.key === 'Escape') setIsDrawerOpen(false);
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, [isDrawerOpen]);
 
       // Toast Notification
       const [toast, setToast] = useState(null);
@@ -357,27 +383,84 @@
           {/* BARRA DE FILTROS, BUSCA E STATUS */}
           <div className="bg-slate-900/60 border-b border-slate-800 px-6 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
             
-            {/* Categorias (Pills com Layout Animation) */}
-            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
-              <span className="text-xs font-bold text-slate-500 flex-shrink-0">Categorias:</span>
-              {categories.map(cat => (
+            {/* Categorias (Pills com Layout Animation + arraste/setas) */}
+            <div className="relative flex items-center min-w-0 flex-1">
+              {catScrollState.left && (
                 <button
-                  key={cat}
-                  onClick={() => setSelectedCategory(cat)}
-                  className={`relative px-3 py-1.5 rounded-full text-xs font-bold capitalize transition flex-shrink-0 ${
-                    selectedCategory === cat ? 'text-white' : 'text-slate-400 hover:text-slate-200'
-                  }`}
+                  type="button"
+                  aria-label="Rolar categorias para a esquerda"
+                  onClick={() => catScrollRef.current?.scrollBy({ left: -180, behavior: 'smooth' })}
+                  className="mr-1.5 w-7 h-7 rounded-full bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 flex items-center justify-center shrink-0 transition"
                 >
-                  {selectedCategory === cat && (
-                    <motion.div
-                      layoutId="catPill"
-                      className="absolute inset-0 bg-red-600 rounded-full"
-                      transition={{ type: "spring", bounce: 0.2, duration: 0.4 }}
-                    />
-                  )}
-                  <span className="relative z-10">{cat}</span>
+                  <i className="fa-solid fa-chevron-left text-[10px]"></i>
                 </button>
-              ))}
+              )}
+              <div
+                ref={catScrollRef}
+                onScroll={updateCatScrollArrows}
+                onWheel={(e) => {
+                  const el = catScrollRef.current;
+                  if (el && el.scrollWidth > el.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                    el.scrollLeft += e.deltaY;
+                  }
+                }}
+                onMouseDown={(e) => {
+                  const el = catScrollRef.current;
+                  if (!el) return;
+                  catDragRef.current = { isDown: true, startX: e.pageX - el.offsetLeft, scrollLeft: el.scrollLeft, didDrag: false };
+                }}
+                onMouseMove={(e) => {
+                  const drag = catDragRef.current;
+                  const el = catScrollRef.current;
+                  if (!drag.isDown || !el) return;
+                  const walk = (e.pageX - el.offsetLeft) - drag.startX;
+                  if (Math.abs(walk) > 5) drag.didDrag = true;
+                  if (drag.didDrag) {
+                    e.preventDefault();
+                    el.scrollLeft = drag.scrollLeft - walk * 1.2;
+                  }
+                }}
+                onMouseUp={() => { catDragRef.current.isDown = false; }}
+                onMouseLeave={() => { catDragRef.current.isDown = false; }}
+                onClickCapture={(e) => {
+                  if (catDragRef.current.didDrag) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    catDragRef.current.didDrag = false;
+                  }
+                }}
+                className="flex items-center gap-2 overflow-x-auto no-scrollbar cursor-grab active:cursor-grabbing select-none"
+              >
+                <span className="text-xs font-bold text-slate-500 flex-shrink-0">Categorias:</span>
+                {categories.map(cat => (
+                  <button
+                    key={cat}
+                    onClick={() => setSelectedCategory(cat)}
+                    className={`relative px-3 py-1.5 rounded-full text-xs font-bold capitalize transition flex-shrink-0 ${
+                      selectedCategory === cat ? 'text-white' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {selectedCategory === cat && (
+                      <motion.div
+                        layoutId="catPill"
+                        className="absolute inset-0 bg-red-600 rounded-full"
+                        transition={{ type: "spring", bounce: 0.2, duration: 0.4 }}
+                      />
+                    )}
+                    <span className="relative z-10">{cat}</span>
+                  </button>
+                ))}
+              </div>
+              {catScrollState.right && (
+                <button
+                  type="button"
+                  aria-label="Rolar categorias para a direita"
+                  onClick={() => catScrollRef.current?.scrollBy({ left: 180, behavior: 'smooth' })}
+                  className="ml-1.5 w-7 h-7 rounded-full bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 flex items-center justify-center shrink-0 transition"
+                >
+                  <i className="fa-solid fa-chevron-right text-[10px]"></i>
+                </button>
+              )}
             </div>
 
             {/* Campo de Busca & Resumo */}

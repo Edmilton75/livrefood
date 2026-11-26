@@ -43,7 +43,7 @@
 
   <!-- APLICAÇÃO REACT COMPLETA COM FRAMER MOTION E INTEGRAÇÃO ASAAS PIX -->
   <script type="text/babel">
-    const { useState, useEffect, useMemo } = React;
+    const { useState, useEffect, useMemo, useRef, useCallback } = React;
     const { motion, AnimatePresence } = window.Motion || window.framerMotion || {
       motion: { div: 'div', button: 'button' },
       AnimatePresence: ({ children }) => children
@@ -97,11 +97,15 @@
     function App() {
       const tenantSlug = getTenantSlug();
       const [store, setStore] = useState(null);
+      const [storeUnavailable, setStoreUnavailable] = useState(null);
       const [products, setProducts] = useState([]);
       const [isLoadingProducts, setIsLoadingProducts] = useState(true);
       const [categories, setCategories] = useState(['todas']);
       const [selectedCategory, setSelectedCategory] = useState('todas');
       const [searchQuery, setSearchQuery] = useState('');
+      const catScrollRef = useRef(null);
+      const catDragRef = useRef({ isDown: false, startX: 0, scrollLeft: 0, didDrag: false });
+      const [catScrollState, setCatScrollState] = useState({ left: false, right: false });
       
       const [cart, setCart] = useState([]);
       const [activeProductModal, setActiveProductModal] = useState(null);
@@ -134,16 +138,55 @@
       const [storeStatus, setStoreStatus] = useState({ is_open: true });
       const [publicConfig, setPublicConfig] = useState({ is_production: true, is_sandbox: false, allow_test_otp: false });
 
+      const getPreviewAuthHeaders = () => {
+        try {
+          const sa = JSON.parse(localStorage.getItem('superadmin_auth') || 'null');
+          if (sa && sa.token) return { Authorization: `Bearer ${sa.token}` };
+          const kds = JSON.parse(localStorage.getItem(`kds_auth_${tenantSlug}`) || 'null');
+          if (kds && kds.token) return { Authorization: `Bearer ${kds.token}` };
+        } catch (e) {}
+        return {};
+      };
+
+      const updateCatScrollArrows = useCallback(() => {
+        const el = catScrollRef.current;
+        if (!el) return;
+        const left = el.scrollLeft > 4;
+        const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+        setCatScrollState(prev => (prev.left === left && prev.right === right) ? prev : { left, right });
+      }, []);
+
+      useEffect(() => {
+        updateCatScrollArrows();
+        window.addEventListener('resize', updateCatScrollArrows);
+        return () => window.removeEventListener('resize', updateCatScrollArrows);
+      }, [categories, updateCatScrollArrows]);
+
+      // Fechar modais/gavetas com tecla ESC
+      useEffect(() => {
+        const onKeyDown = (e) => {
+          if (e.key !== 'Escape') return;
+          if (isAuthModalOpen) { setIsAuthModalOpen(false); return; }
+          if (isPixModalOpen) { setIsPixModalOpen(false); return; }
+          if (isCartOpen) { setIsCartOpen(false); return; }
+          if (activeProductModal) { setActiveProductModal(null); return; }
+          if (isHistoryOpen) { setIsHistoryOpen(false); return; }
+          if (isSuccessOpen) { setIsSuccessOpen(false); return; }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, [isAuthModalOpen, isPixModalOpen, isCartOpen, activeProductModal, isHistoryOpen, isSuccessOpen]);
+
       const loadStoreStatus = () => {
         fetch(`/api/${tenantSlug}/store-status`)
-          .then(res => res.json())
-          .then(data => { if (data) setStoreStatus(data); })
+          .then(res => res.ok ? res.json() : null)
+          .then(data => { if (data && !data.error) setStoreStatus(data); })
           .catch(() => {});
       };
 
       const loadDeliveryZones = () => {
         fetch(`/api/${tenantSlug}/delivery-zones`)
-          .then(res => res.json())
+          .then(res => res.ok ? res.json() : [])
           .then(data => {
             if (Array.isArray(data)) {
               setDeliveryZones(data);
@@ -164,8 +207,17 @@
           .catch(() => {});
 
         fetch(`/api/${tenantSlug}/info`)
-          .then(res => res.json())
-          .then(data => setStore(data))
+          .then(async res => {
+            const data = await res.json().catch(() => null);
+            if (!res.ok) {
+              if (res.status === 404) {
+                setStoreUnavailable({ reason: 'NOT_FOUND', message: (data && data.error) || 'Loja não encontrada.' });
+              }
+              return null;
+            }
+            return data;
+          })
+          .then(data => { if (data) setStore(data); })
           .catch(() => {});
 
         loadProducts();
@@ -205,6 +257,7 @@
                   .then(data => { if (data) setStore(data); })
                   .catch(() => {});
               }
+              loadProducts();
             }
 
             if (payload.type === 'PAYMENT_CONFIRMED') {
@@ -228,12 +281,27 @@
       }, [tenantSlug]);
 
       const loadProducts = () => {
-        fetch(`/api/${tenantSlug}/products`)
-          .then(res => res.json())
-          .then(data => {
-            setProducts(data);
-            const cats = ['todas', ...new Set(data.map(p => p.category.toLowerCase()))];
-            setCategories(cats);
+        fetch(`/api/${tenantSlug}/products`, { headers: getPreviewAuthHeaders() })
+          .then(async res => {
+            const data = await res.json().catch(() => null);
+            if (!res.ok) {
+              setProducts([]);
+              setCategories(['todas']);
+              if (res.status === 403) {
+                setStoreUnavailable({ reason: 'SUSPENDED', message: (data && data.error) || 'Esta loja está temporariamente indisponível.' });
+              } else if (res.status === 404) {
+                setStoreUnavailable({ reason: 'NOT_FOUND', message: (data && data.error) || 'Loja não encontrada.' });
+              }
+              return;
+            }
+            if (Array.isArray(data)) {
+              setStoreUnavailable(null);
+              setProducts(data);
+              const cats = ['todas', ...new Set(data.map(p => (p.category || 'geral').toLowerCase()))];
+              setCategories(cats);
+            } else {
+              setProducts([]);
+            }
           })
           .catch(() => {})
           .finally(() => setIsLoadingProducts(false));
@@ -294,9 +362,11 @@
 
       // Filtragem
       const filteredProducts = useMemo(() => {
+        if (!Array.isArray(products)) return [];
         return products.filter(p => {
-          const matchesCat = selectedCategory === 'todas' || p.category.toLowerCase() === selectedCategory;
-          const matchesSearch = !searchQuery || p.name.toLowerCase().includes(searchQuery.toLowerCase());
+          const cat = (p.category || 'geral').toLowerCase();
+          const matchesCat = selectedCategory === 'todas' || cat === selectedCategory;
+          const matchesSearch = !searchQuery || (p.name || '').toLowerCase().includes(searchQuery.toLowerCase());
           return matchesCat && matchesSearch;
         });
       }, [products, selectedCategory, searchQuery]);
@@ -373,9 +443,48 @@
         }
       };
 
+      if (storeUnavailable) {
+        return (
+          <div className="max-w-md mx-auto min-h-screen bg-gray-50 flex flex-col items-center justify-center p-6 text-center shadow-xl">
+            <div className="w-20 h-20 rounded-3xl bg-amber-100 text-amber-600 flex items-center justify-center text-4xl mb-4 shadow-inner">
+              {storeUnavailable.reason === 'NOT_FOUND' ? '🔍' : '⏸️'}
+            </div>
+            <h1 className="text-xl font-black text-gray-900 mb-2">
+              {storeUnavailable.reason === 'NOT_FOUND'
+                ? 'Restaurante não encontrado'
+                : (store?.name || 'Loja Temporariamente Indisponível')}
+            </h1>
+            <p className="text-sm text-gray-600 leading-relaxed max-w-xs mb-6">
+              {storeUnavailable.message || 'Este cardápio não está disponível no momento.'}
+            </p>
+            <div className="flex flex-col gap-2 w-full max-w-xs">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="w-full py-3 rounded-2xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-md transition"
+              >
+                Tentar Novamente
+              </button>
+              <a
+                href="/login"
+                className="w-full py-3 rounded-2xl bg-white border border-gray-200 text-gray-700 font-bold text-xs hover:bg-gray-100 transition"
+              >
+                Área do Lojista / Entrar
+              </a>
+            </div>
+          </div>
+        );
+      }
+
       return (
         <div className="max-w-md mx-auto min-h-screen bg-gray-50 flex flex-col relative shadow-xl">
           
+          {store?.subscription_status === 'SUSPENDED' && (
+            <div className="bg-amber-500 text-slate-950 px-4 py-2 text-[11px] font-extrabold text-center flex items-center justify-center gap-2 z-30 shadow-sm">
+              <span>⚠️ Modo Pré-visualização Admin: esta loja está suspensa para o público.</span>
+            </div>
+          )}
+
           {/* Header com Banner e Logo */}
           <div className="relative">
             <div className="h-44 w-full bg-gray-800 overflow-hidden relative">
@@ -510,26 +619,95 @@
             </div>
           </div>
 
-          {/* Categorias em Pílulas Deslizantes */}
-          <div className="px-4 mt-4">
-            <div className="flex gap-2 overflow-x-auto no-scrollbar py-1">
-              {categories.map(cat => {
-                const isSelected = selectedCategory === cat;
-                return (
-                  <motion.button
-                    key={cat}
-                    whileTap={{ scale: 0.95 }}
-                    onClick={() => setSelectedCategory(cat)}
-                    className={`px-4 py-1.5 rounded-full text-xs font-bold whitespace-nowrap capitalize transition ${
-                      isSelected 
-                        ? 'bg-red-600 text-white shadow-md' 
-                        : 'bg-white text-gray-700 border border-gray-200 shadow-sm'
-                    }`}
-                  >
-                    {cat === 'todas' ? '🔥 Todas' : cat}
-                  </motion.button>
-                );
-              })}
+          {/* Categorias em Pílulas Deslizantes (arrastável no mouse + roda + setas) */}
+          <div className="px-4 mt-4 relative">
+            <div className="relative flex items-center">
+              {catScrollState.left && (
+                <button
+                  type="button"
+                  aria-label="Rolar categorias para a esquerda"
+                  onClick={() => {
+                    catScrollRef.current?.scrollBy({ left: -180, behavior: 'smooth' });
+                  }}
+                  className="absolute left-0 z-10 w-7 h-7 rounded-full bg-white/95 border border-gray-200 shadow-md flex items-center justify-center text-gray-700 hover:bg-gray-100 transition"
+                >
+                  <i className="fa-solid fa-chevron-left text-[10px]"></i>
+                </button>
+              )}
+              <div
+                ref={catScrollRef}
+                onScroll={updateCatScrollArrows}
+                onWheel={(e) => {
+                  const el = catScrollRef.current;
+                  if (el && el.scrollWidth > el.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                    el.scrollLeft += e.deltaY;
+                  }
+                }}
+                onMouseDown={(e) => {
+                  const el = catScrollRef.current;
+                  if (!el) return;
+                  catDragRef.current = {
+                    isDown: true,
+                    startX: e.pageX - el.offsetLeft,
+                    scrollLeft: el.scrollLeft,
+                    didDrag: false
+                  };
+                }}
+                onMouseMove={(e) => {
+                  const drag = catDragRef.current;
+                  const el = catScrollRef.current;
+                  if (!drag.isDown || !el) return;
+                  const x = e.pageX - el.offsetLeft;
+                  const walk = x - drag.startX;
+                  if (Math.abs(walk) > 5) drag.didDrag = true;
+                  if (drag.didDrag) {
+                    e.preventDefault();
+                    el.scrollLeft = drag.scrollLeft - walk * 1.2;
+                  }
+                }}
+                onMouseUp={() => { catDragRef.current.isDown = false; }}
+                onMouseLeave={() => { catDragRef.current.isDown = false; }}
+                onClickCapture={(e) => {
+                  if (catDragRef.current.didDrag) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    catDragRef.current.didDrag = false;
+                  }
+                }}
+                className={`flex gap-2 overflow-x-auto no-scrollbar py-1 w-full cursor-grab active:cursor-grabbing select-none ${
+                  catScrollState.left ? 'pl-8' : ''
+                } ${catScrollState.right ? 'pr-8' : ''}`}
+              >
+                {categories.map(cat => {
+                  const isSelected = selectedCategory === cat;
+                  return (
+                    <motion.button
+                      key={cat}
+                      whileTap={{ scale: 0.95 }}
+                      onClick={() => setSelectedCategory(cat)}
+                      className={`px-4 py-1.5 rounded-full text-xs font-bold whitespace-nowrap capitalize transition shrink-0 ${
+                        isSelected 
+                          ? 'bg-red-600 text-white shadow-md' 
+                          : 'bg-white text-gray-700 border border-gray-200 shadow-sm hover:bg-gray-50'
+                      }`}
+                    >
+                      {cat === 'todas' ? '🔥 Todas' : cat}
+                    </motion.button>
+                  );
+                })}
+              </div>
+              {catScrollState.right && (
+                <button
+                  type="button"
+                  aria-label="Rolar categorias para a direita"
+                  onClick={() => {
+                    catScrollRef.current?.scrollBy({ left: 180, behavior: 'smooth' });
+                  }}
+                  className="absolute right-0 z-10 w-7 h-7 rounded-full bg-white/95 border border-gray-200 shadow-md flex items-center justify-center text-gray-700 hover:bg-gray-100 transition"
+                >
+                  <i className="fa-solid fa-chevron-right text-[10px]"></i>
+                </button>
+              )}
             </div>
           </div>
 
@@ -547,6 +725,10 @@
                   <div className="w-24 h-24 rounded-2xl bg-gray-200 flex-shrink-0"></div>
                 </div>
               ))
+            ) : filteredProducts.length === 0 ? (
+              <div className="bg-white rounded-2xl p-8 border border-gray-100 text-center text-gray-500 text-xs">
+                Nenhum item encontrado nesta categoria.
+              </div>
             ) : filteredProducts.map(product => (
               <motion.div
                 key={product.id}
@@ -937,7 +1119,10 @@
       };
 
       return (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm">
+        <div
+          onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm"
+        >
           <motion.div 
             initial={{ y: '100%' }}
             animate={{ y: 0 }}
@@ -945,7 +1130,18 @@
             transition={{ type: 'spring', damping: 28, stiffness: 300 }}
             className="bg-white w-full max-w-md rounded-t-3xl max-h-[90vh] overflow-y-auto p-5 shadow-2xl relative"
           >
-            <div className="w-12 h-1.5 bg-gray-300 rounded-full mx-auto mb-4"></div>
+            <div className="flex items-center justify-between mb-3">
+              <div className="w-8"></div>
+              <div className="w-12 h-1.5 bg-gray-300 rounded-full"></div>
+              <button
+                type="button"
+                aria-label="Fechar"
+                onClick={onClose}
+                className="w-8 h-8 rounded-full bg-gray-100 hover:bg-gray-200 text-gray-600 font-bold flex items-center justify-center transition"
+              >
+                ✕
+              </button>
+            </div>
 
             <div className="flex justify-between items-start mb-2">
               <div className="flex-1 pr-3">
@@ -1220,7 +1416,10 @@
       };
 
       return (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm">
+        <div
+          onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm"
+        >
           <motion.div 
             initial={{ y: '100%' }}
             animate={{ y: 0 }}
@@ -1657,7 +1856,10 @@
       };
 
       return (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-sm">
+        <div
+          onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-sm"
+        >
           <motion.div 
             initial={{ y: '100%' }}
             animate={{ y: 0 }}
@@ -1836,7 +2038,10 @@
       };
 
       return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+        <div
+          onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
+        >
           <motion.div
             initial={{ scale: 0.9, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
@@ -2293,7 +2498,10 @@
       const currentStepIdx = getStepIndex(status);
 
       return (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/75 backdrop-blur-sm">
+        <div
+          onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/75 backdrop-blur-sm"
+        >
           <motion.div 
             initial={{ y: 50, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
@@ -2529,7 +2737,10 @@
     function HistoryDrawer({ tenantSlug, onClose, onSelectOrder }) {
       const stored = JSON.parse(localStorage.getItem(`orders_${tenantSlug}`) || '[]');
       return (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm">
+        <div
+          onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-sm"
+        >
           <motion.div 
             initial={{ y: '100%' }}
             animate={{ y: 0 }}

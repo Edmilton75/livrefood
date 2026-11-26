@@ -53,7 +53,12 @@
         <div>
           <label for="password" class="block text-xs font-bold text-slate-300 mb-1.5 flex items-center justify-between">
             <span>Senha de Acesso</span>
-            <span id="demoHint" class="hidden text-[10px] text-slate-500">Padrão demo: 123456</span>
+            <div class="flex items-center gap-3">
+              <span id="demoHint" class="hidden text-[10px] text-slate-500">Padrão demo: 123456</span>
+              <button type="button" id="openForgotBtn" class="text-[11px] font-bold text-orange-400 hover:underline">
+                Esqueci minha senha
+              </button>
+            </div>
           </label>
           <div class="relative">
             <i class="fa-solid fa-lock absolute left-3.5 top-3.5 text-slate-500 text-xs"></i>
@@ -81,6 +86,12 @@
           <span id="errorText">Dados incorretos</span>
         </div>
 
+        <!-- Mensagem de Sucesso -->
+        <div id="loginSuccessMsg" class="hidden p-3 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 text-xs flex items-center gap-2">
+          <i class="fa-solid fa-circle-check text-emerald-400"></i>
+          <span id="loginSuccessText"></span>
+        </div>
+
         <button 
           type="submit" 
           id="submitBtn"
@@ -91,6 +102,89 @@
         </button>
 
       </form>
+
+      <!-- Fluxo: Esqueci minha senha -->
+      <div id="forgotBox" class="hidden space-y-4">
+        <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+          <div>
+            <h2 class="text-sm font-black text-white">Recuperar Senha da Loja</h2>
+            <p class="text-[11px] text-slate-400">Enviaremos um código de 6 dígitos para o WhatsApp da loja</p>
+          </div>
+          <button type="button" id="backToLoginBtn" class="text-xs font-bold text-slate-400 hover:text-white transition">
+            ← Voltar
+          </button>
+        </div>
+
+        <form id="forgotStep1Form" class="space-y-3">
+          <div>
+            <label for="forgotEmailOrSlug" class="block text-xs font-bold text-slate-300 mb-1.5">Link da Loja (slug) ou E-mail cadastrado</label>
+            <input
+              type="text"
+              id="forgotEmailOrSlug"
+              required
+              placeholder="Ex: bella-italia ou dono@loja.com"
+              class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-3 text-xs text-white placeholder-slate-500 outline-none focus:border-orange-500 transition"
+            >
+          </div>
+          <button
+            type="submit"
+            id="forgotSendBtn"
+            class="w-full py-3 bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-400 hover:to-amber-400 text-slate-950 font-black text-xs rounded-xl transition"
+          >
+            Enviar Código por WhatsApp
+          </button>
+        </form>
+
+        <form id="forgotStep2Form" class="hidden space-y-3">
+          <div id="forgotInfoBanner" class="p-3 rounded-xl bg-slate-950 border border-slate-800 text-[11px] text-slate-300"></div>
+          <div id="forgotTestCodeBanner" class="hidden p-3 rounded-xl bg-amber-950/60 border border-amber-500/40 text-amber-200 text-xs flex items-center justify-between gap-2">
+            <span>Código (modo teste): <strong id="forgotTestCodeVal" class="font-mono tracking-widest"></strong></span>
+            <button type="button" id="fillForgotCodeBtn" class="text-[11px] font-black underline text-amber-300">Preencher</button>
+          </div>
+          <div>
+            <label for="forgotCode" class="block text-xs font-bold text-slate-300 mb-1">Código de 6 dígitos</label>
+            <input
+              type="text"
+              id="forgotCode"
+              maxlength="6"
+              required
+              placeholder="000000"
+              class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm font-mono tracking-widest text-center text-white outline-none focus:border-orange-500"
+            >
+          </div>
+          <div>
+            <label for="forgotNewPass" class="block text-xs font-bold text-slate-300 mb-1">Nova Senha (mín. 8 caracteres)</label>
+            <input
+              type="password"
+              id="forgotNewPass"
+              minlength="8"
+              required
+              placeholder="Mínimo 8 caracteres"
+              class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none focus:border-orange-500"
+            >
+          </div>
+          <div>
+            <label for="forgotConfirmPass" class="block text-xs font-bold text-slate-300 mb-1">Confirmar Nova Senha</label>
+            <input
+              type="password"
+              id="forgotConfirmPass"
+              minlength="8"
+              required
+              placeholder="Repita a nova senha"
+              class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none focus:border-orange-500"
+            >
+          </div>
+          <button
+            type="submit"
+            id="forgotResetBtn"
+            class="w-full py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs rounded-xl transition"
+          >
+            Redefinir Senha e Voltar ao Login
+          </button>
+        </form>
+
+        <div id="forgotErrorMsg" class="hidden p-3 rounded-xl bg-red-950/60 border border-red-500/40 text-red-300 text-xs"></div>
+      </div>
 
       <!-- Acessos Rápidos de Demonstração (ocultos em produção) -->
       <div id="quickLoginBox" class="hidden mt-6 pt-5 border-t border-slate-800/80">
@@ -153,15 +247,132 @@
       document.getElementById('loginForm').dispatchEvent(new Event('submit'));
     }
 
-    // Submissão do Formulário
+    // Submissão do Formulário de Login
     const form = document.getElementById('loginForm');
     const errorMsg = document.getElementById('errorMsg');
     const errorText = document.getElementById('errorText');
     const submitBtn = document.getElementById('submitBtn');
+    const loginSuccessMsg = document.getElementById('loginSuccessMsg');
+    const loginSuccessText = document.getElementById('loginSuccessText');
+
+    // Fluxo de Recuperação de Senha
+    const forgotBox = document.getElementById('forgotBox');
+    const openForgotBtn = document.getElementById('openForgotBtn');
+    const backToLoginBtn = document.getElementById('backToLoginBtn');
+    const forgotStep1Form = document.getElementById('forgotStep1Form');
+    const forgotStep2Form = document.getElementById('forgotStep2Form');
+    const forgotErrorMsg = document.getElementById('forgotErrorMsg');
+    let pendingResetTarget = '';
+
+    openForgotBtn.addEventListener('click', () => {
+      form.classList.add('hidden');
+      forgotBox.classList.remove('hidden');
+      forgotStep1Form.classList.remove('hidden');
+      forgotStep2Form.classList.add('hidden');
+      forgotErrorMsg.classList.add('hidden');
+      const currentVal = document.getElementById('emailOrSlug').value.trim();
+      if (currentVal) document.getElementById('forgotEmailOrSlug').value = currentVal;
+    });
+
+    backToLoginBtn.addEventListener('click', () => {
+      forgotBox.classList.add('hidden');
+      form.classList.remove('hidden');
+    });
+
+    forgotStep1Form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      forgotErrorMsg.classList.add('hidden');
+      const target = document.getElementById('forgotEmailOrSlug').value.trim();
+      if (!target) return;
+      const btn = document.getElementById('forgotSendBtn');
+      btn.disabled = true;
+      btn.textContent = 'Enviando código...';
+      try {
+        const res = await fetch('/api/auth/forgot-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ emailOrSlug: target })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          forgotErrorMsg.textContent = data.error || 'Não foi possível iniciar recuperação.';
+          forgotErrorMsg.classList.remove('hidden');
+        } else {
+          pendingResetTarget = data.slug || target;
+          document.getElementById('forgotInfoBanner').innerHTML =
+            `Loja: <strong>${data.storeName || pendingResetTarget}</strong> • Código enviado para <strong>${data.maskedPhone || 'WhatsApp cadastrado'}</strong>`;
+          if (data.testCode) {
+            document.getElementById('forgotTestCodeVal').textContent = data.testCode;
+            document.getElementById('forgotTestCodeBanner').classList.remove('hidden');
+          } else {
+            document.getElementById('forgotTestCodeBanner').classList.add('hidden');
+          }
+          forgotStep1Form.classList.add('hidden');
+          forgotStep2Form.classList.remove('hidden');
+        }
+      } catch (err) {
+        forgotErrorMsg.textContent = 'Erro de conexão ao solicitar código.';
+        forgotErrorMsg.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Enviar Código por WhatsApp';
+      }
+    });
+
+    document.getElementById('fillForgotCodeBtn').addEventListener('click', () => {
+      document.getElementById('forgotCode').value = document.getElementById('forgotTestCodeVal').textContent.trim();
+    });
+
+    forgotStep2Form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      forgotErrorMsg.classList.add('hidden');
+      const code = document.getElementById('forgotCode').value.trim();
+      const newPassword = document.getElementById('forgotNewPass').value;
+      const confirmPass = document.getElementById('forgotConfirmPass').value;
+      if (newPassword.length < 8) {
+        forgotErrorMsg.textContent = 'A nova senha deve ter pelo menos 8 caracteres.';
+        forgotErrorMsg.classList.remove('hidden');
+        return;
+      }
+      if (newPassword !== confirmPass) {
+        forgotErrorMsg.textContent = 'As senhas não coincidem.';
+        forgotErrorMsg.classList.remove('hidden');
+        return;
+      }
+      const btn = document.getElementById('forgotResetBtn');
+      btn.disabled = true;
+      btn.textContent = 'Salvando nova senha...';
+      try {
+        const res = await fetch('/api/auth/reset-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ emailOrSlug: pendingResetTarget, code, newPassword })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          forgotErrorMsg.textContent = data.error || 'Erro ao redefinir senha.';
+          forgotErrorMsg.classList.remove('hidden');
+        } else {
+          forgotBox.classList.add('hidden');
+          form.classList.remove('hidden');
+          document.getElementById('emailOrSlug').value = data.slug || pendingResetTarget;
+          document.getElementById('password').value = '';
+          loginSuccessText.textContent = data.message || 'Senha redefinida com sucesso! Faça login com a nova senha.';
+          loginSuccessMsg.classList.remove('hidden');
+        }
+      } catch (err) {
+        forgotErrorMsg.textContent = 'Erro de conexão ao redefinir senha.';
+        forgotErrorMsg.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Redefinir Senha e Voltar ao Login';
+      }
+    });
 
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       errorMsg.classList.add('hidden');
+      loginSuccessMsg.classList.add('hidden');
       submitBtn.disabled = true;
       submitBtn.innerHTML = '<span>Verificando...</span>';
 

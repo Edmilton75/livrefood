@@ -59,6 +59,7 @@ function verifyPassword(password, storedHash) {
 // Map de sessões em memória (cache sincronizado com SQLite)
 const activeSessions = new Map();
 const customerOtpStore = new Map(); // phone -> { code, name, expiresAt }
+const tenantResetStore = new Map(); // slug -> { code, expiresAt, attempts }
 const rateLimitStore = new Map(); // key -> { count, resetAt }
 const geoCache = new Map(); // cacheKey -> { data, expiresAt }
 const asaas = require('./asaas');
@@ -66,6 +67,12 @@ const whatsapp = require('./whatsapp');
 
 const IS_PROD = process.env.NODE_ENV === 'production';
 const PORT = process.env.PORT || 3000;
+
+function getPublicBaseUrl(req) {
+  const proto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim() || (IS_PROD ? 'https' : 'http');
+  const host = req?.headers?.['x-forwarded-host'] || req?.headers?.host || process.env.DOMAIN || `localhost:${PORT}`;
+  return `${proto}://${host}`;
+}
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'delivery.db');
 
 // Garantir que o diretório do banco de dados e uploads existam (persistência local / Cloudflare Tunnel / Docker)
@@ -1223,6 +1230,144 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // POST /api/auth/forgot-password (Enviar código de recuperação para o WhatsApp do restaurante)
+  if (pathname === '/api/auth/forgot-password' && method === 'POST') {
+    if (!checkRateLimit('forgot_pw', clientIp, 5, 15 * 60 * 1000)) {
+      return sendRateLimited(res);
+    }
+    try {
+      const data = await parseJsonBody(req);
+      const term = String(data.emailOrSlug || '').trim().toLowerCase();
+      if (!term) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Informe o link da loja (slug) ou e-mail cadastrado.' }));
+        return;
+      }
+
+      const tenant = db.prepare('SELECT id, slug, name, phone, email FROM tenants WHERE slug = ? OR LOWER(email) = ?').get(term, term);
+      if (!tenant) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Restaurante não encontrado com esse link ou e-mail.' }));
+        return;
+      }
+
+      const allowTestOtp = !IS_PROD || process.env.ALLOW_TEST_OTP === 'true';
+      if (!tenant.phone && !allowTestOtp) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Esta loja não possui WhatsApp cadastrado. Solicite a redefinição ao SuperAdmin.' }));
+        return;
+      }
+
+      const code = allowTestOtp ? '123456' : String(crypto.randomInt(100000, 1000000));
+      tenantResetStore.set(tenant.slug, {
+        code,
+        expiresAt: Date.now() + 15 * 60 * 1000,
+        attempts: 0
+      });
+
+      if (tenant.phone) {
+        await whatsapp.sendWhatsAppMessage({
+          phone: tenant.phone,
+          tenant,
+          message: `🔐 *Recuperação de Senha LivreFood*\n\nLoja: *${tenant.name}*\nSeu código para redefinir a senha é: *${code}*.\n\nVálido por 15 minutos.`,
+          requireDelivery: !allowTestOtp
+        });
+      } else if (!IS_PROD) {
+        console.log(`🔐 [RESET SENHA LOJA] ${tenant.slug} | Código: ${code}`);
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        slug: tenant.slug,
+        storeName: tenant.name,
+        maskedPhone: tenant.phone ? maskPhone(tenant.phone) : 'Modo Teste',
+        message: 'Código de recuperação enviado!',
+        ...(allowTestOtp ? { testCode: code } : {})
+      }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Erro ao solicitar recuperação de senha.' }));
+    }
+    return;
+  }
+
+  // POST /api/auth/reset-password (Validar código e definir nova senha do restaurante)
+  if (pathname === '/api/auth/reset-password' && method === 'POST') {
+    if (!checkRateLimit('reset_pw', clientIp, 10, 15 * 60 * 1000)) {
+      return sendRateLimited(res);
+    }
+    try {
+      const data = await parseJsonBody(req);
+      const term = String(data.emailOrSlug || '').trim().toLowerCase();
+      const code = String(data.code || '').trim();
+      const newPassword = String(data.newPassword || '');
+
+      if (!term || !code) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Informe a loja e o código de verificação.' }));
+        return;
+      }
+      if (newPassword.length < 8) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'A nova senha deve ter no mínimo 8 caracteres.' }));
+        return;
+      }
+
+      const tenant = db.prepare('SELECT id, slug, name FROM tenants WHERE slug = ? OR LOWER(email) = ?').get(term, term);
+      if (!tenant) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Restaurante não encontrado.' }));
+        return;
+      }
+
+      const record = tenantResetStore.get(tenant.slug);
+      if (!record || Date.now() > record.expiresAt) {
+        tenantResetStore.delete(tenant.slug);
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Código expirado ou não solicitado. Peça um novo código.' }));
+        return;
+      }
+
+      if (record.attempts >= 5) {
+        tenantResetStore.delete(tenant.slug);
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Muitas tentativas incorretas. Solicite um novo código.' }));
+        return;
+      }
+
+      if (!safeCompareSecret(code, record.code)) {
+        record.attempts += 1;
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Código de verificação inválido.' }));
+        return;
+      }
+
+      const nextHash = hashPassword(newPassword);
+      db.prepare('UPDATE tenants SET password_hash = ? WHERE id = ?').run(nextHash, tenant.id);
+      tenantResetStore.delete(tenant.slug);
+
+      // Revogar sessões antigas dessa loja por segurança
+      try {
+        db.prepare("DELETE FROM sessions WHERE slug = ? AND type = 'TENANT'").run(tenant.slug);
+      } catch (e) {}
+      for (const [tok, s] of activeSessions.entries()) {
+        if (s.slug === tenant.slug && s.type === 'TENANT') activeSessions.delete(tok);
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        success: true,
+        slug: tenant.slug,
+        message: 'Senha redefinida com sucesso! Você já pode entrar no painel.'
+      }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message || 'Erro ao redefinir senha.' }));
+    }
+    return;
+  }
+
 
 
   // =========================================================================
@@ -2215,7 +2360,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/tenants' && method === 'GET') {
     if (!requireSuperAdmin(req, res)) return;
     const tenants = db.prepare(`
-      SELECT id, slug, name, phone, segment, plan_price, subscription_status,
+      SELECT id, slug, name, email, phone, segment, plan_price, subscription_status,
              logo_url, banner_url, address, created_at, lat, lng, trial_ends_at,
              allow_pickup, is_open, plan_tier
       FROM tenants
@@ -2310,7 +2455,13 @@ const server = http.createServer(async (req, res) => {
 
       const id = 't_' + Date.now();
       const slug = data.slug.toLowerCase().trim().replace(/[^a-z0-9-]/g, '-');
-      const passHash = data.password ? hashPassword(data.password) : (!IS_PROD ? hashPassword('123456') : hashPassword(crypto.randomBytes(16).toString('hex')));
+      const rawPass = String(data.password || '').trim();
+      if (rawPass && rawPass.length < 6) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'A senha do lojista deve ter no mínimo 6 caracteres.' }));
+        return;
+      }
+      const passHash = rawPass ? hashPassword(rawPass) : (!IS_PROD ? hashPassword('123456') : hashPassword(crypto.randomBytes(16).toString('hex')));
       const planTier = String(data.plan_tier || 'PRO').toUpperCase();
       if (!PLAN_PRICING[planTier]) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -2329,12 +2480,13 @@ const server = http.createServer(async (req, res) => {
       const bannerUrl = sanitizeImageUrl(data.banner_url) || 'https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=800&q=80';
 
       db.prepare(`
-        INSERT INTO tenants (id, slug, name, phone, segment, plan_tier, plan_price, subscription_status, logo_url, banner_url, address, lat, lng, asaas_api_key, password_hash)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO tenants (id, slug, name, email, phone, segment, plan_tier, plan_price, subscription_status, logo_url, banner_url, address, lat, lng, asaas_api_key, password_hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         slug,
         data.name.trim(),
+        String(data.email || '').trim().toLowerCase(),
         data.phone || '',
         data.segment || 'Alimentação',
         planTier,
@@ -2399,7 +2551,34 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // PATCH /api/tenants/:slug (Editar dados, plano e imagens da loja no SuperAdmin)
+  // POST /api/tenants/:slug/impersonate (SuperAdmin entra no painel KDS/Cardápio de qualquer loja sem precisar da senha dela)
+  const tenantImpersonateMatch = pathname.match(/^\/api\/tenants\/([a-z0-9-]+)\/impersonate$/);
+  if (tenantImpersonateMatch && method === 'POST') {
+    if (!requireSuperAdmin(req, res)) return;
+    const slug = tenantImpersonateMatch[1];
+    const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
+    if (!tenant) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Restaurante não encontrado' }));
+      return;
+    }
+    const sess = createSession({
+      type: 'TENANT',
+      slug: tenant.slug,
+      subject: `${tenant.name} (SuperAdmin)`,
+      role: 'ADMIN'
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      success: true,
+      token: sess.token,
+      redirect: `/loja/${tenant.slug}/kds`,
+      tenant: sanitizeTenant(tenant, { includeEmail: true })
+    }));
+    return;
+  }
+
+  // PATCH /api/tenants/:slug (Editar dados, plano, senha e imagens da loja no SuperAdmin)
   const tenantSingleMatch = pathname.match(/^\/api\/tenants\/([a-z0-9-]+)$/);
   if (tenantSingleMatch && (method === 'PATCH' || method === 'PUT')) {
     if (!requireSuperAdmin(req, res)) return;
@@ -2413,9 +2592,21 @@ const server = http.createServer(async (req, res) => {
       }
       const data = await parseJsonBody(req);
       const name = data.name !== undefined ? String(data.name).trim() : tenant.name;
+      const email = data.email !== undefined ? String(data.email).trim().toLowerCase() : (tenant.email || '');
       const phone = data.phone !== undefined ? String(data.phone).trim() : tenant.phone;
       const segment = data.segment !== undefined ? String(data.segment).trim() : tenant.segment;
       const address = data.address !== undefined ? String(data.address).trim() : tenant.address;
+
+      let passHash = tenant.password_hash;
+      const newPassword = data.password !== undefined ? String(data.password).trim() : '';
+      if (newPassword) {
+        if (newPassword.length < 6) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'A nova senha do lojista deve ter no mínimo 6 caracteres.' }));
+          return;
+        }
+        passHash = hashPassword(newPassword);
+      }
 
       let planTier = tenant.plan_tier || 'PRO';
       if (data.plan_tier !== undefined) {
@@ -2452,9 +2643,9 @@ const server = http.createServer(async (req, res) => {
 
       db.prepare(`
         UPDATE tenants
-        SET name = ?, phone = ?, segment = ?, address = ?, plan_tier = ?, plan_price = ?, subscription_status = ?, logo_url = ?, banner_url = ?
+        SET name = ?, email = ?, phone = ?, segment = ?, address = ?, plan_tier = ?, plan_price = ?, subscription_status = ?, logo_url = ?, banner_url = ?, password_hash = ?
         WHERE slug = ?
-      `).run(name, phone, segment, address, planTier, planPrice, subStatus, logoUrl, bannerUrl, slug);
+      `).run(name, email, phone, segment, address, planTier, planPrice, subStatus, logoUrl, bannerUrl, passHash, slug);
 
       const updated = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       const safeUpdated = sanitizeTenant(updated, { includeEmail: true });
@@ -2653,9 +2844,13 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (tenantCheck.subscription_status === 'SUSPENDED') {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Esta loja está temporariamente indisponível.' }));
-      return;
+      const sess = getSessionFromReq(req);
+      const canPreview = sess && (sess.type === 'SUPERADMIN' || (sess.type === 'TENANT' && sess.slug === slug));
+      if (!canPreview) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Esta loja está temporariamente indisponível.' }));
+        return;
+      }
     }
 
     const products = db.prepare('SELECT * FROM products WHERE tenant_slug = ? ORDER BY category, name').all(slug);
@@ -3547,7 +3742,7 @@ const server = http.createServer(async (req, res) => {
       } else {
         broadcastEvent('ORDER_AWAITING_PAYMENT', createdOrder, slug);
         // Notificar cliente no WhatsApp com chave PIX
-        whatsapp.notifyOrderCreated(tenant, createdOrder, `http://${req.headers.host}`).then(log => {
+        whatsapp.notifyOrderCreated(tenant, createdOrder, getPublicBaseUrl(req)).then(log => {
           broadcastEvent('WHATSAPP_SENT', log, slug);
         }).catch(() => {});
       }
@@ -4917,7 +5112,7 @@ const server = http.createServer(async (req, res) => {
       configured: hasKey,
       environment: asaas.ASAAS_ENV,
       baseUrl: asaas.ASAAS_BASE_URL,
-      webhookEndpoint: `http://${req.headers.host}/api/webhooks/asaas`
+      webhookEndpoint: `${getPublicBaseUrl(req)}/api/webhooks/asaas`
     }));
     return;
   }
@@ -5031,7 +5226,7 @@ const server = http.createServer(async (req, res) => {
       // Disparar WhatsApp com PIN e dados do motoboy para cada cliente (1 única consulta de tenant)
       const tenant = db.prepare('SELECT id, slug, name, phone, address FROM tenants WHERE slug = ?').get(driver.tenant_slug);
       dispatchedOrders.forEach(ord => {
-        whatsapp.notifyOrderDispatched(tenant, ord, driver, `http://${req.headers.host}`).then(log => {
+        whatsapp.notifyOrderDispatched(tenant, ord, driver, getPublicBaseUrl(req)).then(log => {
           broadcastEvent('WHATSAPP_SENT', log, ord.tenant_slug);
         }).catch(() => {});
       });

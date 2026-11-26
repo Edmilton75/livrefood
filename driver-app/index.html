@@ -133,6 +133,15 @@
       const [pinError, setPinError] = useState('');
       const [isVerifying, setIsVerifying] = useState(false);
 
+      useEffect(() => {
+        if (!pinModalOrder) return;
+        const onKeyDown = (e) => {
+          if (e.key === 'Escape') setPinModalOrder(null);
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, [pinModalOrder]);
+
       // Estado PWA & WakeLock (Tela sempre acesa na moto)
       const [deferredPrompt, setDeferredPrompt] = useState(null);
       const [wakeLockActive, setWakeLockActive] = useState(false);
@@ -905,6 +914,7 @@
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
+                onClick={(e) => { if (e.target === e.currentTarget) setPinModalOrder(null); }}
                 className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex flex-col justify-end max-w-md mx-auto"
               >
                 <motion.div
@@ -912,9 +922,20 @@
                   animate={{ y: 0 }}
                   exit={{ y: '100%' }}
                   transition={{ type: 'spring', damping: 25, stiffness: 220 }}
-                  className="bg-slate-900 border-t border-slate-800 rounded-t-3xl p-6 shadow-2xl text-center"
+                  className="bg-slate-900 border-t border-slate-800 rounded-t-3xl p-6 shadow-2xl text-center relative"
                 >
-                  <div className="w-12 h-1.5 bg-slate-800 rounded-full mx-auto mb-4"></div>
+                  <div className="flex items-center justify-between mb-3">
+                    <div className="w-8"></div>
+                    <div className="w-12 h-1.5 bg-slate-800 rounded-full"></div>
+                    <button
+                      type="button"
+                      aria-label="Fechar modal"
+                      onClick={() => setPinModalOrder(null)}
+                      className="w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center text-xs font-bold transition"
+                    >
+                      ✕
+                    </button>
+                  </div>
 
                   <h3 className="font-extrabold text-base text-white">Validar Entrega do Pedido</h3>
                   <p className="text-xs text-slate-400 mt-1">

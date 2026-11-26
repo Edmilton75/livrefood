@@ -147,10 +147,13 @@
       const [searchQuery, setSearchQuery] = useState('');
       const [uploadingField, setUploadingField] = useState(null); // 'logo' | 'banner' | null
       const [updatingPlanSlug, setUpdatingPlanSlug] = useState(null);
+      const [impersonatingSlug, setImpersonatingSlug] = useState(null);
       
       const [formData, setFormData] = useState({
         name: '',
         slug: '',
+        email: '',
+        password: '',
         segment: 'Pizzaria',
         phone: '',
         plan_tier: 'PRO',
@@ -227,6 +230,15 @@
       };
 
       useEffect(() => {
+        if (!isModalOpen) return;
+        const onKeyDown = (e) => {
+          if (e.key === 'Escape') setIsModalOpen(false);
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+      }, [isModalOpen]);
+
+      useEffect(() => {
         if (!saAuth?.token) return;
         loadTenants();
 
@@ -263,6 +275,8 @@
         setFormData({
           name: '',
           slug: '',
+          email: '',
+          password: '',
           segment: 'Pizzaria',
           phone: '',
           plan_tier: 'PRO',
@@ -281,6 +295,8 @@
         setFormData({
           name: tenant.name || '',
           slug: tenant.slug || '',
+          email: tenant.email || '',
+          password: '',
           segment: tenant.segment || 'Pizzaria',
           phone: tenant.phone || '',
           plan_tier: SA_PLAN_PRICES[tier] ? tier : 'PRO',
@@ -291,6 +307,41 @@
           banner_url: tenant.banner_url || ''
         });
         setIsModalOpen(true);
+      };
+
+      const handleImpersonateTenant = async (tenant, targetPath = 'kds') => {
+        const win = window.open('about:blank', '_blank');
+        setImpersonatingSlug(tenant.slug);
+        try {
+          const res = await saFetch(`/api/tenants/${tenant.slug}/impersonate`, { method: 'POST' });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.success && data.token) {
+            try {
+              localStorage.setItem(`kds_auth_${tenant.slug}`, JSON.stringify({
+                token: data.token,
+                tenant: data.tenant,
+                savedAt: Date.now()
+              }));
+            } catch (err) {}
+            const dest = targetPath === 'cardapio'
+              ? `/loja/${tenant.slug}/cardapio`
+              : (data.redirect || `/loja/${tenant.slug}/kds`);
+            if (win) {
+              win.location.href = dest;
+            } else {
+              window.location.href = dest;
+            }
+            showToast(`🔑 Sessão admin liberada para "${tenant.name}"!`, 'success');
+          } else {
+            if (win) win.close();
+            showToast(data.error || 'Erro ao acessar painel da loja.', 'error');
+          }
+        } catch (err) {
+          if (win) win.close();
+          showToast('Falha na conexão ao acessar painel da loja.', 'error');
+        } finally {
+          setImpersonatingSlug(null);
+        }
       };
 
       const handleQuickPlanChange = async (tenant, newTier) => {
@@ -370,14 +421,24 @@
           showToast("Preencha o nome e o link (slug) da loja", "warning");
           return;
         }
+        if (formData.password && formData.password.trim().length > 0 && formData.password.trim().length < 6) {
+          showToast("A senha do lojista deve ter pelo menos 6 caracteres", "warning");
+          return;
+        }
 
         try {
           const url = editingSlug ? `/api/tenants/${editingSlug}` : '/api/tenants';
           const method = editingSlug ? 'PATCH' : 'POST';
+          const payload = { ...formData };
+          if (!payload.password || !payload.password.trim()) {
+            delete payload.password;
+          } else {
+            payload.password = payload.password.trim();
+          }
           const res = await saFetch(url, {
             method,
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(formData)
+            body: JSON.stringify(payload)
           });
 
           if (res.ok) {
@@ -420,11 +481,12 @@
 
       // Exportar Dados das Empresas em CSV
       const handleExportCsv = () => {
-        const headers = ['ID', 'Nome', 'Slug', 'Status', 'Segmento', 'Telefone', 'Endereço', 'Mensalidade', 'Pedidos', 'GMV Total (R$)'];
+        const headers = ['ID', 'Nome', 'Slug', 'Email', 'Status', 'Segmento', 'Telefone', 'Endereço', 'Mensalidade', 'Pedidos', 'GMV Total (R$)'];
         const rows = tenants.map(t => [
           t.id,
           `"${t.name.replace(/"/g, '""')}"`,
           t.slug,
+          `"${t.email || ''}"`,
           t.subscription_status,
           `"${t.segment || ''}"`,
           `"${t.phone || ''}"`,
@@ -458,6 +520,7 @@
           const q = searchQuery.toLowerCase();
           return t.name.toLowerCase().includes(q) || 
                  t.slug.toLowerCase().includes(q) ||
+                 (t.email && t.email.toLowerCase().includes(q)) ||
                  (t.segment && t.segment.toLowerCase().includes(q)) ||
                  (t.phone && t.phone.includes(q)) ||
                  (t.address && t.address.toLowerCase().includes(q));
@@ -799,6 +862,12 @@
                               <span>Segmento: <strong className="text-slate-300">{tenant.segment || 'Geral'}</strong></span>
                               <span>•</span>
                               <span>WhatsApp: <strong className="text-slate-300">{tenant.phone || 'Sem contato'}</strong></span>
+                              {tenant.email && (
+                                <>
+                                  <span>•</span>
+                                  <span>E-mail: <strong className="text-slate-300">{tenant.email}</strong></span>
+                                </>
+                              )}
                               <span>•</span>
                               <span>Mensalidade: <strong className="text-emerald-400">R$ {(tenant.plan_price ?? 149).toFixed(2)}/mês</strong></span>
                             </p>
@@ -851,35 +920,37 @@
                             </select>
                           </div>
 
+                          <button
+                            type="button"
+                            disabled={impersonatingSlug === tenant.slug}
+                            onClick={() => handleImpersonateTenant(tenant, 'kds')}
+                            className="px-3 py-1.5 rounded-xl text-xs font-black bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 flex items-center gap-1.5 transition disabled:opacity-50"
+                            title="Entrar direto no Painel KDS da loja sem precisar da senha do lojista"
+                          >
+                            <i className={`fa-solid ${impersonatingSlug === tenant.slug ? 'fa-circle-notch animate-spin' : 'fa-key'} text-amber-400`}></i>
+                            <span>Entrar no Painel</span>
+                          </button>
+
                           <a
                             href={`/loja/${tenant.slug}`}
                             target="_blank"
                             className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition"
-                            title="Ver Cardápio do Cliente"
+                            title="Ver Cardápio do Cliente (inclusive pré-visualização se suspensa)"
                           >
                             <i className="fa-solid fa-arrow-up-right-from-square text-slate-400"></i>
                             <span>Cardápio</span>
                           </a>
 
-                          <a
-                            href={`/loja/${tenant.slug}/kds`}
-                            target="_blank"
-                            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition"
-                            title="Abrir KDS Cozinha & Expedição"
-                          >
-                            <i className="fa-solid fa-table-columns text-slate-400"></i>
-                            <span>KDS</span>
-                          </a>
-
-                          <a
-                            href={`/loja/${tenant.slug}/cardapio`}
-                            target="_blank"
-                            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition"
-                            title="Gestor de Cardápio"
+                          <button
+                            type="button"
+                            disabled={impersonatingSlug === tenant.slug}
+                            onClick={() => handleImpersonateTenant(tenant, 'cardapio')}
+                            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition disabled:opacity-50"
+                            title="Abrir Gestor de Produtos autenticado"
                           >
                             <i className="fa-solid fa-utensils text-slate-400"></i>
                             <span>Produtos</span>
-                          </a>
+                          </button>
 
                           <a
                             href={`/loja/${tenant.slug}/driver`}
@@ -1082,14 +1153,15 @@
                             R$ {(tenant.total_gmv * 0.20).toFixed(2)}
                           </td>
                           <td className="py-3 px-3 text-center">
-                            <a
-                              href={`/loja/${tenant.slug}/kds`}
-                              target="_blank"
-                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-bold inline-flex items-center gap-1 transition"
+                            <button
+                              type="button"
+                              disabled={impersonatingSlug === tenant.slug}
+                              onClick={() => handleImpersonateTenant(tenant, 'kds')}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-bold inline-flex items-center gap-1 transition disabled:opacity-50"
                             >
-                              <span>Ver KDS</span>
-                              <i className="fa-solid fa-arrow-up-right-from-square text-[9px] text-slate-400"></i>
-                            </a>
+                              <span>Entrar KDS</span>
+                              <i className="fa-solid fa-key text-[9px] text-amber-400"></i>
+                            </button>
                           </td>
                         </tr>
                       ))}
@@ -1144,6 +1216,7 @@
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
+                onClick={(e) => { if (e.target === e.currentTarget) setIsModalOpen(false); }}
                 className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto"
               >
                 <motion.div
@@ -1163,6 +1236,8 @@
                       </div>
                     </div>
                     <button
+                      type="button"
+                      aria-label="Fechar modal"
                       onClick={() => setIsModalOpen(false)}
                       className="w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition"
                     >
@@ -1210,6 +1285,31 @@
                           <option value="Marmitaria">Marmitaria</option>
                           <option value="Outros">Outros</option>
                         </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-950/60 border border-slate-800 rounded-2xl p-3">
+                      <div>
+                        <label className="block font-bold text-slate-300 mb-1">E-mail de Acesso do Lojista</label>
+                        <input
+                          type="email"
+                          placeholder="dono@restaurante.com.br"
+                          value={formData.email}
+                          onChange={e => setFormData({ ...formData, email: e.target.value })}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-bold text-amber-300 mb-1">
+                          {editingSlug ? 'Nova Senha (opcional — mín. 6 dígitos)' : 'Senha Inicial (opcional — padrão 123456)'}
+                        </label>
+                        <input
+                          type="text"
+                          placeholder={editingSlug ? 'Deixe vazio para manter a atual' : 'Mínimo 6 caracteres'}
+                          value={formData.password}
+                          onChange={e => setFormData({ ...formData, password: e.target.value })}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                        />
                       </div>
                     </div>
 
