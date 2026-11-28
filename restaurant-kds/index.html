@@ -4317,10 +4317,12 @@
       const [selectedTier, setSelectedTier] = useState(initialTier);
       const [cycle, setCycle] = useState('MONTHLY'); // 'MONTHLY' ou 'YEARLY'
       const [billingType, setBillingType] = useState('PIX'); // 'PIX' ou 'CREDIT_CARD'
-      const [step, setStep] = useState('SELECT'); // 'SELECT', 'PIX_PAYMENT', 'SUCCESS'
+      const [step, setStep] = useState('SELECT'); // 'SELECT', 'PIX_PAYMENT', 'PENDING_CARD', 'SUCCESS'
       const [loading, setLoading] = useState(false);
       const [subData, setSubData] = useState(null);
       const [copied, setCopied] = useState(false);
+      const [cpfCnpj, setCpfCnpj] = useState(store?.cpf_cnpj || '');
+      const [formError, setFormError] = useState('');
 
       // Dados de cartão de crédito
       const [cardData, setCardData] = useState({
@@ -4329,7 +4331,8 @@
         expiryMonth: '',
         expiryYear: '',
         ccv: '',
-        cpfCnpj: ''
+        postalCode: store?.cep || '',
+        addressNumber: ''
       });
 
       useEffect(() => {
@@ -4338,11 +4341,43 @@
         return () => window.removeEventListener('keydown', onKey);
       }, [onClose]);
 
+      // Polling automático enquanto aguarda confirmação do Asaas (PIX ou Cartão em análise)
+      useEffect(() => {
+        if (step !== 'PIX_PAYMENT' && step !== 'PENDING_CARD') return;
+        const iv = setInterval(async () => {
+          try {
+            const res = await fetch(`/api/${slug}/subscription-status`);
+            if (!res.ok) return;
+            const st = await res.json();
+            if (st && st.subscription_status === 'ACTIVE') {
+              setStep('SUCCESS');
+              setTimeout(() => {
+                onSuccess(st);
+                onClose();
+              }, 1800);
+            }
+          } catch (e) {}
+        }, 4000);
+        return () => clearInterval(iv);
+      }, [step, slug]);
+
       const activePlan = KDS_PLAN_CATALOG[selectedTier] || KDS_PLAN_CATALOG.PRO;
       const planPrice = cycle === 'YEARLY' ? activePlan.yearly : activePlan.monthly;
       const monthlyEquiv = cycle === 'YEARLY' ? (activePlan.yearly / 12) : activePlan.monthly;
 
       const handleGenerateSubscription = async () => {
+        setFormError('');
+        const cleanCpf = String(cpfCnpj || '').replace(/\D/g, '');
+        if (cleanCpf.length !== 11 && cleanCpf.length !== 14) {
+          setFormError('Informe um CPF (11 dígitos) ou CNPJ (14 dígitos) válido para emitir a cobrança.');
+          return;
+        }
+        if (billingType === 'CREDIT_CARD') {
+          if (!cardData.holderName.trim() || String(cardData.number).replace(/\D/g, '').length < 13 || !cardData.expiryMonth || !cardData.expiryYear || !cardData.ccv) {
+            setFormError('Preencha todos os dados do cartão de crédito.');
+            return;
+          }
+        }
         setLoading(true);
         try {
           const res = await fetch(`/api/${slug}/subscribe`, {
@@ -4352,7 +4387,8 @@
               plan_tier: selectedTier,
               cycle,
               billingType,
-              creditCard: billingType === 'CREDIT_CARD' ? cardData : null
+              cpfCnpj: cleanCpf,
+              creditCard: billingType === 'CREDIT_CARD' ? { ...cardData, cpfCnpj: cleanCpf } : null
             })
           });
 
@@ -4361,18 +4397,20 @@
             setSubData(data);
             if (billingType === 'PIX') {
               setStep('PIX_PAYMENT');
-            } else {
+            } else if (data.isApproved) {
               setStep('SUCCESS');
               setTimeout(() => {
                 onSuccess(data.tenant);
                 onClose();
               }, 2000);
+            } else {
+              setStep('PENDING_CARD');
             }
           } else {
-            alert(data.error || 'Erro ao gerar assinatura');
+            setFormError(data.error || 'Erro ao gerar assinatura');
           }
         } catch (err) {
-          alert('Erro de conexão ao processar assinatura');
+          setFormError('Erro de conexão ao processar assinatura');
         }
         setLoading(false);
       };
@@ -4548,9 +4586,23 @@
                   </div>
                 </div>
 
+                {/* CPF ou CNPJ (Obrigatório para emissão de cobrança no Asaas) */}
+                <div className="mb-5">
+                  <label className="text-xs font-bold text-slate-300 block mb-1.5">
+                    CPF ou CNPJ do Responsável / Empresa *
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Somente números (11 dígitos CPF ou 14 CNPJ)"
+                    value={cpfCnpj}
+                    onChange={e => setCpfCnpj(e.target.value.replace(/\D/g, '').slice(0, 14))}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono outline-none focus:border-amber-500"
+                  />
+                </div>
+
                 {/* Formulário de Cartão se selecionado */}
                 {billingType === 'CREDIT_CARD' && (
-                  <div className="space-y-3 mb-6 bg-slate-800/50 p-4 rounded-2xl border border-slate-700">
+                  <div className="space-y-3 mb-5 bg-slate-800/50 p-4 rounded-2xl border border-slate-700">
                     <input
                       type="text"
                       placeholder="Nome impresso no cartão"
@@ -4562,32 +4614,55 @@
                       type="text"
                       placeholder="Número do Cartão (16 dígitos)"
                       value={cardData.number}
-                      onChange={e => setCardData({ ...cardData, number: e.target.value })}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-red-500"
+                      onChange={e => setCardData({ ...cardData, number: e.target.value.replace(/\D/g, '').slice(0, 16) })}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono outline-none focus:border-red-500"
                     />
                     <div className="grid grid-cols-3 gap-2">
                       <input
                         type="text"
                         placeholder="Mês (01-12)"
                         value={cardData.expiryMonth}
-                        onChange={e => setCardData({ ...cardData, expiryMonth: e.target.value })}
+                        onChange={e => setCardData({ ...cardData, expiryMonth: e.target.value.replace(/\D/g, '').slice(0, 2) })}
                         className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-red-500"
                       />
                       <input
                         type="text"
                         placeholder="Ano (ex: 2028)"
                         value={cardData.expiryYear}
-                        onChange={e => setCardData({ ...cardData, expiryYear: e.target.value })}
+                        onChange={e => setCardData({ ...cardData, expiryYear: e.target.value.replace(/\D/g, '').slice(0, 4) })}
                         className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-red-500"
                       />
                       <input
                         type="text"
                         placeholder="CVV"
                         value={cardData.ccv}
-                        onChange={e => setCardData({ ...cardData, ccv: e.target.value })}
+                        onChange={e => setCardData({ ...cardData, ccv: e.target.value.replace(/\D/g, '').slice(0, 4) })}
                         className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-red-500"
                       />
                     </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        placeholder="CEP da fatura"
+                        value={cardData.postalCode}
+                        onChange={e => setCardData({ ...cardData, postalCode: e.target.value.replace(/\D/g, '').slice(0, 8) })}
+                        className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono outline-none focus:border-red-500"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Número endereço"
+                        value={cardData.addressNumber}
+                        onChange={e => setCardData({ ...cardData, addressNumber: e.target.value })}
+                        className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-red-500"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {formError && (
+                  <div className="mb-4 p-3 rounded-xl bg-red-950/60 border border-red-500/40 text-red-300 text-xs flex items-center gap-2">
+                    <i className="fa-solid fa-circle-exclamation text-red-400"></i>
+                    <span>{formError}</span>
                   </div>
                 )}
 
@@ -4605,6 +4680,25 @@
                       <span>Assinar Plano {activePlan.name} por R$ {planPrice.toFixed(2).replace('.', ',')} {cycle === 'YEARLY' ? '/ano' : '/mês'}</span>
                     </>
                   )}
+                </button>
+              </div>
+            )}
+
+            {step === 'PENDING_CARD' && subData && (
+              <div className="text-center py-6 space-y-3">
+                <div className="w-14 h-14 rounded-full bg-amber-500/20 text-amber-400 flex items-center justify-center mx-auto text-2xl">
+                  <i className="fa-solid fa-hourglass-half"></i>
+                </div>
+                <h3 className="text-xl font-black text-white">Pagamento em Análise</h3>
+                <p className="text-xs text-slate-300 max-w-xs mx-auto leading-relaxed">
+                  Sua cobrança no cartão foi enviada ao Asaas (status: <strong>{subData.paymentStatus || 'PENDING'}</strong>). Assim que confirmada, o plano <strong>{activePlan.name}</strong> será liberado automaticamente!
+                </p>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="mt-2 px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 transition"
+                >
+                  Fechar e Aguardar Confirmação
                 </button>
               </div>
             )}

@@ -262,6 +262,7 @@ try { db.exec('ALTER TABLE tenants ADD COLUMN trial_ends_at TEXT;'); } catch (e)
 try { db.exec('ALTER TABLE tenants ADD COLUMN email TEXT;'); } catch (e) {}
 try { db.exec('ALTER TABLE tenants ADD COLUMN password_hash TEXT;'); } catch (e) {}
 try { db.exec('ALTER TABLE tenants ADD COLUMN allow_pickup INTEGER DEFAULT 1;'); } catch (e) {}
+try { db.exec('ALTER TABLE tenants ADD COLUMN cpf_cnpj TEXT;'); } catch (e) {}
 try { db.exec('ALTER TABLE drivers ADD COLUMN fee_per_delivery REAL DEFAULT 6.00;'); } catch (e) {}
 try { db.exec('ALTER TABLE drivers ADD COLUMN lat REAL DEFAULT -23.55052;'); } catch (e) {}
 try { db.exec('ALTER TABLE drivers ADD COLUMN lng REAL DEFAULT -46.633308;'); } catch (e) {}
@@ -1817,20 +1818,40 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' }));
         return;
       }
+
+      const rawCpfCnpj = String(data.cpfCnpj || data.creditCard?.cpfCnpj || tenant.cpf_cnpj || '').replace(/\D/g, '');
+      const hasAsaasSubKey = !!(process.env.ASAAS_SUPERADMIN_KEY || process.env.ASAAS_API_KEY);
+      if (rawCpfCnpj && rawCpfCnpj.length !== 11 && rawCpfCnpj.length !== 14) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'CPF/CNPJ inválido. Informe 11 dígitos (CPF) ou 14 dígitos (CNPJ).' }));
+        return;
+      }
+      if (hasAsaasSubKey && !rawCpfCnpj) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Informe um CPF (11 dígitos) ou CNPJ (14 dígitos) válido para gerar a cobrança no Asaas.' }));
+        return;
+      }
+      if (rawCpfCnpj && rawCpfCnpj !== tenant.cpf_cnpj) {
+        db.prepare('UPDATE tenants SET cpf_cnpj = ? WHERE slug = ?').run(rawCpfCnpj, slug);
+      }
+
+      const remoteIp = req.headers['cf-connecting-ip'] || String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket?.remoteAddress || null;
       const planPrice = cycle === 'YEARLY' ? PLAN_PRICING[planTier].yearly : PLAN_PRICING[planTier].monthly;
 
       const subRes = await asaas.createSubscription({
-        tenant,
+        tenant: { ...tenant, cpf_cnpj: rawCpfCnpj || tenant.cpf_cnpj },
         billingType,
         cycle,
         value: planPrice,
-        creditCard: data.creditCard || null
+        creditCard: data.creditCard || null,
+        cpfCnpj: rawCpfCnpj || null,
+        remoteIp
       });
 
-      // Se cartão de crédito for aprovado na hora
-      const isInstantApproved = billingType === 'CREDIT_CARD';
+      // Só ativa imediatamente quando o pagamento for confirmado de fato (ex.: cartão aprovado na hora)
+      const isInstantApproved = subRes.isApproved === true;
       const newStatus = isInstantApproved ? 'ACTIVE' : tenant.subscription_status;
-      const paidAt = isInstantApproved ? new Date().toISOString() : null;
+      const paidAt = isInstantApproved ? new Date().toISOString() : tenant.subscription_paid_at || null;
       const trialEnds = isInstantApproved ? null : tenant.trial_ends_at;
 
       db.prepare(`
@@ -1870,6 +1891,8 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({
         success: true,
         ...subRes,
+        isApproved: isInstantApproved,
+        pendingConfirmation: !isInstantApproved && billingType === 'CREDIT_CARD',
         plan_tier: planTier,
         plan_price: planPrice,
         subscriptionStatus: newStatus,

@@ -189,11 +189,12 @@ async function createPixCharge({ tenant, order, customer, apiKey = null }) {
 /**
  * Cria Assinatura Recorrente SaaS para o Restaurante (Mensal ou Anual)
  */
-async function createSubscription({ tenant, billingType = 'PIX', cycle = 'MONTHLY', value = 149.00, creditCard = null, apiKey = null }) {
+async function createSubscription({ tenant, billingType = 'PIX', cycle = 'MONTHLY', value = 149.00, creditCard = null, cpfCnpj = null, remoteIp = null, apiKey = null }) {
   const token = apiKey || process.env.ASAAS_SUPERADMIN_KEY || process.env.ASAAS_API_KEY;
   const subscriptionId = 'sub_' + (token ? '' : 'sbx_') + Date.now();
   const paymentId = 'pay_' + (token ? '' : 'sbx_') + Date.now();
   const dueDateStr = getSaoPauloDateStr(1);
+  const cleanCpfCnpj = String(cpfCnpj || creditCard?.cpfCnpj || tenant?.cpf_cnpj || '').replace(/\D/g, '');
 
   if (IS_ASAAS_PROD && !token) {
     const err = new Error('Chave Asaas SaaS não configurada para assinaturas em produção.');
@@ -208,7 +209,7 @@ async function createSubscription({ tenant, billingType = 'PIX', cycle = 'MONTHL
         name: tenant.name || 'Restaurante Parceiro',
         email: tenant.email || `contato@${tenant.slug}.com`,
         phone: tenant.phone,
-        cpfCnpj: creditCard?.cpfCnpj || tenant.cpf_cnpj || null,
+        cpfCnpj: cleanCpfCnpj || null,
         postalCode: tenant.cep || '01310-100',
         address: tenant.address || 'São Paulo - SP'
       }, token);
@@ -225,39 +226,51 @@ async function createSubscription({ tenant, billingType = 'PIX', cycle = 'MONTHL
       };
 
       if (billingType === 'CREDIT_CARD' && creditCard) {
-        subPayload.creditCard = creditCard;
+        const cleanCep = String(creditCard.postalCode || tenant.cep || '').replace(/\D/g, '') || '01310100';
+        const addrMatch = String(tenant.address || '').match(/\b(\d{1,5})\b/);
+        const addressNumber = String(creditCard.addressNumber || (addrMatch ? addrMatch[1] : 'S/N')).trim();
+        subPayload.creditCard = {
+          holderName: String(creditCard.holderName || '').trim(),
+          number: String(creditCard.number || '').replace(/\D/g, ''),
+          expiryMonth: String(creditCard.expiryMonth || '').replace(/\D/g, '').padStart(2, '0').slice(0, 2),
+          expiryYear: String(creditCard.expiryYear || '').replace(/\D/g, '').slice(0, 4),
+          ccv: String(creditCard.ccv || '').replace(/\D/g, '').slice(0, 4)
+        };
         subPayload.creditCardHolderInfo = {
-          name: creditCard.holderName || tenant.name,
+          name: subPayload.creditCard.holderName || tenant.name,
           email: tenant.email || `contato@${tenant.slug}.com`,
-          cpfCnpj: creditCard.cpfCnpj || '00000000000',
-          postalCode: tenant.cep || '01310-100',
-          addressNumber: '100',
+          cpfCnpj: cleanCpfCnpj,
+          postalCode: cleanCep,
+          addressNumber,
           phone: (tenant.phone || '').replace(/\D/g, '') || '11999998888'
         };
+        if (remoteIp) subPayload.remoteIp = remoteIp;
       }
 
       const subscription = await asaasRequest('/subscriptions', 'POST', subPayload, token);
+      const paymentsList = await asaasRequest(`/subscriptions/${subscription.id}/payments`, 'GET', null, token);
+      const firstPayment = paymentsList?.data?.[0] || null;
+      const firstPaymentStatus = String(firstPayment?.status || '').toUpperCase();
+      const isApproved = ['CONFIRMED', 'RECEIVED', 'RECEIVED_IN_CASH'].includes(firstPaymentStatus);
 
       let pixData = null;
-      if (billingType === 'PIX') {
-        const paymentsList = await asaasRequest(`/subscriptions/${subscription.id}/payments`, 'GET', null, token);
-        const firstPayment = paymentsList.data && paymentsList.data[0];
-        if (firstPayment) {
-          const qrData = await asaasRequest(`/payments/${firstPayment.id}/pixQrCode`, 'GET', null, token);
-          pixData = {
-            paymentId: firstPayment.id,
-            pixPayload: qrData.payload,
-            pixQrCodeUrl: qrData.encodedImage
-              ? `data:image/png;base64,${qrData.encodedImage}`
-              : `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(qrData.payload)}`
-          };
-        }
+      if (billingType === 'PIX' && firstPayment) {
+        const qrData = await asaasRequest(`/payments/${firstPayment.id}/pixQrCode`, 'GET', null, token);
+        pixData = {
+          paymentId: firstPayment.id,
+          pixPayload: qrData.payload,
+          pixQrCodeUrl: qrData.encodedImage
+            ? `data:image/png;base64,${qrData.encodedImage}`
+            : `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(qrData.payload)}`
+        };
       }
 
       return {
         isLiveAsaas: true,
         subscriptionId: subscription.id,
-        paymentId: pixData?.paymentId || paymentId,
+        paymentId: firstPayment?.id || pixData?.paymentId || paymentId,
+        paymentStatus: firstPaymentStatus || 'PENDING',
+        isApproved,
         billingType,
         cycle,
         value,
@@ -266,10 +279,10 @@ async function createSubscription({ tenant, billingType = 'PIX', cycle = 'MONTHL
         pixQrCodeUrl: pixData?.pixQrCodeUrl
       };
     } catch (err) {
-      if (IS_ASAAS_PROD) {
+      if (IS_ASAAS_PROD || (err?.status >= 400 && err?.status < 500)) {
         const msg = err?.data?.errors?.[0]?.description || err.message || 'Falha no gateway Asaas.';
         const prodErr = new Error(`Erro ao criar assinatura no Asaas: ${msg}`);
-        prodErr.statusCode = 502;
+        prodErr.statusCode = err?.status && err.status >= 400 && err.status < 500 ? 400 : 502;
         throw prodErr;
       }
       console.warn('Erro ao criar assinatura no Asaas Sandbox, caindo para Mock Sandbox:', err);
@@ -290,6 +303,8 @@ async function createSubscription({ tenant, billingType = 'PIX', cycle = 'MONTHL
     isLiveAsaas: false,
     subscriptionId,
     paymentId,
+    paymentStatus: billingType === 'CREDIT_CARD' ? 'CONFIRMED' : 'PENDING',
+    isApproved: billingType === 'CREDIT_CARD',
     billingType,
     cycle,
     value,
