@@ -25,6 +25,13 @@
   <script src="https://unpkg.com/framer-motion@10.16.4/dist/framer-motion.js"></script>
 
   <style>
+    :root {
+      --kds-brand: #dc2626;
+      --kds-brand-on: #ffffff;
+      --kds-brand-dark-ui: #f87171;
+    }
+    .kds-brand-pill { background-color: var(--kds-brand, #dc2626) !important; }
+    .kds-brand-text-on { color: var(--kds-brand-on, #ffffff) !important; }
     body {
       font-family: 'Inter', sans-serif;
       -webkit-tap-highlight-color: transparent;
@@ -386,6 +393,24 @@
           .then(cfg => { if (cfg) setPublicConfig(cfg); })
           .catch(() => {});
       }, []);
+
+      useEffect(() => {
+        const themeMap = {
+          ruby_ifood: { brand: '#CC1D24', on: '#FFFFFF', darkUi: '#F87171' },
+          brasa_burger: { brand: '#C2410C', on: '#FFFFFF', darkUi: '#FB923C' },
+          acai_roxo: { brand: '#7E22CE', on: '#FFFFFF', darkUi: '#C084FC' },
+          verde_natural: { brand: '#15803D', on: '#FFFFFF', darkUi: '#4ADE80' },
+          oceano_azul: { brand: '#0369A1', on: '#FFFFFF', darkUi: '#38BDF8' },
+          sushi_gourmet: { brand: '#D4AF37', on: '#111827', darkUi: '#FBBF24' },
+          cafe_bistro: { brand: '#78350F', on: '#FFFFFF', darkUi: '#F59E0B' },
+          rosa_doceria: { brand: '#BE185D', on: '#FFFFFF', darkUi: '#F472B6' }
+        };
+        const t = themeMap[store?.theme_id || 'ruby_ifood'] || themeMap.ruby_ifood;
+        const root = document.documentElement.style;
+        root.setProperty('--kds-brand', t.brand);
+        root.setProperty('--kds-brand-on', t.on);
+        root.setProperty('--kds-brand-dark-ui', t.darkUi);
+      }, [store?.theme_id]);
 
       const currentPlanTier = (store && store.plan_tier) ? store.plan_tier.toUpperCase() : 'PRO';
 
@@ -1070,13 +1095,13 @@
               <button
                 onClick={() => { setActiveTab('kanban'); setIsManagementOpen(false); }}
                 className={`relative px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 ${
-                  activeTab === 'kanban' ? 'text-white' : 'text-slate-400 hover:text-slate-200'
+                  activeTab === 'kanban' ? 'kds-brand-text-on' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 {activeTab === 'kanban' && (
                   <motion.div
                     layoutId="activeTabPill"
-                    className="absolute inset-0 bg-red-600 rounded-xl shadow-md shadow-red-950/50"
+                    className="absolute inset-0 kds-brand-pill rounded-xl shadow-md"
                     transition={{ type: "spring", bounce: 0.2, duration: 0.4 }}
                   />
                 )}
@@ -1084,7 +1109,7 @@
                   <i className="fa-solid fa-table-columns text-sm"></i>
                   <span>KDS Cozinha</span>
                   {newOrdersCount > 0 && (
-                    <span className="bg-white text-red-600 px-1.5 py-0.2 rounded-full text-[10px] font-extrabold animate-pulse">
+                    <span className="bg-white text-slate-900 px-1.5 py-0.2 rounded-full text-[10px] font-extrabold animate-pulse">
                       {newOrdersCount}
                     </span>
                   )}
@@ -1098,18 +1123,18 @@
                 id="btn-tab-tables"
                 onClick={() => handleTabNavigation('tables')}
                 className={`relative px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 ${
-                  activeTab === 'tables' ? 'text-white' : 'text-slate-400 hover:text-slate-200'
+                  activeTab === 'tables' ? 'kds-brand-text-on' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 {activeTab === 'tables' && (
                   <motion.div
                     layoutId="activeTabPill"
-                    className="absolute inset-0 bg-red-600 rounded-xl shadow-md shadow-red-950/50"
+                    className="absolute inset-0 kds-brand-pill rounded-xl shadow-md"
                     transition={{ type: "spring", bounce: 0.2, duration: 0.4 }}
                   />
                 )}
                 <span className="relative z-10 flex items-center gap-1.5">
-                  <i className="fa-solid fa-utensils text-sm text-purple-400"></i>
+                  <i className="fa-solid fa-utensils text-sm"></i>
                   <span>Mesas & Salão</span>
                   {(diningTables || []).filter(t => t.status !== 'AVAILABLE').length > 0 && (
                     <span className="bg-purple-500 text-white px-1.5 py-0.2 rounded-full text-[10px] font-extrabold animate-pulse">
@@ -1124,18 +1149,18 @@
                 id="btn-tab-map"
                 onClick={() => handleTabNavigation('map')}
                 className={`relative px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 ${
-                  activeTab === 'map' ? 'text-white' : 'text-slate-400 hover:text-slate-200'
+                  activeTab === 'map' ? 'kds-brand-text-on' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 {activeTab === 'map' && (
                   <motion.div
                     layoutId="activeTabPill"
-                    className="absolute inset-0 bg-red-600 rounded-xl shadow-md shadow-red-950/50"
+                    className="absolute inset-0 kds-brand-pill rounded-xl shadow-md"
                     transition={{ type: "spring", bounce: 0.2, duration: 0.4 }}
                   />
                 )}
                 <span className="relative z-10 flex items-center gap-1.5">
-                  <i className="fa-solid fa-map-location-dot text-sm text-blue-400"></i>
+                  <i className="fa-solid fa-map-location-dot text-sm"></i>
                   <span>Mapa & Rotas</span>
                 </span>
               </button>
@@ -1145,18 +1170,18 @@
                 id="btn-tab-drivers"
                 onClick={() => handleTabNavigation('drivers')}
                 className={`relative px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 ${
-                  activeTab === 'drivers' ? 'text-white' : 'text-slate-400 hover:text-slate-200'
+                  activeTab === 'drivers' ? 'kds-brand-text-on' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 {activeTab === 'drivers' && (
                   <motion.div
                     layoutId="activeTabPill"
-                    className="absolute inset-0 bg-red-600 rounded-xl shadow-md shadow-red-950/50"
+                    className="absolute inset-0 kds-brand-pill rounded-xl shadow-md"
                     transition={{ type: "spring", bounce: 0.2, duration: 0.4 }}
                   />
                 )}
                 <span className="relative z-10 flex items-center gap-1.5">
-                  <i className="fa-solid fa-motorcycle text-sm text-orange-400"></i>
+                  <i className="fa-solid fa-motorcycle text-sm"></i>
                   <span>Motoboys</span>
                   <span className="bg-slate-800 text-slate-300 px-1.5 py-0.2 rounded-full text-[10px]">
                     {(drivers || []).length}
@@ -1169,18 +1194,18 @@
                 id="btn-tab-settlement"
                 onClick={() => handleTabNavigation('settlement')}
                 className={`relative px-3.5 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 ${
-                  activeTab === 'settlement' ? 'text-white' : 'text-slate-400 hover:text-slate-200'
+                  activeTab === 'settlement' ? 'kds-brand-text-on' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 {activeTab === 'settlement' && (
                   <motion.div
                     layoutId="activeTabPill"
-                    className="absolute inset-0 bg-red-600 rounded-xl shadow-md shadow-red-950/50"
+                    className="absolute inset-0 kds-brand-pill rounded-xl shadow-md"
                     transition={{ type: "spring", bounce: 0.2, duration: 0.4 }}
                   />
                 )}
                 <span className="relative z-10 flex items-center gap-1.5">
-                  <i className="fa-solid fa-receipt text-sm text-emerald-400"></i>
+                  <i className="fa-solid fa-receipt text-sm"></i>
                   <span>Acerto</span>
                 </span>
               </button>
