@@ -69,6 +69,38 @@
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
     .cv-auto-item { content-visibility: auto; contain-intrinsic-size: 112px; }
+    html[data-theme="sushi_gourmet"] .bg-white,
+    html[data-theme="sushi_gourmet"] .bg-slate-50,
+    html[data-theme="sushi_gourmet"] .bg-gray-50 {
+      background-color: var(--bg-surface) !important;
+      color: var(--text-primary);
+    }
+    html[data-theme="sushi_gourmet"] .bg-gray-100 {
+      background-color: var(--bg-elevated) !important;
+    }
+    html[data-theme="sushi_gourmet"] .text-gray-900,
+    html[data-theme="sushi_gourmet"] .text-gray-800,
+    html[data-theme="sushi_gourmet"] .text-slate-900,
+    html[data-theme="sushi_gourmet"] .text-slate-800 {
+      color: var(--text-primary) !important;
+    }
+    html[data-theme="sushi_gourmet"] .text-gray-700,
+    html[data-theme="sushi_gourmet"] .text-gray-600,
+    html[data-theme="sushi_gourmet"] .text-gray-500 {
+      color: var(--text-muted) !important;
+    }
+    html[data-theme="sushi_gourmet"] .border-gray-100,
+    html[data-theme="sushi_gourmet"] .border-gray-200,
+    html[data-theme="sushi_gourmet"] .border-gray-300 {
+      border-color: var(--border-subtle) !important;
+    }
+    html[data-theme="sushi_gourmet"] input,
+    html[data-theme="sushi_gourmet"] select,
+    html[data-theme="sushi_gourmet"] textarea {
+      background-color: var(--bg-elevated) !important;
+      color: var(--text-primary) !important;
+      border-color: var(--border-subtle) !important;
+    }
   </style>
 </head>
 <body class="bg-app text-[var(--text-primary)] pb-36">
@@ -95,7 +127,9 @@
     };
 
     function applyStoreTheme(themeId) {
-      const t = STORE_THEMES[themeId] || STORE_THEMES.ruby_ifood;
+      const resolvedId = STORE_THEMES[themeId] ? themeId : 'ruby_ifood';
+      const t = STORE_THEMES[resolvedId];
+      document.documentElement.dataset.theme = resolvedId;
       const root = document.documentElement.style;
       root.setProperty('--bg-app', t.bgApp);
       root.setProperty('--bg-surface', t.bgSurface);
@@ -553,7 +587,7 @@
       }
 
       return (
-        <div className="max-w-md mx-auto min-h-screen bg-gray-50 flex flex-col relative shadow-xl">
+        <div className="max-w-md mx-auto min-h-screen bg-app flex flex-col relative shadow-xl">
           
           {store?.subscription_status === 'SUSPENDED' && (
             <div className="bg-amber-500 text-slate-950 px-4 py-2 text-[11px] font-extrabold text-center flex items-center justify-center gap-2 z-30 shadow-sm">
@@ -1781,11 +1815,11 @@
                 <label 
                   onClick={() => setPaymentMethod('PIX')}
                   className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition ${
-                    paymentMethod === 'PIX' ? 'bg-red-50 border-red-500 shadow-sm' : 'border-gray-200'
+                    paymentMethod === 'PIX' ? 'bg-brand-soft border-brand shadow-sm' : 'border-gray-200'
                   }`}
                 >
                   <div className="flex items-center gap-2.5">
-                    <input type="radio" checked={paymentMethod === 'PIX'} onChange={() => {}} className="text-red-600" />
+                    <input type="radio" checked={paymentMethod === 'PIX'} onChange={() => {}} className="text-brand" />
                     <div>
                       <p className="text-xs font-bold text-gray-900 flex items-center gap-1.5">
                         <span>PIX Instantâneo (Asaas)</span>
@@ -1801,11 +1835,11 @@
                 <label 
                   onClick={() => setPaymentMethod('DINHEIRO')}
                   className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition ${
-                    paymentMethod === 'DINHEIRO' ? 'bg-red-50 border-red-500 shadow-sm' : 'border-gray-200'
+                    paymentMethod === 'DINHEIRO' ? 'bg-brand-soft border-brand shadow-sm' : 'border-gray-200'
                   }`}
                 >
                   <div className="flex items-center gap-2.5">
-                    <input type="radio" checked={paymentMethod === 'DINHEIRO'} onChange={() => {}} className="text-red-600" />
+                    <input type="radio" checked={paymentMethod === 'DINHEIRO'} onChange={() => {}} className="text-brand" />
                     <div>
                       <p className="text-xs font-bold text-gray-900">
                         {deliveryMode === 'PICKUP' ? 'Dinheiro no Balcão' : 'Dinheiro na Entrega'}
@@ -1820,11 +1854,11 @@
                 <label 
                   onClick={() => setPaymentMethod('CARTAO_ENTREGA')}
                   className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition ${
-                    paymentMethod === 'CARTAO_ENTREGA' ? 'bg-red-50 border-red-500 shadow-sm' : 'border-gray-200'
+                    paymentMethod === 'CARTAO_ENTREGA' ? 'bg-brand-soft border-brand shadow-sm' : 'border-gray-200'
                   }`}
                 >
                   <div className="flex items-center gap-2.5">
-                    <input type="radio" checked={paymentMethod === 'CARTAO_ENTREGA'} onChange={() => {}} className="text-red-600" />
+                    <input type="radio" checked={paymentMethod === 'CARTAO_ENTREGA'} onChange={() => {}} className="text-brand" />
                     <div>
                       <p className="text-xs font-bold text-gray-900">
                         {deliveryMode === 'PICKUP' ? 'Cartão no Balcão' : 'Cartão na Entrega'}

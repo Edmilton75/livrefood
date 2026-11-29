@@ -1040,9 +1040,25 @@
                   </button>
                 </div>
                 <span className="text-[11px] text-slate-400 mt-1 font-medium flex items-center gap-1.5">
-                  <span className="text-slate-500 font-mono text-[10px]">/{tenantSlug}</span>
+                  <span
+                    className="font-mono text-[10px] font-bold px-1.5 py-0.2 rounded bg-slate-950/70 border border-slate-800"
+                    style={{
+                      color: ({
+                        ruby_ifood: '#F87171',
+                        brasa_burger: '#FB923C',
+                        acai_roxo: '#C084FC',
+                        verde_natural: '#4ADE80',
+                        oceano_azul: '#38BDF8',
+                        sushi_gourmet: '#FBBF24',
+                        cafe_bistro: '#F59E0B',
+                        rosa_doceria: '#F472B6'
+                      })[store?.theme_id || 'ruby_ifood'] || '#F87171'
+                    }}
+                  >
+                    /{tenantSlug}
+                  </span>
                   <span>•</span>
-                  <span>KDS & Expedição</span>
+                  <span>KDS &amp; Expedição</span>
                 </span>
               </div>
             </div>
