@@ -19,52 +19,30 @@ function getSaoPauloDateStr(daysOffset = 0) {
 /**
  * Função utilitária para requisições HTTPS à API do Asaas
  */
-function asaasRequest(endpoint, method = 'GET', data = null, apiKey = null) {
-  return new Promise((resolve, reject) => {
-    const key = apiKey || process.env.ASAAS_API_KEY;
-    if (!key) {
-      const err = new Error('ASAAS_API_KEY não configurada');
-      err.statusCode = 503;
-      return reject(err);
-    }
+async function asaasRequest(endpoint, method = 'GET', data = null, apiKey = null, timeoutMs = 20000) {
+  const key = apiKey || process.env.ASAAS_API_KEY;
+  if (!key) {
+    const err = new Error('ASAAS_API_KEY não configurada');
+    err.statusCode = 503;
+    throw err;
+  }
 
-    const url = new URL(`${ASAAS_BASE_URL}${endpoint}`);
-    const options = {
-      method,
-      timeout: 5000,
-      headers: {
-        'Content-Type': 'application/json',
-        'access_token': key
-      }
-    };
-
-    const req = https.request(url, options, (res) => {
-      let body = '';
-      res.on('data', chunk => body += chunk);
-      res.on('end', () => {
-        try {
-          const parsed = JSON.parse(body);
-          if (res.statusCode >= 200 && res.statusCode < 300) {
-            resolve(parsed);
-          } else {
-            reject({ status: res.statusCode, data: parsed });
-          }
-        } catch (e) {
-          reject({ status: res.statusCode, body });
-        }
-      });
-    });
-
-    req.on('timeout', () => {
-      req.destroy(new Error('Timeout na API Asaas (5s)'));
-    });
-    req.on('error', reject);
-
-    if (data) {
-      req.write(JSON.stringify(data));
-    }
-    req.end();
+  const res = await fetch(`${ASAAS_BASE_URL}${endpoint}`, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': 'LivreFood-SaaS/1.0',
+      'access_token': key
+    },
+    body: data ? JSON.stringify(data) : undefined,
+    signal: AbortSignal.timeout(timeoutMs)
   });
+
+  const text = await res.text();
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch {}
+  if (res.ok) return parsed;
+  throw { status: res.status, data: parsed, body: text };
 }
 
 async function findOrCreateAsaasCustomer({ name, phone, email = null, cpfCnpj = null, postalCode = null, address = null }, token) {
@@ -145,16 +123,32 @@ async function createPixCharge({ tenant, order, customer, apiKey = null }) {
       };
 
       const payment = await asaasRequest('/payments', 'POST', paymentPayload, token);
-      const qrData = await asaasRequest(`/payments/${payment.id}/pixQrCode`, 'GET', null, token);
+      let qrData = null;
+      try {
+        qrData = await asaasRequest(`/payments/${payment.id}/pixQrCode`, 'GET', null, token, 8000);
+      } catch (qrErr) {
+        if (IS_ASAAS_PROD) throw qrErr;
+        console.warn('Timeout/erro ao obter pixQrCode no Sandbox, mantendo paymentId real:', qrErr?.message || qrErr);
+      }
+
+      const fallbackPayload = generateMockEmvPix({
+        tenantName: tenant?.name,
+        orderNumber: order.order_number,
+        amount: order.total,
+        txid: payment.id
+      });
+      const pixPayload = qrData?.payload || fallbackPayload;
+      const pixQrCodeUrl = qrData?.encodedImage
+        ? `data:image/png;base64,${qrData.encodedImage}`
+        : `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(pixPayload)}`;
 
       return {
         isLiveAsaas: true,
         paymentId: payment.id,
-        pixPayload: qrData.payload,
-        pixQrCodeUrl: qrData.encodedImage
-          ? `data:image/png;base64,${qrData.encodedImage}`
-          : `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(qrData.payload)}`,
-        expirationDate: qrData.expirationDate
+        invoiceUrl: payment.invoiceUrl || null,
+        pixPayload,
+        pixQrCodeUrl,
+        expirationDate: qrData?.expirationDate || new Date(Date.now() + 15 * 60 * 1000).toISOString()
       };
     } catch (err) {
       if (IS_ASAAS_PROD) {
@@ -255,13 +249,27 @@ async function createSubscription({ tenant, billingType = 'PIX', cycle = 'MONTHL
 
       let pixData = null;
       if (billingType === 'PIX' && firstPayment) {
-        const qrData = await asaasRequest(`/payments/${firstPayment.id}/pixQrCode`, 'GET', null, token);
+        let qrData = null;
+        try {
+          qrData = await asaasRequest(`/payments/${firstPayment.id}/pixQrCode`, 'GET', null, token, 8000);
+        } catch (qrErr) {
+          if (IS_ASAAS_PROD) throw qrErr;
+          console.warn('Timeout/erro ao obter pixQrCode da assinatura no Sandbox, mantendo IDs reais:', qrErr?.message || qrErr);
+        }
+        const fallbackPayload = generateMockEmvPix({
+          tenantName: `PLANO ${tenant.name || 'LIVREFOOD'}`,
+          orderNumber: Math.floor(100 + Math.random() * 900),
+          amount: value,
+          txid: firstPayment.id
+        });
+        const pixPayload = qrData?.payload || fallbackPayload;
         pixData = {
           paymentId: firstPayment.id,
-          pixPayload: qrData.payload,
-          pixQrCodeUrl: qrData.encodedImage
+          invoiceUrl: firstPayment.invoiceUrl || null,
+          pixPayload,
+          pixQrCodeUrl: qrData?.encodedImage
             ? `data:image/png;base64,${qrData.encodedImage}`
-            : `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(qrData.payload)}`
+            : `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(pixPayload)}`
         };
       }
 
@@ -269,6 +277,7 @@ async function createSubscription({ tenant, billingType = 'PIX', cycle = 'MONTHL
         isLiveAsaas: true,
         subscriptionId: subscription.id,
         paymentId: firstPayment?.id || pixData?.paymentId || paymentId,
+        invoiceUrl: firstPayment?.invoiceUrl || pixData?.invoiceUrl || null,
         paymentStatus: firstPaymentStatus || 'PENDING',
         isApproved,
         billingType,
