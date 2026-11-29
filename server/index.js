@@ -3691,7 +3691,11 @@ const server = http.createServer(async (req, res) => {
               }));
               return;
             }
-            if (distanceKm <= 3) deliveryFee = 5.00;
+            const radiusZones = db.prepare('SELECT * FROM delivery_zones WHERE tenant_slug = ? AND is_active = 1 AND radius_km IS NOT NULL AND radius_km > 0 ORDER BY radius_km ASC').all(slug);
+            const matchedRadius = radiusZones.find(z => distanceKm <= Number(z.radius_km));
+            if (matchedRadius) {
+              deliveryFee = Number(matchedRadius.fee);
+            } else if (distanceKm <= 3) deliveryFee = 5.00;
             else if (distanceKm <= 7) deliveryFee = 8.00;
             else if (distanceKm <= 12) deliveryFee = 12.00;
             else deliveryFee = 16.00;

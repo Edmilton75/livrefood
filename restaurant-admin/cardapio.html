@@ -287,13 +287,22 @@
         }
 
         try {
+          let preservedOptions = undefined;
+          if (editingProduct && editingProduct.options_json) {
+            try {
+              preservedOptions = typeof editingProduct.options_json === 'string'
+                ? JSON.parse(editingProduct.options_json)
+                : editingProduct.options_json;
+            } catch (err) {}
+          }
           const payload = {
             id: editingProduct ? editingProduct.id : undefined,
             name: formData.name.trim(),
             category: formData.category.trim().toLowerCase(),
             price: parseFloat(formData.price),
             description: formData.description.trim(),
-            image_url: formData.image_url.trim() || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80'
+            image_url: formData.image_url.trim() || 'https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=400&q=80',
+            ...(preservedOptions !== undefined ? { options: preservedOptions } : {})
           };
 
           const res = await authFetch(`/api/${tenantSlug}/products`, {

@@ -6603,7 +6603,7 @@
                     return groups.map((grp, gIdx) => (
                       <div key={gIdx} className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-800">
                         <div className="flex justify-between items-center mb-1.5">
-                          <span className="text-xs font-bold text-slate-200">{grp.title}</span>
+                          <span className="text-xs font-bold text-slate-200">{grp.name || grp.title}</span>
                           <span className="text-[10px] text-slate-500 font-medium">
                             {grp.required ? 'Obrigatório' : 'Opcional'}
                           </span>
