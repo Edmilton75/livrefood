@@ -263,6 +263,11 @@ try { db.exec('ALTER TABLE tenants ADD COLUMN email TEXT;'); } catch (e) {}
 try { db.exec('ALTER TABLE tenants ADD COLUMN password_hash TEXT;'); } catch (e) {}
 try { db.exec('ALTER TABLE tenants ADD COLUMN allow_pickup INTEGER DEFAULT 1;'); } catch (e) {}
 try { db.exec('ALTER TABLE tenants ADD COLUMN cpf_cnpj TEXT;'); } catch (e) {}
+try { db.exec("ALTER TABLE tenants ADD COLUMN theme_id TEXT DEFAULT 'ruby_ifood';"); } catch (e) {}
+try { db.exec('ALTER TABLE delivery_zones ADD COLUMN radius_km REAL;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN rating INTEGER;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN rating_comment TEXT;'); } catch (e) {}
+try { db.exec('ALTER TABLE orders ADD COLUMN rated_at TEXT;'); } catch (e) {}
 try { db.exec('ALTER TABLE drivers ADD COLUMN fee_per_delivery REAL DEFAULT 6.00;'); } catch (e) {}
 try { db.exec('ALTER TABLE drivers ADD COLUMN lat REAL DEFAULT -23.55052;'); } catch (e) {}
 try { db.exec('ALTER TABLE drivers ADD COLUMN lng REAL DEFAULT -46.633308;'); } catch (e) {}
@@ -567,6 +572,7 @@ function sanitizeTenant(t, { includeEmail = false } = {}) {
   } = t;
   if (includeEmail && email) safe.email = email;
   if (!safe.plan_tier) safe.plan_tier = 'PRO';
+  if (!safe.theme_id) safe.theme_id = 'ruby_ifood';
   return safe;
 }
 
@@ -636,8 +642,11 @@ function getAuthoritativeOptionGroups(product) {
       { id: 'caldas', name: 'Acompanhamentos & Caldas', items: [{ id: 'c_1', name: 'Leite Ninho em Pó', price: 0 }, { id: 'c_2', name: 'Leite Condensado', price: 0 }, { id: 'c_3', name: 'Nutella Pura Extra', price: 5.00 }, { id: 'c_4', name: 'Paçoca Rolha', price: 0 }] }
     ];
   }
+  if (cat.includes('bebida') || cat.includes('refri') || cat.includes('suco') || nm.includes('coca') || nm.includes('guaran') || nm.includes('água') || nm.includes('agua') || nm.includes('cerveja') || nm.includes('milk')) {
+    return [];
+  }
   return [
-    { id: 'obs_extras', name: 'Acompanhamentos Opcionais', items: [{ id: 'ge_1', name: 'Talheres e Guardanapos', price: 0 }, { id: 'ge_2', name: 'Sachês de Molho Extra', price: 1.50 }] }
+    { id: 'obs_extras', name: 'Acompanhamentos Opcionais', items: [{ id: 'ge_2', name: 'Sachês de Molho Extra', price: 1.50 }] }
   ];
 }
 
@@ -1639,6 +1648,9 @@ const server = http.createServer(async (req, res) => {
         payment_status: order.payment_status,
         status: order.status,
         driver_id: order.driver_id,
+        rating: order.rating || null,
+        rating_comment: order.rating_comment || null,
+        rated_at: order.rated_at || null,
         created_at: order.created_at
       };
 
@@ -1655,6 +1667,55 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Erro ao rastrear pedido: ' + err.message }));
+    }
+    return;
+  }
+
+  // POST /api/:slug/orders/:id/rate (Avaliação pós-entrega 1 a 5 estrelas + comentário)
+  const rateOrderMatch = pathname.match(/^\/api\/([a-z0-9-]+)\/orders\/([a-zA-Z0-9_-]+)\/rate$/);
+  if (rateOrderMatch && method === 'POST') {
+    const slug = rateOrderMatch[1];
+    const orderId = rateOrderMatch[2];
+    try {
+      const order = db.prepare('SELECT * FROM orders WHERE tenant_slug = ? AND id = ?').get(slug, orderId);
+      if (!order) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Pedido não encontrado.' }));
+        return;
+      }
+      if (order.status !== 'DELIVERED') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'A avaliação só fica disponível após a entrega do pedido.' }));
+        return;
+      }
+      const sess = getSessionFromReq(req);
+      const orderDigits = String(order.customer_phone || '').replace(/\D/g, '');
+      if (sess && sess.type === 'CUSTOMER' && sess.subject !== orderDigits) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Você não tem permissão para avaliar este pedido.' }));
+        return;
+      }
+      if (order.rating && (!sess || (sess.type !== 'CUSTOMER' && sess.type !== 'TENANT' && sess.type !== 'SUPERADMIN'))) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Este pedido já foi avaliado.' }));
+        return;
+      }
+      const data = await parseJsonBody(req);
+      const rating = parseInt(data.rating, 10);
+      if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Informe uma nota de 1 a 5 estrelas.' }));
+        return;
+      }
+      const comment = String(data.comment || '').trim().slice(0, 500);
+      const ratedAt = new Date().toISOString();
+      db.prepare('UPDATE orders SET rating = ?, rating_comment = ?, rated_at = ? WHERE id = ?').run(rating, comment || null, ratedAt, order.id);
+      broadcastEvent('ORDER_RATED', { orderId: order.id, orderNumber: order.order_number, rating, rating_comment: comment || null, rated_at: ratedAt }, slug);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, rating, rating_comment: comment || null, rated_at: ratedAt }));
+    } catch (err) {
+      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err.message }));
     }
     return;
   }
@@ -2021,9 +2082,18 @@ const server = http.createServer(async (req, res) => {
       let estimatedTime = matchedZone ? matchedZone.estimated_time : '30-45 min';
       let minOrder = matchedZone ? Number(matchedZone.min_order || 0) : 0;
 
-      // Se temos distância real e não casou bairro exato, calcular faixa por km estilo 99Food/iFood
+      // Se temos distância real e não casou bairro exato, tentar zonas configuradas por raio (radius_km) e depois faixas padrão
       if (!matchedZone && distanceKm !== null) {
-        if (distanceKm <= 3) { fee = 5.00; estimatedTime = '20-30 min'; }
+        const radiusZone = zones
+          .filter(z => Number(z.radius_km) > 0)
+          .sort((a, b) => Number(a.radius_km) - Number(b.radius_km))
+          .find(z => distanceKm <= Number(z.radius_km));
+        if (radiusZone) {
+          matchedZone = radiusZone;
+          fee = Number(radiusZone.fee);
+          estimatedTime = radiusZone.estimated_time || '30-45 min';
+          minOrder = Number(radiusZone.min_order || 0);
+        } else if (distanceKm <= 3) { fee = 5.00; estimatedTime = '20-30 min'; }
         else if (distanceKm <= 7) { fee = 8.00; estimatedTime = '30-40 min'; }
         else if (distanceKm <= 12) { fee = 12.00; estimatedTime = '40-50 min'; }
         else { fee = 16.00; estimatedTime = '50-65 min'; }
@@ -2072,16 +2142,18 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const zoneId = 'z_' + Date.now();
+      const parsedRadius = data.radius_km !== undefined && data.radius_km !== null && data.radius_km !== '' ? parseFloat(data.radius_km) : null;
       db.prepare(`
-        INSERT INTO delivery_zones (id, tenant_slug, name, fee, min_order, estimated_time, is_active)
-        VALUES (?, ?, ?, ?, ?, ?, 1)
+        INSERT INTO delivery_zones (id, tenant_slug, name, fee, min_order, estimated_time, radius_km, is_active)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
       `).run(
         zoneId,
         slug,
         data.name.trim(),
         parseFloat(data.fee) || 5.00,
         parseFloat(data.min_order) || 20.00,
-        data.estimated_time || '30-45 min'
+        data.estimated_time || '30-45 min',
+        Number.isFinite(parsedRadius) && parsedRadius > 0 ? parsedRadius : null
       );
       const created = db.prepare('SELECT * FROM delivery_zones WHERE id = ?').get(zoneId);
       broadcastEvent('ZONE_UPDATED', created, slug);
@@ -2781,6 +2853,10 @@ const server = http.createServer(async (req, res) => {
       const logoUrl = data.logo_url !== undefined ? (sanitizeImageUrl(data.logo_url) || tenant.logo_url) : tenant.logo_url;
       const bannerUrl = data.banner_url !== undefined ? (sanitizeImageUrl(data.banner_url) || tenant.banner_url) : tenant.banner_url;
       const allowPickup = data.allow_pickup !== undefined ? (data.allow_pickup ? 1 : 0) : tenant.allow_pickup;
+      const VALID_THEMES = ['ruby_ifood', 'brasa_burger', 'acai_roxo', 'verde_natural', 'oceano_azul', 'sushi_gourmet', 'cafe_bistro', 'rosa_doceria'];
+      const themeId = data.theme_id !== undefined && VALID_THEMES.includes(String(data.theme_id).trim())
+        ? String(data.theme_id).trim()
+        : (tenant.theme_id || 'ruby_ifood');
 
       let cep = data.cep !== undefined ? String(data.cep).trim() : (tenant.cep || '');
       let address = data.address !== undefined ? String(data.address).trim() : (tenant.address || '');
@@ -2802,9 +2878,9 @@ const server = http.createServer(async (req, res) => {
       db.prepare(`
         UPDATE tenants
         SET name = ?, phone = ?, segment = ?, cep = ?, address = ?, lat = ?, lng = ?,
-            logo_url = ?, banner_url = ?, allow_pickup = ?
+            logo_url = ?, banner_url = ?, allow_pickup = ?, theme_id = ?
         WHERE slug = ?
-      `).run(name, phone, segment, cep, address, lat, lng, logoUrl, bannerUrl, allowPickup, slug);
+      `).run(name, phone, segment, cep, address, lat, lng, logoUrl, bannerUrl, allowPickup, themeId, slug);
 
       const updated = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       const safeUpdated = sanitizeTenant(updated);

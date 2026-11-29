@@ -5,7 +5,27 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Cardápio Digital - Experiência React</title>
   
-  <!-- Tailwind CSS -->
+  <!-- Tailwind CSS com Tokens 60-30-10 -->
+  <script>
+    window.tailwind = window.tailwind || {};
+    window.tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            app: 'var(--bg-app)',
+            surface: 'var(--bg-surface)',
+            brand: {
+              DEFAULT: 'rgb(var(--brand-rgb) / <alpha-value>)',
+              hover: 'var(--brand-hover)',
+              on: 'var(--brand-on)',
+              soft: 'var(--brand-soft)',
+              'soft-text': 'var(--brand-soft-text)'
+            }
+          }
+        }
+      }
+    };
+  </script>
   <script src="https://cdn.tailwindcss.com"></script>
   
   <!-- Font Awesome & Google Fonts (Inter) -->
@@ -27,6 +47,20 @@
   <script src="https://unpkg.com/framer-motion@10.16.4/dist/framer-motion.js"></script>
 
   <style>
+    :root {
+      --bg-app: #F5F5F7;
+      --bg-surface: #FFFFFF;
+      --bg-elevated: #F9FAFB;
+      --border-subtle: #E5E7EB;
+      --text-primary: #111827;
+      --text-muted: #4B5563;
+      --brand-rgb: 204 29 36;
+      --brand-primary: #CC1D24;
+      --brand-hover: #A9141A;
+      --brand-on: #FFFFFF;
+      --brand-soft: #FEF2F2;
+      --brand-soft-text: #991B1B;
+    }
     body {
       font-family: 'Inter', sans-serif;
       -webkit-tap-highlight-color: transparent;
@@ -37,7 +71,7 @@
     .cv-auto-item { content-visibility: auto; contain-intrinsic-size: 112px; }
   </style>
 </head>
-<body class="bg-gray-100 text-gray-900 pb-36">
+<body class="bg-app text-[var(--text-primary)] pb-36">
 
   <div id="root"></div>
 
@@ -48,6 +82,34 @@
       motion: { div: 'div', button: 'button' },
       AnimatePresence: ({ children }) => children
     };
+
+    const STORE_THEMES = {
+      ruby_ifood: { bgApp: '#F5F5F7', bgSurface: '#FFFFFF', bgElevated: '#F9FAFB', border: '#E5E7EB', text: '#111827', muted: '#4B5563', rgb: '204 29 36', primary: '#CC1D24', hover: '#A9141A', on: '#FFFFFF', soft: '#FEF2F2', softText: '#991B1B' },
+      brasa_burger: { bgApp: '#F7F5F2', bgSurface: '#FFFFFF', bgElevated: '#FAF8F5', border: '#E7E5E4', text: '#111827', muted: '#4B5563', rgb: '194 65 12', primary: '#C2410C', hover: '#9A3412', on: '#FFFFFF', soft: '#FFF7ED', softText: '#9A3412' },
+      acai_roxo: { bgApp: '#F6F4FA', bgSurface: '#FFFFFF', bgElevated: '#FAF8FC', border: '#E5E7EB', text: '#111827', muted: '#4B5563', rgb: '126 34 206', primary: '#7E22CE', hover: '#6B21A8', on: '#FFFFFF', soft: '#FAF5FF', softText: '#6B21A8' },
+      verde_natural: { bgApp: '#F4F7F4', bgSurface: '#FFFFFF', bgElevated: '#F7FAF7', border: '#E5E7EB', text: '#111827', muted: '#4B5563', rgb: '21 128 61', primary: '#15803D', hover: '#166534', on: '#FFFFFF', soft: '#F0FDF4', softText: '#166534' },
+      oceano_azul: { bgApp: '#F2F6FA', bgSurface: '#FFFFFF', bgElevated: '#F7FAFC', border: '#E5E7EB', text: '#111827', muted: '#4B5563', rgb: '3 105 161', primary: '#0369A1', hover: '#075985', on: '#FFFFFF', soft: '#F0F9FF', softText: '#075985' },
+      sushi_gourmet: { bgApp: '#09090B', bgSurface: '#18181B', bgElevated: '#27272A', border: '#27272A', text: '#F4F4F5', muted: '#A1A1AA', rgb: '212 175 55', primary: '#D4AF37', hover: '#E5C158', on: '#111827', soft: '#262218', softText: '#FDE68A' },
+      cafe_bistro: { bgApp: '#F8F5F0', bgSurface: '#FFFFFF', bgElevated: '#FBF9F6', border: '#E7E5E4', text: '#111827', muted: '#4B5563', rgb: '120 53 15', primary: '#78350F', hover: '#5C280B', on: '#FFFFFF', soft: '#FEF3C7', softText: '#78350F' },
+      rosa_doceria: { bgApp: '#FDF6F9', bgSurface: '#FFFFFF', bgElevated: '#FEF9FB', border: '#E5E7EB', text: '#111827', muted: '#4B5563', rgb: '190 24 93', primary: '#BE185D', hover: '#9D174D', on: '#FFFFFF', soft: '#FDF2F8', softText: '#9D174D' }
+    };
+
+    function applyStoreTheme(themeId) {
+      const t = STORE_THEMES[themeId] || STORE_THEMES.ruby_ifood;
+      const root = document.documentElement.style;
+      root.setProperty('--bg-app', t.bgApp);
+      root.setProperty('--bg-surface', t.bgSurface);
+      root.setProperty('--bg-elevated', t.bgElevated);
+      root.setProperty('--border-subtle', t.border);
+      root.setProperty('--text-primary', t.text);
+      root.setProperty('--text-muted', t.muted);
+      root.setProperty('--brand-rgb', t.rgb);
+      root.setProperty('--brand-primary', t.primary);
+      root.setProperty('--brand-hover', t.hover);
+      root.setProperty('--brand-on', t.on);
+      root.setProperty('--brand-soft', t.soft);
+      root.setProperty('--brand-soft-text', t.softText);
+    }
 
     function getTenantSlug() {
       const parts = window.location.pathname.split('/').filter(Boolean);
@@ -161,6 +223,19 @@
         window.addEventListener('resize', updateCatScrollArrows);
         return () => window.removeEventListener('resize', updateCatScrollArrows);
       }, [categories, updateCatScrollArrows]);
+
+      useEffect(() => {
+        try {
+          const cachedTheme = localStorage.getItem('theme_' + tenantSlug);
+          if (cachedTheme) applyStoreTheme(cachedTheme);
+        } catch (e) {}
+      }, [tenantSlug]);
+
+      useEffect(() => {
+        const themeId = store?.theme_id || 'ruby_ifood';
+        applyStoreTheme(themeId);
+        try { localStorage.setItem('theme_' + tenantSlug, themeId); } catch (e) {}
+      }, [store?.theme_id, tenantSlug]);
 
       // Fechar modais/gavetas com tecla ESC
       useEffect(() => {
@@ -406,7 +481,8 @@
               payment_method: custData.paymentMethod || 'PIX',
               delivery_mode: deliveryMode,
               delivery_fee: custData.deliveryFee !== undefined ? custData.deliveryFee : deliveryFee,
-              coupon_code: custData.coupon_code || null
+              coupon_code: custData.coupon_code || null,
+              notes: custData.notes || null
             })
           });
 
@@ -687,8 +763,8 @@
                       onClick={() => setSelectedCategory(cat)}
                       className={`px-4 py-1.5 rounded-full text-xs font-bold whitespace-nowrap capitalize transition shrink-0 ${
                         isSelected 
-                          ? 'bg-red-600 text-white shadow-md' 
-                          : 'bg-white text-gray-700 border border-gray-200 shadow-sm hover:bg-gray-50'
+                          ? 'bg-brand text-brand-on shadow-md' 
+                          : 'bg-surface text-[var(--text-primary)] border border-[var(--border-subtle)] shadow-sm hover:opacity-90'
                       }`}
                     >
                       {cat === 'todas' ? '🔥 Todas' : cat}
@@ -781,7 +857,7 @@
                 <motion.button 
                   whileTap={{ scale: 0.98 }}
                   onClick={() => setIsCartOpen(true)}
-                  className="w-full bg-red-600 text-white py-4 px-5 rounded-2xl shadow-2xl flex items-center justify-between font-extrabold text-sm hover:bg-red-700 transition border border-red-500"
+                  className="w-full bg-brand hover:bg-brand-hover text-brand-on py-4 px-5 rounded-2xl shadow-2xl flex items-center justify-between font-extrabold text-sm transition border border-brand"
                 >
                   <div className="flex items-center gap-2.5">
                     <span className="w-6 h-6 rounded-full bg-red-800 text-xs flex items-center justify-center font-black">
@@ -935,7 +1011,15 @@
         if (product.options_json) {
           try {
             const parsed = typeof product.options_json === 'string' ? JSON.parse(product.options_json) : product.options_json;
-            if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              // Remove "Talheres e Guardanapos" legado de itens individuais (agora é perguntado no fim do pedido)
+              return parsed
+                .map(grp => ({
+                  ...grp,
+                  items: (grp.items || []).filter(it => !/talheres\s*(e|\/)?\s*guardanapos/i.test(it.name || ''))
+                }))
+                .filter(grp => (grp.items || []).length > 0);
+            }
           } catch (e) {}
         }
 
@@ -1030,16 +1114,19 @@
           ];
         }
 
-        // Padrão genérico
+        // Padrão genérico (talheres/guardanapos são perguntados no fim do pedido)
+        const nm = (product.name || '').toLowerCase();
+        if (cat.includes('bebida') || cat.includes('refri') || cat.includes('suco') || nm.includes('coca') || nm.includes('guaran') || nm.includes('água') || nm.includes('agua') || nm.includes('cerveja') || nm.includes('milk')) {
+          return [];
+        }
         return [
           {
             id: 'obs_extras',
             name: 'Acompanhamentos Opcionais',
             required: false,
             min: 0,
-            max: 2,
+            max: 1,
             items: [
-              { id: 'ge_1', name: 'Talheres e Guardanapos', price: 0 },
               { id: 'ge_2', name: 'Sachês de Molho Extra', price: 1.50 }
             ]
           }
@@ -1147,7 +1234,7 @@
               <div className="flex-1 pr-3">
                 <h2 className="text-lg font-black text-gray-900 leading-tight">{product.name}</h2>
                 <p className="text-xs text-gray-500 mt-1 leading-relaxed">{product.description}</p>
-                <div className="text-base font-black text-red-600 mt-2">
+                <div className="text-base font-black text-brand mt-2">
                   A partir de R$ {product.price.toFixed(2).replace('.', ',')}
                 </div>
               </div>
@@ -1191,13 +1278,13 @@
                             onClick={(e) => { e.preventDefault(); toggleOption(group, item); }}
                             className={`flex items-center justify-between p-3 rounded-2xl border text-xs font-bold cursor-pointer transition select-none ${
                               isChecked 
-                                ? 'bg-red-50/70 border-red-500 text-gray-900 shadow-sm' 
+                                ? 'bg-brand-soft border-brand text-gray-900 shadow-sm' 
                                 : 'border-gray-200 text-gray-700 hover:bg-gray-50'
                             }`}
                           >
                             <div className="flex items-center gap-2.5">
                               <div className={`w-4 h-4 rounded-${isSingle ? 'full' : 'md'} border flex items-center justify-center transition ${
-                                isChecked ? 'bg-red-600 border-red-600 text-white' : 'border-gray-300 bg-white'
+                                isChecked ? 'bg-brand border-brand text-brand-on' : 'border-gray-300 bg-white'
                               }`}>
                                 {isChecked && <i className="fa-solid fa-check text-[9px]"></i>}
                               </div>
@@ -1241,7 +1328,7 @@
                 onClick={handleConfirmAdd}
                 className={`flex-1 py-3.5 px-4 rounded-2xl font-black text-sm shadow-xl flex justify-between items-center transition ${
                   isReadyToAdd
-                    ? 'bg-red-600 text-white hover:bg-red-700 shadow-red-600/30'
+                    ? 'bg-brand hover:bg-brand-hover text-brand-on'
                     : 'bg-gray-300 text-gray-500 cursor-not-allowed'
                 }`}
               >
@@ -1282,7 +1369,12 @@
       const [cep, setCep] = useState('');
       const [cepStatus, setCepStatus] = useState('');
       const [deliveryQuote, setDeliveryQuote] = useState(null);
-      const [address, setAddress] = useState('');
+      const [street, setStreet] = useState('');
+      const [streetNumber, setStreetNumber] = useState('');
+      const [complement, setComplement] = useState('');
+      const [viaNeighborhood, setViaNeighborhood] = useState('');
+      const [needCutlery, setNeedCutlery] = useState(false);
+      const [orderNotes, setOrderNotes] = useState('');
       const [paymentMethod, setPaymentMethod] = useState('PIX');
       const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -1306,8 +1398,9 @@
           const full = !via.erro
             ? [via.logradouro, via.bairro, `${via.localidade} - ${via.uf}`].filter(Boolean).join(', ')
             : '';
-          if (full) {
-            setAddress(full + (via.logradouro ? ', Nº ' : ''));
+          if (!via.erro) {
+            if (via.logradouro) setStreet(via.logradouro);
+            setViaNeighborhood([via.bairro, via.localidade ? `${via.localidade} - ${via.uf}` : ''].filter(Boolean).join(', '));
             setCepStatus('✓ Endereço preenchido! Informe o número abaixo.');
           } else {
             setCepStatus('CEP não encontrado no ViaCEP.');
@@ -1387,8 +1480,8 @@
             alert(deliveryQuote.reason || 'Este endereço está fora da área de entrega desta loja.');
             return;
           }
-          if (!address.trim()) {
-            alert('Por favor, informe a rua e número para entrega.');
+          if (!street.trim() || !streetNumber.trim()) {
+            alert('Por favor, informe a rua/avenida e o número para entrega.');
             return;
           }
           if (!isMinOrderMet) {
@@ -1396,6 +1489,15 @@
             return;
           }
         }
+        const composedAddress = [
+          [street.trim(), streetNumber.trim() ? `Nº ${streetNumber.trim()}` : ''].filter(Boolean).join(', '),
+          complement.trim(),
+          viaNeighborhood
+        ].filter(Boolean).join(' - ');
+        const composedNotes = [
+          needCutlery ? 'Enviar talheres e guardanapos' : null,
+          orderNotes.trim() || null
+        ].filter(Boolean).join(' • ');
         setIsSubmitting(true);
         try {
           await onConfirm({ 
@@ -1405,9 +1507,10 @@
             lat: deliveryQuote?.lat ?? null,
             lng: deliveryQuote?.lng ?? null,
             deliveryFee: (deliveryQuote && deliveryQuote.deliverable) ? deliveryQuote.fee : undefined,
-            address: deliveryMode === 'PICKUP' ? 'Retirada no Balcão' : address, 
+            address: deliveryMode === 'PICKUP' ? 'Retirada no Balcão' : composedAddress, 
             neighborhood: selectedZone ? selectedZone.name : (deliveryQuote?.zoneName || 'Centro'), 
             paymentMethod,
+            notes: composedNotes,
             coupon_code: appliedCoupon ? appliedCoupon.code : null
           });
         } finally {
@@ -1587,13 +1690,40 @@
                     )
                   )}
                 </div>
-                <input 
-                  type="text" 
-                  value={address} 
-                  onChange={e => setAddress(e.target.value)} 
-                  placeholder="Rua, Número e Apto/Bloco *" 
-                  className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-red-500" 
-                />
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-[11px] font-bold text-gray-500 mb-1">Rua / Avenida *</label>
+                    <input 
+                      type="text" 
+                      value={street} 
+                      onChange={e => setStreet(e.target.value)} 
+                      placeholder="Ex: Rua Trajano de Aguiar" 
+                      className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-brand" 
+                    />
+                  </div>
+                  <div className="grid grid-cols-12 gap-2">
+                    <div className="col-span-4">
+                      <label className="block text-[11px] font-bold text-gray-500 mb-1">Número *</label>
+                      <input 
+                        type="text" 
+                        value={streetNumber} 
+                        onChange={e => setStreetNumber(e.target.value)} 
+                        placeholder="Ex: 362" 
+                        className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-brand font-mono" 
+                      />
+                    </div>
+                    <div className="col-span-8">
+                      <label className="block text-[11px] font-bold text-gray-500 mb-1">Complemento / Referência</label>
+                      <input 
+                        type="text" 
+                        value={complement} 
+                        onChange={e => setComplement(e.target.value)} 
+                        placeholder="Apto, bloco, portão, ponto ref." 
+                        className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-brand" 
+                      />
+                    </div>
+                  </div>
+                </div>
 
                 {/* ALERTA DE PEDIDO MÍNIMO SE NÃO ATINGIDO */}
                 {!isMinOrderMet && (
@@ -1753,6 +1883,32 @@
               )}
             </div>
 
+            {/* TALHERES E GUARDANAPOS + OBSERVAÇÃO GERAL (NO FIM DO PEDIDO) */}
+            <div className="mt-4 pt-3 border-t space-y-2.5">
+              <label className="flex items-center justify-between p-3 rounded-xl border border-gray-200 bg-gray-50/70 cursor-pointer hover:bg-gray-100/70 transition">
+                <div className="flex items-center gap-2.5">
+                  <span className="text-base">🍴</span>
+                  <div>
+                    <p className="text-xs font-bold text-gray-900">Precisa de talheres e guardanapos?</p>
+                    <p className="text-[10px] text-gray-500">Marque apenas se realmente precisar — ajuda a reduzir desperdício</p>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={needCutlery}
+                  onChange={e => setNeedCutlery(e.target.checked)}
+                  className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500"
+                />
+              </label>
+              <input
+                type="text"
+                value={orderNotes}
+                onChange={e => setOrderNotes(e.target.value)}
+                placeholder="Observação geral do pedido (opcional, ex: interfonar 102)"
+                className="w-full p-2.5 text-xs border rounded-xl focus:outline-none focus:ring-2 focus:ring-brand"
+              />
+            </div>
+
             {/* Resumo Financeiro */}
             <div className="border-t pt-3 mt-4 space-y-1.5 text-xs text-gray-600">
               <div className="flex justify-between"><span>Subtotal:</span><span>R$ {subtotal.toFixed(2).replace('.', ',')}</span></div>
@@ -1772,7 +1928,7 @@
               </div>
               <div className="flex justify-between text-sm font-black text-gray-900 pt-1.5 border-t">
                 <span>Total:</span>
-                <span className="text-red-600">R$ {finalTotal.toFixed(2).replace('.', ',')}</span>
+                <span className="text-brand">R$ {finalTotal.toFixed(2).replace('.', ',')}</span>
               </div>
             </div>
 
@@ -2440,6 +2596,53 @@
     // Componente: Modal de Status do Pedido estilo iFood com Linha do Tempo, Estimativa e PIN
     function OrderStatusModal({ order, store, onClose }) {
       const [tracking, setTracking] = useState(null);
+      const [ratingVal, setRatingVal] = useState(order?.rating || 0);
+      const [ratingComment, setRatingComment] = useState(order?.rating_comment || '');
+      const [isSubmittingRating, setIsSubmittingRating] = useState(false);
+      const [ratingSubmitted, setRatingSubmitted] = useState(!!order?.rating);
+      const [ratingError, setRatingError] = useState('');
+
+      useEffect(() => {
+        if (tracking?.rating) {
+          setRatingVal(tracking.rating);
+          setRatingComment(tracking.rating_comment || '');
+          setRatingSubmitted(true);
+        }
+      }, [tracking?.rating]);
+
+      const handleSubmitRating = async (e) => {
+        e.preventDefault();
+        if (!ratingVal || ratingVal < 1 || ratingVal > 5) {
+          setRatingError('Selecione de 1 a 5 estrelas para avaliar.');
+          return;
+        }
+        setIsSubmittingRating(true);
+        setRatingError('');
+        try {
+          let authHeaders = { 'Content-Type': 'application/json' };
+          try {
+            const saved = JSON.parse(localStorage.getItem('customer_auth') || 'null');
+            if (saved && saved.token) authHeaders['Authorization'] = `Bearer ${saved.token}`;
+          } catch (err) {}
+          const slug = order.tenant_slug || 'bella-italia';
+          const res = await fetch(`/api/${slug}/orders/${order.id}/rate`, {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({ rating: ratingVal, comment: ratingComment.trim() })
+          });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            setRatingSubmitted(true);
+            setTracking(prev => ({ ...(prev || {}), rating: data.rating, rating_comment: data.rating_comment }));
+          } else {
+            setRatingError(data.error || 'Não foi possível enviar a avaliação.');
+          }
+        } catch (err) {
+          setRatingError('Erro de conexão ao enviar avaliação.');
+        } finally {
+          setIsSubmittingRating(false);
+        }
+      };
 
       // Carregar estimativa atualizada da API e atualizar coordenadas em rota
       useEffect(() => {
@@ -2626,6 +2829,68 @@
                     >
                       Ligar
                     </a>
+                  )}
+                </div>
+              )}
+
+              {/* CARD DE AVALIAÇÃO PÓS-ENTREGA */}
+              {status === 'DELIVERED' && (
+                <div className="bg-white p-5 rounded-3xl border border-amber-200 shadow-sm space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h4 className="text-sm font-black text-gray-900">Como foi seu pedido?</h4>
+                      <p className="text-[11px] text-gray-500">Sua avaliação ajuda o restaurante a melhorar</p>
+                    </div>
+                    <span className="text-xl">⭐</span>
+                  </div>
+
+                  {ratingSubmitted ? (
+                    <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-center space-y-1">
+                      <div className="text-amber-400 text-lg tracking-widest">
+                        {'★'.repeat(ratingVal)}{'☆'.repeat(Math.max(0, 5 - ratingVal))}
+                      </div>
+                      <p className="text-xs font-bold text-emerald-800">Obrigado pela sua avaliação ({ratingVal}/5)!</p>
+                      {ratingComment && (
+                        <p className="text-[11px] text-emerald-700 italic">"{ratingComment}"</p>
+                      )}
+                    </div>
+                  ) : (
+                    <form onSubmit={handleSubmitRating} className="space-y-3">
+                      <div className="flex items-center justify-center gap-2 py-1">
+                        {[1, 2, 3, 4, 5].map(star => (
+                          <button
+                            key={star}
+                            type="button"
+                            onClick={() => setRatingVal(star)}
+                            className={`w-10 h-10 rounded-xl text-xl transition transform active:scale-90 ${
+                              star <= ratingVal
+                                ? 'bg-amber-100 text-amber-500 border border-amber-300 shadow-sm'
+                                : 'bg-gray-100 text-gray-300 border border-gray-200 hover:text-amber-400'
+                            }`}
+                          >
+                            ★
+                          </button>
+                        ))}
+                      </div>
+                      <textarea
+                        rows="2"
+                        maxLength={500}
+                        value={ratingComment}
+                        onChange={e => setRatingComment(e.target.value)}
+                        placeholder="Conte o que achou da comida e da entrega (opcional)..."
+                        className="w-full p-2.5 text-xs border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400 resize-none"
+                      />
+                      {ratingError && (
+                        <p className="text-[11px] text-rose-600 font-semibold">{ratingError}</p>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={isSubmittingRating || !ratingVal}
+                        className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black text-xs shadow-md transition disabled:opacity-50"
+                      >
+                        {isSubmittingRating ? 'Enviando...' : 'Enviar Avaliação'}
+                      </button>
+                    </form>
                   )}
                 </div>
               )}

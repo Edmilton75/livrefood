@@ -1477,6 +1477,7 @@
               {activeTab === 'zones' && (
                 <ZonesView
                   key="zones"
+                  store={store}
                   zones={zones}
                   onToggleZone={handleToggleZone}
                   onAddZone={handleAddZone}
@@ -1849,12 +1850,17 @@
 
                     {/* Observações do Item */}
                     {it.notes && (
-                      <div style={{ paddingLeft: '8px', fontSize: '9px', fontStyle: 'italic', fontWeight: 'bold' }}>
+                      <div style={{ paddingLeft: '8px', fontSize: '9px', fontStyle: 'italic', fontWeight: 'bold', overflowWrap: 'anywhere', wordBreak: 'break-word', whiteSpace: 'pre-wrap' }}>
                         OBS: {it.notes.toUpperCase()}
                       </div>
                     )}
                   </div>
                 ))}
+                {printOrder.notes && (
+                  <div style={{ marginTop: '4px', paddingTop: '4px', borderTop: '1px dotted #000', fontSize: '9px', fontWeight: 'bold', overflowWrap: 'anywhere', wordBreak: 'break-word', whiteSpace: 'pre-wrap' }}>
+                    OBS GERAL: {printOrder.notes.toUpperCase()}
+                  </div>
+                )}
               </div>
 
               {/* RESUMO FINANCEIRO */}
@@ -1997,7 +2003,7 @@
                             </div>
                           )}
                           {it.notes && (
-                            <div className="pl-2 text-[10px] italic font-bold">OBS: {it.notes}</div>
+                            <div className="pl-2 text-[10px] italic font-bold break-words [overflow-wrap:anywhere]">OBS: {it.notes}</div>
                           )}
                         </div>
                       ))}
@@ -2122,7 +2128,15 @@
       const orderList = Array.isArray(orders) ? orders : [];
       const driverList = Array.isArray(drivers) ? drivers : [];
       const [mobileCol, setMobileCol] = useState('ALL');
+      const [detailOrder, setDetailOrder] = useState(null);
       const catScroll = useHorizontalScroll();
+
+      useEffect(() => {
+        if (!detailOrder) return;
+        const onKey = (e) => { if (e.key === 'Escape') setDetailOrder(null); };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [detailOrder]);
 
       const columns = [
         { id: 'NEW', shortTitle: 'Novos', title: '1. Novos Pedidos', color: 'border-amber-500/40 text-amber-400 bg-amber-500/10', count: orderList.filter(o => o.status === 'NEW').length },
@@ -2205,6 +2219,7 @@
                           onDispatchSingle={onDispatchSingle}
                           onPrint={onPrint}
                           onGoToMap={onGoToMap}
+                          onSelectOrder={setDetailOrder}
                         />
                       ))
                     )}
@@ -2215,12 +2230,134 @@
             );
           })}
           </div>
+
+          {/* MODAL DE DETALHES COMPLETOS DO PEDIDO */}
+          {detailOrder && (
+            <div
+              onClick={(e) => { if (e.target === e.currentTarget) setDetailOrder(null); }}
+              className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+            >
+              <motion.div
+                initial={{ scale: 0.95, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-lg max-h-[90vh] flex flex-col shadow-2xl overflow-hidden text-slate-100"
+              >
+                <div className="p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-lg font-black text-white">Pedido #{detailOrder.order_number || detailOrder.id.slice(-4)}</h3>
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
+                        {detailOrder.delivery_mode === 'PICKUP' ? '🥡 Retirada' : detailOrder.delivery_mode === 'DINE_IN' ? '🍽️ Salão' : '🛵 Delivery'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      {new Date(detailOrder.created_at || Date.now()).toLocaleString('pt-BR')}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDetailOrder(null)}
+                    className="w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+                  <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3.5 space-y-1.5">
+                    <div className="font-bold text-white text-sm">{detailOrder.customer_name}</div>
+                    {detailOrder.customer_phone && (
+                      <div className="text-slate-300"><i className="fa-solid fa-phone text-emerald-400 mr-1.5"></i>{detailOrder.customer_phone}</div>
+                    )}
+                    {detailOrder.delivery_mode !== 'PICKUP' && (
+                      <div className="text-slate-300 break-words [overflow-wrap:anywhere]">
+                        <i className="fa-solid fa-location-dot text-red-400 mr-1.5"></i>
+                        {detailOrder.customer_address}{detailOrder.neighborhood ? ` — ${detailOrder.neighborhood}` : ''}
+                      </div>
+                    )}
+                    <div className="text-slate-300 pt-1">
+                      <strong>Pagamento:</strong> {detailOrder.payment_method} ({detailOrder.payment_status === 'PAID' ? 'Pago Online' : 'Receber na Entrega'})
+                      {Number(detailOrder.change_for) > 0 && (
+                        <span className="ml-2 text-amber-300 font-bold">• Troco p/ R$ {Number(detailOrder.change_for).toFixed(2).replace('.', ',')}</span>
+                      )}
+                    </div>
+                    {detailOrder.notes && (
+                      <div className="mt-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 break-words [overflow-wrap:anywhere]">
+                        <strong>Obs. Geral:</strong> {detailOrder.notes}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-black uppercase tracking-wider text-slate-400">Itens do Pedido</div>
+                    {(detailOrder.items || []).map((it, idx) => (
+                      <div key={idx} className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3 space-y-1">
+                        <div className="flex justify-between font-bold text-white">
+                          <span><strong className="text-amber-400">{it.qty}x</strong> {it.name}</span>
+                          <span className="text-emerald-400">R$ {(it.price * it.qty).toFixed(2).replace('.', ',')}</span>
+                        </div>
+                        {it.selectedOptions && it.selectedOptions.length > 0 && (
+                          <div className="pl-3 text-[11px] text-amber-300 space-y-0.5">
+                            {it.selectedOptions.map((opt, oi) => (
+                              <div key={oi}>• {typeof opt === 'string' ? opt : `${opt.name || opt.label}${opt.price > 0 ? ` (+R$ ${opt.price.toFixed(2)})` : ''}`}</div>
+                            ))}
+                          </div>
+                        )}
+                        {it.notes && (
+                          <div className="pl-3 text-[11px] text-slate-300 italic bg-slate-900/90 p-2 rounded-lg mt-1 break-words [overflow-wrap:anywhere]">
+                            📝 {it.notes}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3.5 space-y-1">
+                    <div className="flex justify-between text-slate-400"><span>Subtotal</span><span>R$ {Number(detailOrder.subtotal || 0).toFixed(2).replace('.', ',')}</span></div>
+                    <div className="flex justify-between text-slate-400"><span>Taxa de Entrega</span><span>R$ {Number(detailOrder.delivery_fee || 0).toFixed(2).replace('.', ',')}</span></div>
+                    {Number(detailOrder.discount) > 0 && (
+                      <div className="flex justify-between text-emerald-400 font-bold"><span>Desconto</span><span>- R$ {Number(detailOrder.discount).toFixed(2).replace('.', ',')}</span></div>
+                    )}
+                    <div className="flex justify-between text-sm font-black text-white pt-1.5 border-t border-slate-800">
+                      <span>Total</span>
+                      <span className="text-emerald-400">R$ {Number(detailOrder.total || 0).toFixed(2).replace('.', ',')}</span>
+                    </div>
+                  </div>
+
+                  {detailOrder.rating && (
+                    <div className="bg-amber-500/10 border border-amber-500/30 rounded-2xl p-3 text-amber-200">
+                      <div className="font-bold">Avaliação do Cliente: {'★'.repeat(detailOrder.rating)} ({detailOrder.rating}/5)</div>
+                      {detailOrder.rating_comment && <p className="italic mt-1 break-words [overflow-wrap:anywhere]">"{detailOrder.rating_comment}"</p>}
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-4 border-t border-slate-800 bg-slate-950/60 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => { onPrint(detailOrder); setDetailOrder(null); }}
+                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center gap-1.5 transition"
+                  >
+                    <i className="fa-solid fa-print"></i>
+                    <span>Imprimir Comanda</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDetailOrder(null)}
+                    className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-black transition"
+                  >
+                    Fechar
+                  </button>
+                </div>
+              </motion.div>
+            </div>
+          )}
         </motion.div>
       );
     }
 
     // CARD DE PEDIDO INDIVIDUAL ESTILO SHADCN COM AÇÕES RÁPIDAS
-    function OrderCard({ order, drivers, onUpdateStatus, onDispatchSingle, onPrint, onGoToMap }) {
+    function OrderCard({ order, drivers, onUpdateStatus, onDispatchSingle, onPrint, onGoToMap, onSelectOrder }) {
       const [selectedDriver, setSelectedDriver] = useState(drivers[0]?.id || '');
 
       return (
@@ -2230,7 +2367,8 @@
           animate={{ opacity: 1, scale: 1, y: 0 }}
           exit={{ opacity: 0, scale: 0.95 }}
           transition={{ duration: 0.2 }}
-          className="bg-slate-950 border border-slate-800 hover:border-slate-700 rounded-2xl p-3.5 shadow-md flex flex-col justify-between transition-all"
+          onClick={() => onSelectOrder && onSelectOrder(order)}
+          className="bg-slate-950 border border-slate-800 hover:border-slate-600 rounded-2xl p-3.5 shadow-md flex flex-col justify-between transition-all overflow-hidden cursor-pointer"
         >
           <div>
             {/* Topo do Card: Número do Pedido e Botão Imprimir */}
@@ -2246,7 +2384,7 @@
 
               <div className="flex items-center gap-1.5">
                 <button
-                  onClick={() => onPrint(order)}
+                  onClick={(e) => { e.stopPropagation(); onPrint(order); }}
                   title="Imprimir Cupom 80mm"
                   className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center text-xs transition"
                 >
@@ -2298,12 +2436,17 @@
 
                   {/* Observações do Cliente */}
                   {it.notes && (
-                    <div className="text-[10px] text-slate-400 italic pl-3 mt-0.5">
+                    <div className="text-[10px] text-slate-400 italic pl-3 mt-0.5 break-words [overflow-wrap:anywhere] line-clamp-2">
                       📝 {it.notes}
                     </div>
                   )}
                 </div>
               ))}
+              {order.notes && (
+                <div className="text-[10px] text-amber-300/90 pt-1 border-t border-slate-800/60 break-words [overflow-wrap:anywhere] line-clamp-2">
+                  💬 {order.notes}
+                </div>
+              )}
             </div>
 
             {/* Total e Forma de Pagamento */}
@@ -2319,7 +2462,7 @@
           </div>
 
           {/* BOTÕES DE AÇÃO POR STATUS (PROJETADOS PARA CLIQUE RÁPIDO) */}
-          <div>
+          <div onClick={e => e.stopPropagation()}>
             {order.status === 'NEW' && (
               <button
                 onClick={() => onUpdateStatus(order.id, 'PREPARING')}
@@ -3052,28 +3195,105 @@
     // ========================================================
     // 6. COMPONENTE: GESTÃO DE TAXAS & BAIRROS (DELIVERY ZONES)
     // ========================================================
-    function ZonesView({ zones = [], onToggleZone, onAddZone, onDeleteZone, onRainMode, onRefresh }) {
+    function ZonesView({ store, zones = [], onToggleZone, onAddZone, onDeleteZone, onRainMode, onRefresh }) {
       const zoneList = Array.isArray(zones) ? zones : [];
       const [name, setName] = useState('');
       const [fee, setFee] = useState('');
       const [minOrder, setMinOrder] = useState('0');
       const [estimatedTime, setEstimatedTime] = useState('30-45 min');
+      const [radiusKm, setRadiusKm] = useState('3');
       const [isSubmitting, setIsSubmitting] = useState(false);
+      const mapContainerRef = useRef(null);
+      const mapRef = useRef(null);
+      const layersRef = useRef(null);
 
       const activeCount = zoneList.filter(z => z.is_active).length;
       const pausedCount = zoneList.length - activeCount;
 
+      useEffect(() => {
+        if (!mapContainerRef.current || typeof L === 'undefined') return;
+        const lat = Number(store?.lat) || -23.55052;
+        const lng = Number(store?.lng) || -46.633308;
+
+        if (!mapRef.current) {
+          const map = L.map(mapContainerRef.current, { zoomControl: true }).setView([lat, lng], 13);
+          L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+            attribution: '&copy; OpenStreetMap'
+          }).addTo(map);
+          mapRef.current = map;
+          layersRef.current = L.layerGroup().addTo(map);
+        }
+
+        const map = mapRef.current;
+        const group = layersRef.current;
+        group.clearLayers();
+        map.setView([lat, lng], 12);
+
+        const storeIcon = L.divIcon({
+          className: '',
+          html: '<div style="background:#dc2626;color:#fff;width:32px;height:32px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:15px;box-shadow:0 4px 10px rgba(0,0,0,.4);border:2px solid #fff;">🏪</div>',
+          iconSize: [32, 32],
+          iconAnchor: [16, 16]
+        });
+        L.marker([lat, lng], { icon: storeIcon }).addTo(group).bindPopup(`<strong>${store?.name || 'Restaurante'}</strong><br/>Ponto central de entrega`);
+
+        // Desenhar raios configurados nas zonas ativas ou raios padrão (1, 3, 5, 8 km)
+        const configuredRings = zoneList
+          .filter(z => z.is_active && Number(z.radius_km) > 0)
+          .map(z => ({ km: Number(z.radius_km), label: `${z.name} (${Number(z.radius_km)} km • R$ ${Number(z.fee).toFixed(2).replace('.', ',')})`, color: '#10b981' }));
+        const baseRings = configuredRings.length > 0
+          ? configuredRings
+          : [
+              { km: 2, label: 'Raio 2 km (Curto)', color: '#10b981' },
+              { km: 5, label: 'Raio 5 km (Médio)', color: '#f59e0b' },
+              { km: 8, label: 'Raio 8 km (Estendido)', color: '#3b82f6' }
+            ];
+
+        baseRings.forEach(ring => {
+          L.circle([lat, lng], {
+            radius: ring.km * 1000,
+            color: ring.color,
+            weight: 1.5,
+            fillColor: ring.color,
+            fillOpacity: 0.06,
+            dashArray: '4 4'
+          }).addTo(group).bindTooltip(ring.label, { sticky: true });
+        });
+
+        const previewKm = parseFloat(radiusKm);
+        if (Number.isFinite(previewKm) && previewKm > 0) {
+          L.circle([lat, lng], {
+            radius: previewKm * 1000,
+            color: '#f97316',
+            weight: 2.5,
+            fillColor: '#f97316',
+            fillOpacity: 0.12
+          }).addTo(group).bindTooltip(`Novo raio selecionado: ${previewKm} km`, { sticky: true });
+        }
+      }, [store?.lat, store?.lng, store?.name, zoneList, radiusKm]);
+
+      useEffect(() => {
+        return () => {
+          if (mapRef.current) {
+            mapRef.current.remove();
+            mapRef.current = null;
+          }
+        };
+      }, []);
+
       const handleSubmit = async (e) => {
         e.preventDefault();
-        if (!name.trim()) return alert('Informe o nome do bairro');
+        if (!name.trim()) return alert('Informe o nome do bairro ou faixa de raio');
         if (!fee) return alert('Informe o valor da taxa de entrega');
         
         setIsSubmitting(true);
+        const parsedRadius = parseFloat(radiusKm);
         const success = await onAddZone({
           name: name.trim(),
           fee: parseFloat(fee) || 0,
           min_order: parseFloat(minOrder) || 0,
-          estimated_time: estimatedTime || '30-45 min'
+          estimated_time: estimatedTime || '30-45 min',
+          radius_km: Number.isFinite(parsedRadius) && parsedRadius > 0 ? parsedRadius : null
         });
         setIsSubmitting(false);
         if (success) {
@@ -3166,22 +3386,77 @@
             </div>
           </div>
 
-          {/* Formulário: Adicionar Novo Bairro */}
+          {/* Mapa de Raio de Entrega estilo iFood / 99Food */}
+          <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl shadow-md space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-slate-200 uppercase tracking-wider flex items-center gap-2">
+                  <i className="fa-solid fa-bullseye text-orange-400"></i>
+                  <span>Mapa de Raio de Cobertura da Loja</span>
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Visualize o alcance em km a partir do seu restaurante e defina taxas por bairro ou por raio (círculo laranja).
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { km: '2', label: 'Até 2 km', fee: '5.00', time: '20-30 min' },
+                  { km: '5', label: 'Até 5 km', fee: '8.00', time: '30-40 min' },
+                  { km: '8', label: 'Até 8 km', fee: '12.00', time: '40-50 min' },
+                  { km: '12', label: 'Até 12 km', fee: '16.00', time: '45-60 min' }
+                ].map(preset => (
+                  <button
+                    key={preset.km}
+                    type="button"
+                    onClick={() => {
+                      setRadiusKm(preset.km);
+                      if (!name.trim()) setName(`Raio ${preset.label}`);
+                      if (!fee) setFee(preset.fee);
+                      setEstimatedTime(preset.time);
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                      radiusKm === preset.km
+                        ? 'bg-orange-500/20 text-orange-300 border-orange-500/50'
+                        : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div ref={mapContainerRef} className="w-full h-64 rounded-xl overflow-hidden border border-slate-800 bg-slate-950 z-10"></div>
+          </div>
+
+          {/* Formulário: Adicionar Novo Bairro ou Raio */}
           <div className="bg-slate-900 border border-slate-800 p-5 rounded-2xl shadow-md">
             <h3 className="text-xs font-bold text-slate-200 uppercase tracking-wider mb-3 flex items-center gap-2">
               <i className="fa-solid fa-plus-circle text-amber-400"></i>
               <span>Cadastrar Novo Bairro ou Raio de Entrega</span>
             </h3>
-            <form onSubmit={handleSubmit} className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3 items-end">
-              <div>
-                <label className="block text-[11px] font-bold text-slate-400 mb-1">Nome do Bairro *</label>
+            <form onSubmit={handleSubmit} className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-6 gap-3 items-end">
+              <div className="md:col-span-2">
+                <label className="block text-[11px] font-bold text-slate-400 mb-1">Nome do Bairro ou Região *</label>
                 <input
                   type="text"
                   value={name}
                   onChange={e => setName(e.target.value)}
-                  placeholder="Ex: Vila Madalena"
+                  placeholder="Ex: Vila Velha ou Raio até 3 km"
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
                   required
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-400 mb-1">Raio Máx. (km)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  value={radiusKm}
+                  onChange={e => setRadiusKm(e.target.value)}
+                  placeholder="Ex: 3"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-orange-500 font-mono"
                 />
               </div>
 
@@ -3260,6 +3535,11 @@
                       <div>
                         <div className="flex items-center gap-2">
                           <h4 className="font-bold text-sm text-white">{zone.name}</h4>
+                          {Number(zone.radius_km) > 0 && (
+                            <span className="text-[10px] bg-orange-500/20 text-orange-300 border border-orange-500/30 px-2 py-0.5 rounded-full font-bold">
+                              📍 Até {zone.radius_km} km
+                            </span>
+                          )}
                           <span className="text-[10px] bg-slate-800 text-slate-400 px-2 py-0.5 rounded-full font-mono">
                             ⏱️ {zone.estimated_time || '30-45 min'}
                           </span>
@@ -4196,29 +4476,143 @@
                         </button>
                       </div>
 
-                      {/* Lista de Grupos Selecionados */}
+                      {/* Construtor Personalizado de Grupos de Adicionais */}
+                      <div className="pt-2 border-t border-slate-800 flex items-center justify-between">
+                        <span className="text-[11px] text-slate-400 font-bold">Ou crie/edite grupos personalizados:</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const uid = Date.now();
+                            setFormData(prev => ({
+                              ...prev,
+                              options: [
+                                ...prev.options,
+                                {
+                                  id: 'grp_' + uid,
+                                  name: 'Adicionais',
+                                  required: false,
+                                  min: 0,
+                                  max: 3,
+                                  items: [{ id: 'opt_' + uid, name: '', price: 0 }]
+                                }
+                              ]
+                            }));
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-orange-600/20 hover:bg-orange-600/30 text-orange-300 border border-orange-500/40 text-[11px] font-bold transition"
+                        >
+                          + Novo Grupo
+                        </button>
+                      </div>
+
+                      {/* Lista Editável de Grupos de Adicionais */}
                       {formData.options.length > 0 && (
-                        <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                        <div className="pt-2 space-y-3 max-h-60 overflow-y-auto pr-1">
                           {formData.options.map((grp, gi) => (
-                            <div key={gi} className="bg-slate-900 p-2 rounded-lg flex items-center justify-between text-xs">
-                              <div>
-                                <span className="font-bold text-white">{grp.name}</span>
-                                <span className="text-[10px] text-slate-400 ml-2">
-                                  ({grp.required ? 'Obrigatório' : 'Opcional'} • {grp.items?.length || 0} opções)
-                                </span>
+                            <div key={grp.id || gi} className="bg-slate-900 border border-slate-800 p-3 rounded-xl space-y-2 text-xs">
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="text"
+                                  placeholder="Nome do grupo (ex: Adicionais, Borda...)"
+                                  value={grp.name || ''}
+                                  onChange={e => {
+                                    const next = [...formData.options];
+                                    next[gi] = { ...next[gi], name: e.target.value };
+                                    setFormData({ ...formData, options: next });
+                                  }}
+                                  className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-bold text-white outline-none focus:border-orange-500"
+                                />
+                                <label className="flex items-center gap-1 text-[10px] text-slate-300 cursor-pointer shrink-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={!!grp.required}
+                                    onChange={e => {
+                                      const next = [...formData.options];
+                                      next[gi] = { ...next[gi], required: e.target.checked, min: e.target.checked ? 1 : 0 };
+                                      setFormData({ ...formData, options: next });
+                                    }}
+                                  />
+                                  <span>Obrig.</span>
+                                </label>
+                                <input
+                                  type="number"
+                                  min="1"
+                                  max="20"
+                                  title="Máximo de opções selecionáveis"
+                                  value={grp.max || 1}
+                                  onChange={e => {
+                                    const next = [...formData.options];
+                                    next[gi] = { ...next[gi], max: Math.max(1, parseInt(e.target.value, 10) || 1) };
+                                    setFormData({ ...formData, options: next });
+                                  }}
+                                  className="w-12 bg-slate-950 border border-slate-700 rounded-lg px-1.5 py-1 text-[11px] text-center text-white font-mono"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setFormData({ ...formData, options: formData.options.filter((_, i) => i !== gi) })}
+                                  className="text-red-400 hover:text-red-300 text-xs p-1"
+                                  title="Remover grupo"
+                                >
+                                  ✕
+                                </button>
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setFormData({
-                                    ...formData,
-                                    options: formData.options.filter((_, i) => i !== gi)
-                                  });
-                                }}
-                                className="text-red-400 hover:text-red-300 text-xs p-1"
-                              >
-                                ✕
-                              </button>
+
+                              <div className="space-y-1.5 pl-2 border-l border-slate-800">
+                                {(grp.items || []).map((opt, oi) => (
+                                  <div key={opt.id || oi} className="flex items-center gap-1.5">
+                                    <input
+                                      type="text"
+                                      placeholder="Nome da opção (ex: Bacon Extra)"
+                                      value={opt.name || ''}
+                                      onChange={e => {
+                                        const next = [...formData.options];
+                                        const items = [...(next[gi].items || [])];
+                                        items[oi] = { ...items[oi], name: e.target.value };
+                                        next[gi] = { ...next[gi], items };
+                                        setFormData({ ...formData, options: next });
+                                      }}
+                                      className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[11px] text-white outline-none focus:border-orange-500"
+                                    />
+                                    <input
+                                      type="number"
+                                      step="0.50"
+                                      min="0"
+                                      placeholder="R$"
+                                      value={opt.price ?? 0}
+                                      onChange={e => {
+                                        const next = [...formData.options];
+                                        const items = [...(next[gi].items || [])];
+                                        items[oi] = { ...items[oi], price: parseFloat(e.target.value) || 0 };
+                                        next[gi] = { ...next[gi], items };
+                                        setFormData({ ...formData, options: next });
+                                      }}
+                                      className="w-20 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[11px] text-emerald-400 font-mono outline-none focus:border-orange-500"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const next = [...formData.options];
+                                        next[gi] = { ...next[gi], items: (next[gi].items || []).filter((_, k) => k !== oi) };
+                                        setFormData({ ...formData, options: next });
+                                      }}
+                                      className="text-slate-500 hover:text-red-400 text-[11px] px-1"
+                                    >
+                                      ✕
+                                    </button>
+                                  </div>
+                                ))}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = [...formData.options];
+                                    const items = [...(next[gi].items || []), { id: 'opt_' + Date.now() + '_' + Math.floor(Math.random()*99), name: '', price: 0 }];
+                                    next[gi] = { ...next[gi], items };
+                                    setFormData({ ...formData, options: next });
+                                  }}
+                                  className="text-[11px] font-bold text-emerald-400 hover:text-emerald-300 mt-1"
+                                >
+                                  + Adicionar Opção
+                                </button>
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -10358,6 +10752,17 @@ PATCH /api/v1/store/menu/p1/toggle-pause
     // =========================================================================
     // COMPONENTE: MEU PERFIL & ENDEREÇO DA EMPRESA (SINCRONIZAÇÃO COM MAPA)
     // =========================================================================
+    const KDS_STORE_THEMES = [
+      { id: 'ruby_ifood', name: 'Clássico Delivery', desc: 'Padrão iFood / Claro', bg60: '#F5F5F7', surface30: '#FFFFFF', accent10: '#CC1D24', textOn: '#FFFFFF' },
+      { id: 'brasa_burger', name: 'Brasa & Burger', desc: 'Lanches & Churrasco', bg60: '#F7F5F2', surface30: '#FFFFFF', accent10: '#C2410C', textOn: '#FFFFFF' },
+      { id: 'acai_roxo', name: 'Açaí & Sorveteria', desc: 'Roxo Vibrante', bg60: '#F6F4FA', surface30: '#FFFFFF', accent10: '#7E22CE', textOn: '#FFFFFF' },
+      { id: 'verde_natural', name: 'Natural & Fit', desc: 'Saladas & Saudável', bg60: '#F4F7F4', surface30: '#FFFFFF', accent10: '#15803D', textOn: '#FFFFFF' },
+      { id: 'oceano_azul', name: 'Oceano & Pizzaria', desc: 'Azul Confiança', bg60: '#F2F6FA', surface30: '#FFFFFF', accent10: '#0369A1', textOn: '#FFFFFF' },
+      { id: 'sushi_gourmet', name: 'Sushi & Gourmet', desc: 'Modo Escuro Premium', bg60: '#09090B', surface30: '#18181B', accent10: '#D4AF37', textOn: '#111827' },
+      { id: 'cafe_bistro', name: 'Café & Bistrô', desc: 'Marrom Artesanal', bg60: '#F8F5F0', surface30: '#FFFFFF', accent10: '#78350F', textOn: '#FFFFFF' },
+      { id: 'rosa_doceria', name: 'Confeitaria & Doces', desc: 'Rosa Editorial', bg60: '#FDF6F9', surface30: '#FFFFFF', accent10: '#BE185D', textOn: '#FFFFFF' }
+    ];
+
     function StoreProfileView({ store, tenantSlug, currentPlanTier = 'PRO', currentUser = null, onOpenPlanModal, onOpenSubscriptionModal, onUpdated, showToast }) {
       const [form, setForm] = useState({
         name: store?.name || '',
@@ -10369,7 +10774,8 @@ PATCH /api/v1/store/menu/p1/toggle-pause
         lng: store?.lng ?? '',
         logo_url: store?.logo_url || '',
         banner_url: store?.banner_url || '',
-        allow_pickup: store?.allow_pickup !== 0
+        allow_pickup: store?.allow_pickup !== 0,
+        theme_id: store?.theme_id || 'ruby_ifood'
       });
       const [saving, setSaving] = useState(false);
       const [lookingUpCep, setLookingUpCep] = useState(false);
@@ -10392,7 +10798,8 @@ PATCH /api/v1/store/menu/p1/toggle-pause
             lng: store.lng ?? '',
             logo_url: store.logo_url || '',
             banner_url: store.banner_url || '',
-            allow_pickup: store.allow_pickup !== 0
+            allow_pickup: store.allow_pickup !== 0,
+            theme_id: store.theme_id || 'ruby_ifood'
           });
         }
       }, [store]);
@@ -10779,6 +11186,49 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                     className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-slate-300 focus:outline-none focus:border-rose-500"
                   />
                 </div>
+              </div>
+            </div>
+
+            {/* Seletor de Tema e Cores 60-30-10 */}
+            <div className="pt-3 border-t border-slate-800/80 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h4 className="font-bold text-slate-200 text-xs">Tema &amp; Cores do Cardápio (Regra 60-30-10)</h4>
+                  <p className="text-[11px] text-slate-400">Escolha o visual que combina com a identidade do seu estabelecimento</p>
+                </div>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                  Contraste WCAG AA
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                {KDS_STORE_THEMES.map(theme => {
+                  const selected = (form.theme_id || 'ruby_ifood') === theme.id;
+                  return (
+                    <button
+                      key={theme.id}
+                      type="button"
+                      onClick={() => setForm(prev => ({ ...prev, theme_id: theme.id }))}
+                      className={`p-2.5 rounded-2xl border text-left transition flex flex-col gap-2 ${
+                        selected
+                          ? 'bg-slate-800 border-amber-400 ring-1 ring-amber-400/50 shadow-md'
+                          : 'bg-slate-950/70 border-slate-800 hover:border-slate-600'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1">
+                          <span className="w-4 h-4 rounded-full border border-white/20" style={{ background: theme.bg60 }} title="60% Fundo"></span>
+                          <span className="w-4 h-4 rounded-full border border-white/20" style={{ background: theme.surface30 }} title="30% Cards"></span>
+                          <span className="w-4 h-4 rounded-full border border-white/20" style={{ background: theme.accent10 }} title="10% Acento"></span>
+                        </div>
+                        {selected && <i className="fa-solid fa-circle-check text-amber-400 text-xs"></i>}
+                      </div>
+                      <div>
+                        <div className="font-bold text-[11px] text-white leading-tight">{theme.name}</div>
+                        <div className="text-[10px] text-slate-400">{theme.desc}</div>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
