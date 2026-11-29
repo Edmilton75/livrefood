@@ -26,9 +26,19 @@
 
   <style>
     :root {
+      --kds-bg-app: #020617;
+      --kds-bg-surface: #0f172a;
       --kds-brand: #dc2626;
       --kds-brand-on: #ffffff;
       --kds-brand-dark-ui: #f87171;
+    }
+    body {
+      background-color: var(--kds-bg-app, #020617) !important;
+      transition: background-color 0.25s ease;
+    }
+    .kds-header-themed {
+      background-color: var(--kds-bg-surface, #0f172a) !important;
+      border-bottom: 2px solid var(--kds-brand, #dc2626) !important;
     }
     .kds-brand-pill { background-color: var(--kds-brand, #dc2626) !important; }
     .kds-brand-text-on { color: var(--kds-brand-on, #ffffff) !important; }
@@ -396,17 +406,19 @@
 
       useEffect(() => {
         const themeMap = {
-          ruby_ifood: { brand: '#CC1D24', on: '#FFFFFF', darkUi: '#F87171' },
-          brasa_burger: { brand: '#C2410C', on: '#FFFFFF', darkUi: '#FB923C' },
-          acai_roxo: { brand: '#7E22CE', on: '#FFFFFF', darkUi: '#C084FC' },
-          verde_natural: { brand: '#15803D', on: '#FFFFFF', darkUi: '#4ADE80' },
-          oceano_azul: { brand: '#0369A1', on: '#FFFFFF', darkUi: '#38BDF8' },
-          sushi_gourmet: { brand: '#D4AF37', on: '#111827', darkUi: '#FBBF24' },
-          cafe_bistro: { brand: '#78350F', on: '#FFFFFF', darkUi: '#F59E0B' },
-          rosa_doceria: { brand: '#BE185D', on: '#FFFFFF', darkUi: '#F472B6' }
+          ruby_ifood: { bgApp: '#020617', bgSurface: '#0f172a', brand: '#CC1D24', on: '#FFFFFF', darkUi: '#F87171' },
+          brasa_burger: { bgApp: '#1A0C07', bgSurface: '#29140C', brand: '#EA580C', on: '#FFFFFF', darkUi: '#FB923C' },
+          acai_roxo: { bgApp: '#130921', bgSurface: '#1E1035', brand: '#9333EA', on: '#FFFFFF', darkUi: '#C084FC' },
+          verde_natural: { bgApp: '#061812', bgSurface: '#0B261D', brand: '#16A34A', on: '#FFFFFF', darkUi: '#4ADE80' },
+          oceano_azul: { bgApp: '#071324', bgSurface: '#0E2038', brand: '#0284C7', on: '#FFFFFF', darkUi: '#38BDF8' },
+          sushi_gourmet: { bgApp: '#09090B', bgSurface: '#18181B', brand: '#D4AF37', on: '#111827', darkUi: '#FBBF24' },
+          cafe_bistro: { bgApp: '#170E08', bgSurface: '#24170E', brand: '#B45309', on: '#FFFFFF', darkUi: '#FBBF24' },
+          rosa_doceria: { bgApp: '#1B0A14', bgSurface: '#2B1020', brand: '#DB2777', on: '#FFFFFF', darkUi: '#F472B6' }
         };
         const t = themeMap[store?.theme_id || 'ruby_ifood'] || themeMap.ruby_ifood;
         const root = document.documentElement.style;
+        root.setProperty('--kds-bg-app', t.bgApp);
+        root.setProperty('--kds-bg-surface', t.bgSurface);
         root.setProperty('--kds-brand', t.brand);
         root.setProperty('--kds-brand-on', t.on);
         root.setProperty('--kds-brand-dark-ui', t.darkUi);
@@ -1025,7 +1037,7 @@
           )}
 
           {/* HEADER PRINCIPAL REORGANIZADO & ERGONÔMICO (MODO OPERACIONAL + GESTÃO) */}
-          <header className="bg-slate-900/95 backdrop-blur-md border-b border-slate-800 px-5 py-2.5 flex items-center justify-between sticky top-0 z-30 shadow-xl">
+          <header className="kds-header-themed backdrop-blur-md px-5 py-2.5 flex items-center justify-between sticky top-0 z-30 shadow-xl">
             
             {/* LADO ESQUERDO: Identidade da Loja + Status Operacional 1-Clique */}
             <div className="flex items-center gap-3">
@@ -11248,7 +11260,26 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                     <button
                       key={theme.id}
                       type="button"
-                      onClick={() => setForm(prev => ({ ...prev, theme_id: theme.id }))}
+                      onClick={() => {
+                        setForm(prev => ({ ...prev, theme_id: theme.id }));
+                        const previewMap = {
+                          ruby_ifood: { bgApp: '#020617', bgSurface: '#0f172a', brand: '#CC1D24', on: '#FFFFFF', darkUi: '#F87171' },
+                          brasa_burger: { bgApp: '#1A0C07', bgSurface: '#29140C', brand: '#EA580C', on: '#FFFFFF', darkUi: '#FB923C' },
+                          acai_roxo: { bgApp: '#130921', bgSurface: '#1E1035', brand: '#9333EA', on: '#FFFFFF', darkUi: '#C084FC' },
+                          verde_natural: { bgApp: '#061812', bgSurface: '#0B261D', brand: '#16A34A', on: '#FFFFFF', darkUi: '#4ADE80' },
+                          oceano_azul: { bgApp: '#071324', bgSurface: '#0E2038', brand: '#0284C7', on: '#FFFFFF', darkUi: '#38BDF8' },
+                          sushi_gourmet: { bgApp: '#09090B', bgSurface: '#18181B', brand: '#D4AF37', on: '#111827', darkUi: '#FBBF24' },
+                          cafe_bistro: { bgApp: '#170E08', bgSurface: '#24170E', brand: '#B45309', on: '#FFFFFF', darkUi: '#FBBF24' },
+                          rosa_doceria: { bgApp: '#1B0A14', bgSurface: '#2B1020', brand: '#DB2777', on: '#FFFFFF', darkUi: '#F472B6' }
+                        };
+                        const t = previewMap[theme.id] || previewMap.ruby_ifood;
+                        const root = document.documentElement.style;
+                        root.setProperty('--kds-bg-app', t.bgApp);
+                        root.setProperty('--kds-bg-surface', t.bgSurface);
+                        root.setProperty('--kds-brand', t.brand);
+                        root.setProperty('--kds-brand-on', t.on);
+                        root.setProperty('--kds-brand-dark-ui', t.darkUi);
+                      }}
                       className={`p-2.5 rounded-2xl border text-left transition flex flex-col gap-2 ${
                         selected
                           ? 'bg-slate-800 border-amber-400 ring-1 ring-amber-400/50 shadow-md'

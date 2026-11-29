@@ -129,14 +129,14 @@
     };
 
     const STORE_THEMES = {
-      ruby_ifood: { bgApp: '#F5F5F7', bgSurface: '#FFFFFF', bgElevated: '#F9FAFB', border: '#E5E7EB', text: '#111827', muted: '#4B5563', rgb: '204 29 36', primary: '#CC1D24', hover: '#A9141A', on: '#FFFFFF', soft: '#FEF2F2', softText: '#991B1B' },
-      brasa_burger: { bgApp: '#F7F5F2', bgSurface: '#FFFFFF', bgElevated: '#FAF8F5', border: '#E7E5E4', text: '#111827', muted: '#4B5563', rgb: '194 65 12', primary: '#C2410C', hover: '#9A3412', on: '#FFFFFF', soft: '#FFF7ED', softText: '#9A3412' },
-      acai_roxo: { bgApp: '#F6F4FA', bgSurface: '#FFFFFF', bgElevated: '#FAF8FC', border: '#E5E7EB', text: '#111827', muted: '#4B5563', rgb: '126 34 206', primary: '#7E22CE', hover: '#6B21A8', on: '#FFFFFF', soft: '#FAF5FF', softText: '#6B21A8' },
-      verde_natural: { bgApp: '#F4F7F4', bgSurface: '#FFFFFF', bgElevated: '#F7FAF7', border: '#E5E7EB', text: '#111827', muted: '#4B5563', rgb: '21 128 61', primary: '#15803D', hover: '#166534', on: '#FFFFFF', soft: '#F0FDF4', softText: '#166534' },
-      oceano_azul: { bgApp: '#F2F6FA', bgSurface: '#FFFFFF', bgElevated: '#F7FAFC', border: '#E5E7EB', text: '#111827', muted: '#4B5563', rgb: '3 105 161', primary: '#0369A1', hover: '#075985', on: '#FFFFFF', soft: '#F0F9FF', softText: '#075985' },
-      sushi_gourmet: { bgApp: '#09090B', bgSurface: '#18181B', bgElevated: '#27272A', border: '#27272A', text: '#F4F4F5', muted: '#A1A1AA', rgb: '212 175 55', primary: '#D4AF37', hover: '#E5C158', on: '#111827', soft: '#262218', softText: '#FDE68A' },
-      cafe_bistro: { bgApp: '#F8F5F0', bgSurface: '#FFFFFF', bgElevated: '#FBF9F6', border: '#E7E5E4', text: '#111827', muted: '#4B5563', rgb: '120 53 15', primary: '#78350F', hover: '#5C280B', on: '#FFFFFF', soft: '#FEF3C7', softText: '#78350F' },
-      rosa_doceria: { bgApp: '#FDF6F9', bgSurface: '#FFFFFF', bgElevated: '#FEF9FB', border: '#E5E7EB', text: '#111827', muted: '#4B5563', rgb: '190 24 93', primary: '#BE185D', hover: '#9D174D', on: '#FFFFFF', soft: '#FDF2F8', softText: '#9D174D' }
+      ruby_ifood: { bgApp: '#F3F4F6', bgSurface: '#FFFFFF', bgElevated: '#F9FAFB', border: '#E5E7EB', text: '#111827', muted: '#4B5563', rgb: '204 29 36', primary: '#CC1D24', hover: '#A9141A', on: '#FFFFFF', soft: '#FEF2F2', softText: '#991B1B' },
+      brasa_burger: { bgApp: '#FFEDE3', bgSurface: '#FFFFFF', bgElevated: '#FFF7F2', border: '#FED7AA', text: '#111827', muted: '#4B5563', rgb: '194 65 12', primary: '#C2410C', hover: '#9A3412', on: '#FFFFFF', soft: '#FFF7ED', softText: '#9A3412' },
+      acai_roxo: { bgApp: '#EDE3FA', bgSurface: '#FFFFFF', bgElevated: '#F7F2FD', border: '#DDD6FE', text: '#111827', muted: '#4B5563', rgb: '126 34 206', primary: '#7E22CE', hover: '#6B21A8', on: '#FFFFFF', soft: '#FAF5FF', softText: '#6B21A8' },
+      verde_natural: { bgApp: '#E3F5E9', bgSurface: '#FFFFFF', bgElevated: '#F2FBF5', border: '#BBF7D0', text: '#111827', muted: '#4B5563', rgb: '21 128 61', primary: '#15803D', hover: '#166534', on: '#FFFFFF', soft: '#F0FDF4', softText: '#166534' },
+      oceano_azul: { bgApp: '#E2F0FA', bgSurface: '#FFFFFF', bgElevated: '#F0F8FF', border: '#BAE6FD', text: '#111827', muted: '#4B5563', rgb: '3 105 161', primary: '#0369A1', hover: '#075985', on: '#FFFFFF', soft: '#F0F9FF', softText: '#075985' },
+      sushi_gourmet: { bgApp: '#09090B', bgSurface: '#18181B', bgElevated: '#27272A', border: '#3F3F46', text: '#F4F4F5', muted: '#A1A1AA', rgb: '212 175 55', primary: '#D4AF37', hover: '#E5C158', on: '#111827', soft: '#262218', softText: '#FDE68A' },
+      cafe_bistro: { bgApp: '#F3E7D8', bgSurface: '#FFFFFF', bgElevated: '#FAF5EE', border: '#E7D5C0', text: '#111827', muted: '#4B5563', rgb: '120 53 15', primary: '#78350F', hover: '#5C280B', on: '#FFFFFF', soft: '#FEF3C7', softText: '#78350F' },
+      rosa_doceria: { bgApp: '#FCE4F0', bgSurface: '#FFFFFF', bgElevated: '#FDF2F8', border: '#FBCFE8', text: '#111827', muted: '#4B5563', rgb: '190 24 93', primary: '#BE185D', hover: '#9D174D', on: '#FFFFFF', soft: '#FDF2F8', softText: '#9D174D' }
     };
 
     function applyStoreTheme(themeId) {
@@ -601,6 +601,7 @@
 
       return (
         <div className="max-w-md mx-auto min-h-screen bg-app flex flex-col relative shadow-xl">
+          <div className="h-1.5 w-full bg-brand shrink-0"></div>
           
           {store?.subscription_status === 'SUSPENDED' && (
             <div className="bg-amber-500 text-slate-950 px-4 py-2 text-[11px] font-extrabold text-center flex items-center justify-center gap-2 z-30 shadow-sm">
@@ -623,7 +624,7 @@
                   initial={{ scale: 0.8, opacity: 0 }}
                   animate={{ scale: 1, opacity: 1 }}
                   transition={{ type: 'spring', damping: 15 }}
-                  className="w-20 h-20 rounded-2xl bg-white p-1 shadow-xl border-2 border-white overflow-hidden flex-shrink-0"
+                  className="w-20 h-20 rounded-2xl bg-surface p-1 shadow-xl border-2 border-brand overflow-hidden flex-shrink-0"
                 >
                   <img src={optimizeImageUrl(store?.logo_url || "https://images.unsplash.com/photo-1590846406792-0adc7f938f1d?w=200&q=75", 200)} 
                        width="80" height="80" fetchpriority="high"
@@ -871,7 +872,7 @@
                     {product.description || 'Sem descrição cadastrada.'}
                   </p>
                   <div className="mt-2.5 flex items-baseline gap-2">
-                    <span className="font-black text-gray-900 text-sm">
+                    <span className="font-black text-brand text-sm">
                       R$ {product.price.toFixed(2).replace('.', ',')}
                     </span>
                     {product.is_paused === 1 && (
