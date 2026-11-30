@@ -65,6 +65,7 @@ Plataforma SaaS multi-tenant para restaurantes operarem **cardápio digital pró
 
 ## Documentação Complementar
 
+- **[Manual Técnico de Engenharia & Manutenção (Júnior → Sênior)](docs/MANUAL_TECNICO_ENGENHARIA.md)** — Guia completo de arquitetura, fluxo de desenvolvimento, regras de negócio, troubleshooting e evolução
 - [Schema do Banco SQLite](docs/schema_banco_de_dados.md)
 - [Integração Asaas (PIX & Assinaturas)](docs/integracao_asaas.md)
 - [Arquitetura React UI](docs/arquitetura_react_ui.md)
