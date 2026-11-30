@@ -3350,9 +3350,11 @@
       const [editFee, setEditFee] = useState('');
       const [editMinOrder, setEditMinOrder] = useState('');
       const [editTime, setEditTime] = useState('');
+      const [isMapModalOpen, setIsMapModalOpen] = useState(false);
       const mapContainerRef = useRef(null);
       const mapRef = useRef(null);
       const layersRef = useRef(null);
+      const radiusCircleRef = useRef(null);
 
       const normText = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
       const findMatchingZone = (nbName) => {
@@ -3505,8 +3507,9 @@
         });
 
         // Círculo tracejado do raio de alcance (estilo iFood)
+        radiusCircleRef.current = null;
         if (Number.isFinite(previewKm) && previewKm > 0) {
-          L.circle([lat, lng], {
+          radiusCircleRef.current = L.circle([lat, lng], {
             radius: previewKm * 1000,
             color: '#6366f1',
             weight: 2,
@@ -3524,7 +3527,34 @@
           iconAnchor: [17, 17]
         });
         L.marker([lat, lng], { icon: storeIcon }).addTo(group).bindPopup(`<strong>${store?.name || 'Restaurante'}</strong><br/>Raio de alcance: ${previewKm} km`);
-      }, [store?.lat, store?.lng, store?.name, zoneList, radiusKm, nearbyNeighborhoods, defaultQuickFee]);
+
+        const syncMapView = () => {
+          if (!mapRef.current) return;
+          mapRef.current.invalidateSize(false);
+          if (radiusCircleRef.current) {
+            try {
+              mapRef.current.fitBounds(radiusCircleRef.current.getBounds(), { padding: [24, 24], maxZoom: 15 });
+            } catch (_) {}
+          }
+        };
+        const t1 = setTimeout(syncMapView, 120);
+        const t2 = setTimeout(syncMapView, 420);
+        return () => {
+          clearTimeout(t1);
+          clearTimeout(t2);
+        };
+      }, [store?.lat, store?.lng, store?.name, zoneList, radiusKm, nearbyNeighborhoods, defaultQuickFee, isMapModalOpen]);
+
+      useEffect(() => {
+        if (!mapContainerRef.current || typeof ResizeObserver === 'undefined') return;
+        const ro = new ResizeObserver(() => {
+          if (mapRef.current) {
+            mapRef.current.invalidateSize(false);
+          }
+        });
+        ro.observe(mapContainerRef.current);
+        return () => ro.disconnect();
+      }, []);
 
       useEffect(() => {
         return () => {
@@ -3640,8 +3670,19 @@
             </div>
           </div>
 
+          {/* Backdrop quando o mapa estiver em Tela Cheia (Modal) */}
+          {isMapModalOpen && (
+            <div
+              className="fixed inset-0 bg-black/75 backdrop-blur-sm z-40"
+              onClick={() => setIsMapModalOpen(false)}
+            />
+          )}
+
           {/* Mapa de Raio e Bairros Selecionáveis estilo iFood */}
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl shadow-md space-y-3">
+          <div className={isMapModalOpen
+            ? 'fixed inset-3 md:inset-6 z-50 bg-slate-900 border-2 border-violet-500/40 p-4 md:p-5 rounded-2xl shadow-2xl flex flex-col space-y-3 overflow-y-auto'
+            : 'bg-slate-900 border border-slate-800 p-4 rounded-2xl shadow-md space-y-3'
+          }>
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div>
                 <h3 className="text-xs font-bold text-slate-200 uppercase tracking-wider flex items-center gap-2">
@@ -3677,6 +3718,14 @@
                     Até {preset.label}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={() => setIsMapModalOpen(prev => !prev)}
+                  className="px-3 py-1 rounded-lg text-[11px] font-bold border bg-slate-800 hover:bg-slate-700 text-white border-slate-700 transition flex items-center gap-1.5 ml-1"
+                >
+                  <i className={`fa-solid ${isMapModalOpen ? 'fa-compress' : 'fa-expand'}`}></i>
+                  <span>{isMapModalOpen ? 'Fechar Tela Cheia' : 'Expandir Mapa'}</span>
+                </button>
               </div>
             </div>
 
@@ -3750,7 +3799,12 @@
 
               {/* Mapa Interativo */}
               <div className="lg:col-span-3">
-                <div ref={mapContainerRef} className="w-full h-80 rounded-xl overflow-hidden border border-slate-800 bg-slate-950 z-10"></div>
+                <div
+                  ref={mapContainerRef}
+                  className={`w-full rounded-xl overflow-hidden border border-slate-800 bg-slate-950 z-10 ${
+                    isMapModalOpen ? 'h-[62vh] min-h-[440px]' : 'h-[420px]'
+                  }`}
+                ></div>
               </div>
             </div>
 
