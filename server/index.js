@@ -251,6 +251,12 @@ db.exec(`
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(tenant_slug) REFERENCES tenants(slug)
   );
+
+  CREATE TABLE IF NOT EXISTS neighborhood_geo_cache (
+    region_key TEXT PRIMARY KEY,
+    neighborhoods_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
 `);
 
 // Garantir colunas novas com migrações seguras
@@ -2162,20 +2168,68 @@ const server = http.createServer(async (req, res) => {
     };
 
     const ptsXY = items.map(it => toXY(it.lat, it.lng));
+    // Limita cada célula a um raio local máximo para evitar que um único bairro englobe metade da cidade
+    const maxCellKm = items.length <= 4 ? 1.8 : items.length <= 10 ? 2.2 : 2.8;
+    const octAngles = [0, 1, 2, 3, 4, 5, 6, 7].map(k => (Math.PI * k) / 4);
+
     return items.map((it, idx) => {
       if (Array.isArray(it.polygon) && it.polygon.length >= 3) return it;
       let cell = circlePoly.slice();
       const [ax, ay] = ptsXY[idx];
+      // Recorte pelo limite local ao redor do centro do próprio bairro
+      for (const ang of octAngles) {
+        const bx = ax + 2 * maxCellKm * Math.cos(ang);
+        const by = ay + 2 * maxCellKm * Math.sin(ang);
+        cell = clipHalfPlane(cell, ax, ay, bx, by);
+        if (cell.length < 3) break;
+      }
+      // Recorte Voronoi pelos bairros vizinhos
       for (let j = 0; j < ptsXY.length; j++) {
-        if (j === idx) continue;
+        if (j === idx || cell.length < 3) continue;
         const [bx, by] = ptsXY[j];
         if (Math.hypot(ax - bx, ay - by) < 0.02) continue;
         cell = clipHalfPlane(cell, ax, ay, bx, by);
-        if (cell.length < 3) break;
       }
       const polygon = cell.length >= 3 ? cell.map(([x, y]) => toLatLng(x, y)) : null;
       return { ...it, polygon };
     });
+  }
+
+  // Enriquecimento em background com todos os bairros reais da região via lz4.overpass-api.de
+  if (!global.__overpassInflight) global.__overpassInflight = new Set();
+  function triggerOverpassRegionEnrich(regionKey, lat, lng) {
+    if (global.__overpassInflight.has(regionKey)) return;
+    global.__overpassInflight.add(regionKey);
+    const rDeg = 0.115; // ~12.5 km
+    const bbox = `${(lat - rDeg).toFixed(4)},${(lng - rDeg).toFixed(4)},${(lat + rDeg).toFixed(4)},${(lng + rDeg).toFixed(4)}`;
+    const q = `[out:json][timeout:35];node["place"~"^(suburb|neighbourhood|quarter|borough)$"]["name"](${bbox});out 120;`;
+    fetch('https://lz4.overpass-api.de/api/interpreter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'LivreFood-SaaS/1.0' },
+      body: 'data=' + encodeURIComponent(q)
+    })
+      .then(r => r.text())
+      .then(txt => {
+        const data = JSON.parse(txt);
+        const els = Array.isArray(data?.elements) ? data.elements : [];
+        if (els.length === 0) return;
+        const row = db.prepare('SELECT neighborhoods_json FROM neighborhood_geo_cache WHERE region_key = ?').get(regionKey);
+        const existing = row ? JSON.parse(row.neighborhoods_json) : [];
+        const byNorm = new Map(existing.map(it => [it.norm, it]));
+        for (const el of els) {
+          const clean = String(el.tags?.name || '').trim();
+          if (!clean || clean.length < 2) continue;
+          const norm = clean.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+          if (!byNorm.has(norm) && Number.isFinite(el.lat) && Number.isFinite(el.lon)) {
+            byNorm.set(norm, { norm, name: clean, lat: el.lat, lng: el.lon });
+          }
+        }
+        const merged = Array.from(byNorm.values());
+        db.prepare('INSERT OR REPLACE INTO neighborhood_geo_cache (region_key, neighborhoods_json, updated_at) VALUES (?, ?, ?)')
+          .run(regionKey, JSON.stringify(merged), Date.now());
+      })
+      .catch(() => {})
+      .finally(() => global.__overpassInflight.delete(regionKey));
   }
 
   // GET /api/:slug/nearby-neighborhoods?radius_km=3
@@ -2191,94 +2245,120 @@ const server = http.createServer(async (req, res) => {
     const lat = Number(tenant.lat) || -23.55052;
     const lng = Number(tenant.lng) || -46.633308;
     const radiusKm = Math.min(25, Math.max(0.5, parseFloat(parsedUrl.searchParams.get('radius_km')) || 3));
-    const cacheKey = `${lat.toFixed(3)},${lng.toFixed(3)},${radiusKm}`;
-    const cached = global.__nearbyNeighborhoodsCache.get(cacheKey);
-    if (cached && Date.now() - cached.ts < 30 * 60 * 1000) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(cached.payload));
-      return;
-    }
+    const regionKey = `${lat.toFixed(2)},${lng.toFixed(2)}`;
 
     try {
-      const cosLat = Math.cos((lat * Math.PI) / 180) || 1;
-      const samplePoints = [[lat, lng]];
-      for (const frac of [0.38, 0.76]) {
-        const count = frac < 0.5 ? 4 : 8;
-        for (let i = 0; i < count; i++) {
-          const ang = (2 * Math.PI * i) / count + (frac > 0.5 ? Math.PI / 8 : 0);
-          const dLat = ((radiusKm * frac) / 111.32) * Math.cos(ang);
-          const dLng = ((radiusKm * frac) / (111.32 * cosLat)) * Math.sin(ang);
-          samplePoints.push([lat + dLat, lng + dLng]);
-        }
-      }
-
-      const byName = new Map();
+      const byNorm = new Map();
       let cityContext = '';
-      const addCandidate = (rawName, pLat, pLng) => {
+      const addPoint = (rawName, pLat, pLng) => {
         const clean = String(rawName || '').trim();
         if (!clean || clean.length < 2) return;
         const norm = clean.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-        const distanceKm = Number(haversineKm(lat, lng, pLat, pLng).toFixed(2));
-        if (distanceKm > radiusKm + 1.8) return;
-        const suggestedFee = distanceKm <= 2 ? 5.00 : distanceKm <= 4.5 ? 7.00 : distanceKm <= 7.5 ? 10.00 : 14.00;
-        const prev = byName.get(norm);
-        if (!prev || distanceKm < prev.distance_km) {
-          byName.set(norm, { name: clean, lat: pLat, lng: pLng, distance_km: distanceKm, suggested_fee: suggestedFee, polygon: null });
-        }
+        if (!byNorm.has(norm)) byNorm.set(norm, { norm, name: clean, lat: Number(pLat), lng: Number(pLng) });
       };
 
-      // 1) Amostragem radial via Nominatim (confiável e rápido ~300ms/ponto, resultado cacheado por 30 min)
-      for (const [pLat, pLng] of samplePoints) {
+      // 1) Lê cache persistente do SQLite (válido por 7 dias)
+      const cachedRow = db.prepare('SELECT neighborhoods_json, updated_at FROM neighborhood_geo_cache WHERE region_key = ?').get(regionKey);
+      if (cachedRow && Date.now() - cachedRow.updated_at < 7 * 24 * 60 * 60 * 1000) {
         try {
-          const cNom = new AbortController();
-          setTimeout(() => cNom.abort(), 3000);
-          const rNom = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${pLat}&lon=${pLng}`, {
-            headers: { 'User-Agent': 'LivreFood-SaaS/1.0' },
-            signal: cNom.signal
-          });
-          if (rNom.ok) {
-            const dNom = await rNom.json();
-            if (!cityContext) cityContext = dNom?.address?.city || dNom?.address?.town || dNom?.address?.municipality || '';
-            const nb = dNom?.address?.suburb || dNom?.address?.neighbourhood || dNom?.address?.quarter || dNom?.address?.city_district;
-            if (nb) addCandidate(nb, pLat, pLng);
+          for (const item of JSON.parse(cachedRow.neighborhoods_json)) {
+            addPoint(item.name, item.lat, item.lng);
           }
         } catch (_) {}
       }
 
-      // 2) Também posiciona bairros já cadastrados em delivery_zones no mapa (se ainda não estiverem no mapa)
-      const existingZones = db.prepare('SELECT name FROM delivery_zones WHERE tenant_slug = ?').all(slug);
-      const missingZones = existingZones.filter(z => {
-        const zName = String(z.name || '').trim();
-        if (!zName || /^raio\b/i.test(zName)) return false;
-        const norm = zName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-        return !byName.has(norm);
-      }).slice(0, 6);
+      // 2) Se ainda tiver poucos bairros (< 15), faz amostragem rápida no Nominatim e dispara enriquecimento Overpass em background
+      if (byNorm.size < 15) {
+        triggerOverpassRegionEnrich(regionKey, lat, lng);
+        const cosLat = Math.cos((lat * Math.PI) / 180) || 1;
+        const scanMaxKm = Math.max(radiusKm, 6);
+        const samplePoints = [[lat, lng]];
+        for (const frac of [0.28, 0.56, 0.84]) {
+          const count = frac < 0.4 ? 4 : 6;
+          for (let i = 0; i < count; i++) {
+            const ang = (2 * Math.PI * i) / count + frac;
+            samplePoints.push([
+              lat + ((scanMaxKm * frac) / 111.32) * Math.cos(ang),
+              lng + ((scanMaxKm * frac) / (111.32 * cosLat)) * Math.sin(ang)
+            ]);
+          }
+        }
 
-      for (const z of missingZones) {
-        try {
-          const c = new AbortController();
-          setTimeout(() => c.abort(), 3000);
-          const q = cityContext ? `${z.name}, ${cityContext}` : z.name;
-          const r = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}&limit=1`, {
-            headers: { 'User-Agent': 'LivreFood-SaaS/1.0' },
-            signal: c.signal
-          });
-          if (r.ok) {
-            const d = await r.json();
-            if (Array.isArray(d) && d[0]?.lat && d[0]?.lon) {
-              addCandidate(z.name, Number(d[0].lat), Number(d[0].lon));
+        // Descoberta rápida em paralelo via BigDataCloud (sem rate-limit 429/629, ~300ms)
+        await Promise.all(samplePoints.map(async ([pLat, pLng]) => {
+          try {
+            const cGeo = new AbortController();
+            setTimeout(() => cGeo.abort(), 4500);
+            const rGeo = await fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${pLat}&longitude=${pLng}&localityLanguage=pt`, {
+              signal: cGeo.signal
+            });
+            if (rGeo.ok) {
+              const dGeo = await rGeo.json();
+              const admins = Array.isArray(dGeo?.localityInfo?.administrative) ? dGeo.localityInfo.administrative : [];
+              const deepest = admins[admins.length - 1];
+              const cityName = dGeo?.locality || dGeo?.city || '';
+              if (!cityContext && cityName) cityContext = cityName;
+              // Usa o nível mais específico se for diferente da cidade/estado/país
+              const nb = deepest?.name && deepest.name !== cityName && (deepest.adminLevel >= 9 || admins.length >= 6)
+                ? deepest.name
+                : null;
+              if (nb) addPoint(nb, pLat, pLng);
             }
-          }
-        } catch (_) {}
+          } catch (_) {}
+        }));
       }
 
-      const rawList = Array.from(byName.values()).sort((a, b) => a.distance_km - b.distance_km).slice(0, 35);
-      const neighborhoods = buildVoronoiCellsInCircle(lat, lng, radiusKm, rawList);
-
-      const payload = { center: { lat, lng }, radius_km: radiusKm, neighborhoods, source: neighborhoods.length > 0 ? 'nominatim+voronoi' : 'fallback' };
-      if (neighborhoods.length > 0) {
-        global.__nearbyNeighborhoodsCache.set(cacheKey, { ts: Date.now(), payload });
+      // 3) Garante que bairros já cadastrados em delivery_zones também apareçam no mapa
+      const existingZones = db.prepare('SELECT name FROM delivery_zones WHERE tenant_slug = ?').all(slug);
+      for (const z of existingZones) {
+        const zName = String(z.name || '').trim();
+        if (!zName || /^raio\b/i.test(zName)) continue;
+        const norm = zName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        if (!byNorm.has(norm)) {
+          try {
+            const c = new AbortController();
+            setTimeout(() => c.abort(), 3000);
+            const q = cityContext ? `${zName}, ${cityContext}` : zName;
+            const r = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}&limit=1`, {
+              headers: { 'User-Agent': 'LivreFood-SaaS/1.0' },
+              signal: c.signal
+            });
+            if (r.ok) {
+              const d = await r.json();
+              if (Array.isArray(d) && d[0]?.lat && d[0]?.lon) {
+                addPoint(zName, Number(d[0].lat), Number(d[0].lon));
+              }
+            }
+          } catch (_) {}
+        }
       }
+
+      // Salva no cache persistente SQLite
+      const allRegionItems = Array.from(byNorm.values());
+      if (allRegionItems.length > 0) {
+        db.prepare('INSERT OR REPLACE INTO neighborhood_geo_cache (region_key, neighborhoods_json, updated_at) VALUES (?, ?, ?)')
+          .run(regionKey, JSON.stringify(allRegionItems), Date.now());
+      }
+
+      // Filtra apenas os bairros dentro do raio solicitado + calcula distância e taxa sugerida
+      const inRadius = allRegionItems
+        .map(it => {
+          const distanceKm = Number(haversineKm(lat, lng, it.lat, it.lng).toFixed(2));
+          const suggestedFee = distanceKm <= 2 ? 5.00 : distanceKm <= 4.5 ? 7.00 : distanceKm <= 7.5 ? 10.00 : 14.00;
+          return { name: it.name, lat: it.lat, lng: it.lng, distance_km: distanceKm, suggested_fee: suggestedFee, polygon: null };
+        })
+        .filter(it => it.distance_km <= radiusKm + 0.5)
+        .sort((a, b) => a.distance_km - b.distance_km)
+        .slice(0, 45);
+
+      const neighborhoods = buildVoronoiCellsInCircle(lat, lng, radiusKm, inRadius);
+      const payload = {
+        center: { lat, lng },
+        radius_km: radiusKm,
+        neighborhoods,
+        enriching: global.__overpassInflight.has(regionKey),
+        source: neighborhoods.length > 0 ? 'osm+voronoi' : 'fallback'
+      };
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(payload));
     } catch (err) {
