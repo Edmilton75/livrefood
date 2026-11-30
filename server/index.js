@@ -2119,6 +2119,175 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // Cache simples em memória para bairros próximos
+  if (!global.__nearbyNeighborhoodsCache) global.__nearbyNeighborhoodsCache = new Map();
+
+  // Gera células Voronoi recortadas pelo círculo do raio (estilo iFood) para bairros sem polígono explícito
+  function buildVoronoiCellsInCircle(centerLat, centerLng, radiusKm, items) {
+    if (!Array.isArray(items) || items.length === 0) return items;
+    const cosLat = Math.cos((centerLat * Math.PI) / 180) || 1;
+    const toXY = (la, ln) => [(ln - centerLng) * 111.32 * cosLat, (la - centerLat) * 111.32];
+    const toLatLng = (x, y) => [centerLat + y / 111.32, centerLng + x / (111.32 * cosLat)];
+
+    const circlePoly = [];
+    const steps = 36;
+    for (let i = 0; i < steps; i++) {
+      const a = (2 * Math.PI * i) / steps;
+      circlePoly.push([radiusKm * Math.cos(a), radiusKm * Math.sin(a)]);
+    }
+
+    const clipHalfPlane = (poly, ax, ay, bx, by) => {
+      // Mantém pontos p mais próximos de A (ax,ay) do que de B (bx,by)
+      const mx = (ax + bx) / 2, my = (ay + by) / 2;
+      const nx = ax - bx, ny = ay - by;
+      const side = (px, py) => (px - mx) * nx + (py - my) * ny;
+      const out = [];
+      for (let i = 0; i < poly.length; i++) {
+        const cur = poly[i];
+        const prev = poly[(i + poly.length - 1) % poly.length];
+        const dc = side(cur[0], cur[1]);
+        const dp = side(prev[0], prev[1]);
+        if (dc >= 0) {
+          if (dp < 0) {
+            const t = dp / (dp - dc);
+            out.push([prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])]);
+          }
+          out.push(cur);
+        } else if (dp >= 0) {
+          const t = dp / (dp - dc);
+          out.push([prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])]);
+        }
+      }
+      return out;
+    };
+
+    const ptsXY = items.map(it => toXY(it.lat, it.lng));
+    return items.map((it, idx) => {
+      if (Array.isArray(it.polygon) && it.polygon.length >= 3) return it;
+      let cell = circlePoly.slice();
+      const [ax, ay] = ptsXY[idx];
+      for (let j = 0; j < ptsXY.length; j++) {
+        if (j === idx) continue;
+        const [bx, by] = ptsXY[j];
+        if (Math.hypot(ax - bx, ay - by) < 0.02) continue;
+        cell = clipHalfPlane(cell, ax, ay, bx, by);
+        if (cell.length < 3) break;
+      }
+      const polygon = cell.length >= 3 ? cell.map(([x, y]) => toLatLng(x, y)) : null;
+      return { ...it, polygon };
+    });
+  }
+
+  // GET /api/:slug/nearby-neighborhoods?radius_km=3
+  if (pathname.match(/^\/api\/([a-z0-9-]+)\/nearby-neighborhoods$/) && method === 'GET') {
+    const slug = pathname.split('/')[2];
+    const tenant = db.prepare('SELECT lat, lng, name, address, cep FROM tenants WHERE slug = ?').get(slug);
+    if (!tenant) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+      return;
+    }
+
+    const lat = Number(tenant.lat) || -23.55052;
+    const lng = Number(tenant.lng) || -46.633308;
+    const radiusKm = Math.min(25, Math.max(0.5, parseFloat(parsedUrl.searchParams.get('radius_km')) || 3));
+    const cacheKey = `${lat.toFixed(3)},${lng.toFixed(3)},${radiusKm}`;
+    const cached = global.__nearbyNeighborhoodsCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 30 * 60 * 1000) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(cached.payload));
+      return;
+    }
+
+    try {
+      const cosLat = Math.cos((lat * Math.PI) / 180) || 1;
+      const samplePoints = [[lat, lng]];
+      for (const frac of [0.38, 0.76]) {
+        const count = frac < 0.5 ? 4 : 8;
+        for (let i = 0; i < count; i++) {
+          const ang = (2 * Math.PI * i) / count + (frac > 0.5 ? Math.PI / 8 : 0);
+          const dLat = ((radiusKm * frac) / 111.32) * Math.cos(ang);
+          const dLng = ((radiusKm * frac) / (111.32 * cosLat)) * Math.sin(ang);
+          samplePoints.push([lat + dLat, lng + dLng]);
+        }
+      }
+
+      const byName = new Map();
+      let cityContext = '';
+      const addCandidate = (rawName, pLat, pLng) => {
+        const clean = String(rawName || '').trim();
+        if (!clean || clean.length < 2) return;
+        const norm = clean.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        const distanceKm = Number(haversineKm(lat, lng, pLat, pLng).toFixed(2));
+        if (distanceKm > radiusKm + 1.8) return;
+        const suggestedFee = distanceKm <= 2 ? 5.00 : distanceKm <= 4.5 ? 7.00 : distanceKm <= 7.5 ? 10.00 : 14.00;
+        const prev = byName.get(norm);
+        if (!prev || distanceKm < prev.distance_km) {
+          byName.set(norm, { name: clean, lat: pLat, lng: pLng, distance_km: distanceKm, suggested_fee: suggestedFee, polygon: null });
+        }
+      };
+
+      // 1) Amostragem radial via Nominatim (confiável e rápido ~300ms/ponto, resultado cacheado por 30 min)
+      for (const [pLat, pLng] of samplePoints) {
+        try {
+          const cNom = new AbortController();
+          setTimeout(() => cNom.abort(), 3000);
+          const rNom = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${pLat}&lon=${pLng}`, {
+            headers: { 'User-Agent': 'LivreFood-SaaS/1.0' },
+            signal: cNom.signal
+          });
+          if (rNom.ok) {
+            const dNom = await rNom.json();
+            if (!cityContext) cityContext = dNom?.address?.city || dNom?.address?.town || dNom?.address?.municipality || '';
+            const nb = dNom?.address?.suburb || dNom?.address?.neighbourhood || dNom?.address?.quarter || dNom?.address?.city_district;
+            if (nb) addCandidate(nb, pLat, pLng);
+          }
+        } catch (_) {}
+      }
+
+      // 2) Também posiciona bairros já cadastrados em delivery_zones no mapa (se ainda não estiverem no mapa)
+      const existingZones = db.prepare('SELECT name FROM delivery_zones WHERE tenant_slug = ?').all(slug);
+      const missingZones = existingZones.filter(z => {
+        const zName = String(z.name || '').trim();
+        if (!zName || /^raio\b/i.test(zName)) return false;
+        const norm = zName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        return !byName.has(norm);
+      }).slice(0, 6);
+
+      for (const z of missingZones) {
+        try {
+          const c = new AbortController();
+          setTimeout(() => c.abort(), 3000);
+          const q = cityContext ? `${z.name}, ${cityContext}` : z.name;
+          const r = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}&limit=1`, {
+            headers: { 'User-Agent': 'LivreFood-SaaS/1.0' },
+            signal: c.signal
+          });
+          if (r.ok) {
+            const d = await r.json();
+            if (Array.isArray(d) && d[0]?.lat && d[0]?.lon) {
+              addCandidate(z.name, Number(d[0].lat), Number(d[0].lon));
+            }
+          }
+        } catch (_) {}
+      }
+
+      const rawList = Array.from(byName.values()).sort((a, b) => a.distance_km - b.distance_km).slice(0, 35);
+      const neighborhoods = buildVoronoiCellsInCircle(lat, lng, radiusKm, rawList);
+
+      const payload = { center: { lat, lng }, radius_km: radiusKm, neighborhoods, source: neighborhoods.length > 0 ? 'nominatim+voronoi' : 'fallback' };
+      if (neighborhoods.length > 0) {
+        global.__nearbyNeighborhoodsCache.set(cacheKey, { ts: Date.now(), payload });
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    } catch (err) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ center: { lat, lng }, radius_km: radiusKm, neighborhoods: [], source: 'fallback', warning: err.message }));
+    }
+    return;
+  }
+
   // GET /api/:slug/delivery-zones
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/delivery-zones$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
@@ -2141,7 +2310,7 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Nome do bairro ou região é obrigatório' }));
         return;
       }
-      const zoneId = 'z_' + Date.now();
+      const zoneId = 'z_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
       const parsedRadius = data.radius_km !== undefined && data.radius_km !== null && data.radius_km !== '' ? parseFloat(data.radius_km) : null;
       db.prepare(`
         INSERT INTO delivery_zones (id, tenant_slug, name, fee, min_order, estimated_time, radius_km, is_active)

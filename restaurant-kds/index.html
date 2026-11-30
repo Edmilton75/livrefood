@@ -1615,6 +1615,8 @@
                   key="zones"
                   store={store}
                   zones={zones}
+                  tenantSlug={tenantSlug}
+                  showToast={showToast}
                   onToggleZone={handleToggleZone}
                   onAddZone={handleAddZone}
                   onDeleteZone={handleDeleteZone}
@@ -3331,17 +3333,111 @@
     // ========================================================
     // 6. COMPONENTE: GESTÃO DE TAXAS & BAIRROS (DELIVERY ZONES)
     // ========================================================
-    function ZonesView({ store, zones = [], onToggleZone, onAddZone, onDeleteZone, onRainMode, onRefresh }) {
+    function ZonesView({ store, zones = [], tenantSlug: propSlug, showToast, onToggleZone, onAddZone, onDeleteZone, onRainMode, onRefresh }) {
+      const slug = propSlug || store?.slug || tenantSlug;
       const zoneList = Array.isArray(zones) ? zones : [];
       const [name, setName] = useState('');
       const [fee, setFee] = useState('');
       const [minOrder, setMinOrder] = useState('0');
       const [estimatedTime, setEstimatedTime] = useState('30-45 min');
       const [radiusKm, setRadiusKm] = useState('3');
+      const [defaultQuickFee, setDefaultQuickFee] = useState('7.00');
       const [isSubmitting, setIsSubmitting] = useState(false);
+      const [nearbyNeighborhoods, setNearbyNeighborhoods] = useState([]);
+      const [loadingNearby, setLoadingNearby] = useState(false);
+      const [nearbySource, setNearbySource] = useState('');
+      const [editingZoneId, setEditingZoneId] = useState(null);
+      const [editFee, setEditFee] = useState('');
+      const [editMinOrder, setEditMinOrder] = useState('');
+      const [editTime, setEditTime] = useState('');
       const mapContainerRef = useRef(null);
       const mapRef = useRef(null);
       const layersRef = useRef(null);
+
+      const normText = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+      const findMatchingZone = (nbName) => {
+        const n = normText(nbName);
+        return zoneList.find(z => normText(z.name) === n);
+      };
+
+      const fetchNearbyNeighborhoods = async (kmVal) => {
+        const km = parseFloat(kmVal) || 3;
+        setLoadingNearby(true);
+        try {
+          const res = await fetch(`/api/${slug}/nearby-neighborhoods?radius_km=${encodeURIComponent(km)}`);
+          const data = await res.json();
+          setNearbyNeighborhoods(Array.isArray(data?.neighborhoods) ? data.neighborhoods : []);
+          setNearbySource(data?.source || '');
+        } catch (err) {
+          setNearbyNeighborhoods([]);
+        } finally {
+          setLoadingNearby(false);
+        }
+      };
+
+      useEffect(() => {
+        fetchNearbyNeighborhoods(radiusKm);
+      }, [slug, store?.lat, store?.lng, radiusKm]);
+
+      const handleSelectNeighborhood = async (nb) => {
+        const existing = findMatchingZone(nb.name);
+        if (existing) {
+          await onToggleZone(existing);
+          return;
+        }
+        const chosenFee = parseFloat(defaultQuickFee) > 0 ? parseFloat(defaultQuickFee) : (nb.suggested_fee || 7.00);
+        const estTime = nb.distance_km <= 2 ? '20-30 min' : nb.distance_km <= 5 ? '30-45 min' : '45-60 min';
+        const ok = await onAddZone({
+          name: nb.name,
+          fee: chosenFee,
+          min_order: parseFloat(minOrder) || 0,
+          estimated_time: estTime,
+          radius_km: parseFloat(radiusKm) || Math.ceil(nb.distance_km || 3)
+        });
+        if (ok && showToast) showToast(`Bairro "${nb.name}" adicionado (R$ ${chosenFee.toFixed(2).replace('.', ',')})`, 'success');
+      };
+
+      const handleSelectAllNearby = async () => {
+        const missing = nearbyNeighborhoods.filter(nb => !findMatchingZone(nb.name));
+        if (missing.length === 0) return;
+        setIsSubmitting(true);
+        let added = 0;
+        for (const nb of missing) {
+          const chosenFee = parseFloat(defaultQuickFee) > 0 ? parseFloat(defaultQuickFee) : (nb.suggested_fee || 7.00);
+          const estTime = nb.distance_km <= 2 ? '20-30 min' : nb.distance_km <= 5 ? '30-45 min' : '45-60 min';
+          const ok = await onAddZone({
+            name: nb.name,
+            fee: chosenFee,
+            min_order: parseFloat(minOrder) || 0,
+            estimated_time: estTime,
+            radius_km: parseFloat(radiusKm) || Math.ceil(nb.distance_km || 3)
+          });
+          if (ok) added++;
+        }
+        setIsSubmitting(false);
+        if (showToast && added > 0) showToast(`${added} bairros do raio adicionados com sucesso!`, 'success');
+      };
+
+      const handleSaveZoneEdit = async (zone) => {
+        try {
+          const token = localStorage.getItem('token') || sessionStorage.getItem('token') || '';
+          const res = await fetch(`/api/delivery-zones/${zone.id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+            body: JSON.stringify({
+              fee: parseFloat(editFee) || 0,
+              min_order: parseFloat(editMinOrder) || 0,
+              estimated_time: editTime.trim() || zone.estimated_time || '30-45 min'
+            })
+          });
+          if (!res.ok) throw new Error('Falha ao atualizar taxa');
+          setEditingZoneId(null);
+          if (onRefresh) await onRefresh();
+          if (showToast) showToast(`Taxa de "${zone.name}" atualizada!`, 'success');
+        } catch (err) {
+          alert(err.message);
+        }
+      };
 
       const activeCount = zoneList.filter(z => z.is_active).length;
       const pausedCount = zoneList.length - activeCount;
@@ -3363,50 +3459,72 @@
         const map = mapRef.current;
         const group = layersRef.current;
         group.clearLayers();
-        map.setView([lat, lng], 12);
 
-        const storeIcon = L.divIcon({
-          className: '',
-          html: '<div style="background:#dc2626;color:#fff;width:32px;height:32px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:15px;box-shadow:0 4px 10px rgba(0,0,0,.4);border:2px solid #fff;">🏪</div>',
-          iconSize: [32, 32],
-          iconAnchor: [16, 16]
+        const previewKm = parseFloat(radiusKm) || 3;
+        const targetZoom = previewKm <= 2 ? 14 : previewKm <= 4 ? 13 : previewKm <= 8 ? 12 : 11;
+        map.setView([lat, lng], targetZoom);
+
+        // Desenhar bairros descobertos no raio (estilo iFood: áreas roxas quando selecionadas, cinza tracejado quando disponíveis)
+        nearbyNeighborhoods.forEach(nb => {
+          const matched = findMatchingZone(nb.name);
+          const isSelected = Boolean(matched && matched.is_active);
+          const isPaused = Boolean(matched && !matched.is_active);
+          const strokeColor = isSelected ? '#6d28d9' : isPaused ? '#d97706' : '#ca8a04';
+          const fillColor = isSelected ? '#8b5cf6' : isPaused ? '#fcd34d' : '#fef08a';
+          const fillOpacity = isSelected ? 0.36 : 0.30;
+
+          let layer;
+          if (Array.isArray(nb.polygon) && nb.polygon.length >= 3) {
+            layer = L.polygon(nb.polygon, {
+              color: strokeColor,
+              weight: isSelected ? 2 : 1.5,
+              dashArray: isSelected ? null : '4 3',
+              fillColor,
+              fillOpacity
+            });
+          } else {
+            layer = L.circle([nb.lat, nb.lng], {
+              radius: 420,
+              color: strokeColor,
+              weight: isSelected ? 2 : 1.5,
+              dashArray: isSelected ? null : '4 3',
+              fillColor,
+              fillOpacity
+            });
+          }
+
+          const statusTxt = isSelected
+            ? `✓ Ativo (R$ ${Number(matched.fee).toFixed(2).replace('.', ',')}) • Clique para pausar`
+            : isPaused
+            ? `⏸️ Pausado • Clique para reativar`
+            : `+ Clique para selecionar (${nb.distance_km} km)`;
+
+          layer.bindTooltip(`<strong>${nb.name}</strong><br/>${statusTxt}`, { sticky: true });
+          layer.on('click', () => handleSelectNeighborhood(nb));
+          layer.addTo(group);
         });
-        L.marker([lat, lng], { icon: storeIcon }).addTo(group).bindPopup(`<strong>${store?.name || 'Restaurante'}</strong><br/>Ponto central de entrega`);
 
-        // Desenhar raios configurados nas zonas ativas ou raios padrão (1, 3, 5, 8 km)
-        const configuredRings = zoneList
-          .filter(z => z.is_active && Number(z.radius_km) > 0)
-          .map(z => ({ km: Number(z.radius_km), label: `${z.name} (${Number(z.radius_km)} km • R$ ${Number(z.fee).toFixed(2).replace('.', ',')})`, color: '#10b981' }));
-        const baseRings = configuredRings.length > 0
-          ? configuredRings
-          : [
-              { km: 2, label: 'Raio 2 km (Curto)', color: '#10b981' },
-              { km: 5, label: 'Raio 5 km (Médio)', color: '#f59e0b' },
-              { km: 8, label: 'Raio 8 km (Estendido)', color: '#3b82f6' }
-            ];
-
-        baseRings.forEach(ring => {
-          L.circle([lat, lng], {
-            radius: ring.km * 1000,
-            color: ring.color,
-            weight: 1.5,
-            fillColor: ring.color,
-            fillOpacity: 0.06,
-            dashArray: '4 4'
-          }).addTo(group).bindTooltip(ring.label, { sticky: true });
-        });
-
-        const previewKm = parseFloat(radiusKm);
+        // Círculo tracejado do raio de alcance (estilo iFood)
         if (Number.isFinite(previewKm) && previewKm > 0) {
           L.circle([lat, lng], {
             radius: previewKm * 1000,
-            color: '#f97316',
-            weight: 2.5,
-            fillColor: '#f97316',
-            fillOpacity: 0.12
-          }).addTo(group).bindTooltip(`Novo raio selecionado: ${previewKm} km`, { sticky: true });
+            color: '#6366f1',
+            weight: 2,
+            dashArray: '6 6',
+            fillColor: '#6366f1',
+            fillOpacity: 0.05,
+            interactive: false
+          }).addTo(group);
         }
-      }, [store?.lat, store?.lng, store?.name, zoneList, radiusKm]);
+
+        const storeIcon = L.divIcon({
+          className: '',
+          html: '<div style="background:#dc2626;color:#fff;width:34px;height:34px;border-radius:999px;display:flex;align-items:center;justify-content:center;font-size:16px;box-shadow:0 4px 12px rgba(0,0,0,.45);border:2.5px solid #fff;">🍽️</div>',
+          iconSize: [34, 34],
+          iconAnchor: [17, 17]
+        });
+        L.marker([lat, lng], { icon: storeIcon }).addTo(group).bindPopup(`<strong>${store?.name || 'Restaurante'}</strong><br/>Raio de alcance: ${previewKm} km`);
+      }, [store?.lat, store?.lng, store?.name, zoneList, radiusKm, nearbyNeighborhoods, defaultQuickFee]);
 
       useEffect(() => {
         return () => {
@@ -3522,46 +3640,168 @@
             </div>
           </div>
 
-          {/* Mapa de Raio de Entrega estilo iFood / 99Food */}
+          {/* Mapa de Raio e Bairros Selecionáveis estilo iFood */}
           <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl shadow-md space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div>
                 <h3 className="text-xs font-bold text-slate-200 uppercase tracking-wider flex items-center gap-2">
-                  <i className="fa-solid fa-bullseye text-orange-400"></i>
-                  <span>Mapa de Raio de Cobertura da Loja</span>
+                  <i className="fa-solid fa-map-location-dot text-violet-400"></i>
+                  <span>Minha Área de Entrega (Raio + Bairros)</span>
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  Visualize o alcance em km a partir do seu restaurante e defina taxas por bairro ou por raio (círculo laranja).
+                  Escolha o raio em km e clique nos bairros no mapa (ou na lista abaixo) para liberar entrega e definir a taxa.
                 </p>
               </div>
-              <div className="flex flex-wrap gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {[
-                  { km: '2', label: 'Até 2 km', fee: '5.00', time: '20-30 min' },
-                  { km: '5', label: 'Até 5 km', fee: '8.00', time: '30-40 min' },
-                  { km: '8', label: 'Até 8 km', fee: '12.00', time: '40-50 min' },
-                  { km: '12', label: 'Até 12 km', fee: '16.00', time: '45-60 min' }
+                  { km: '2', label: '2 km', fee: '5.00', time: '20-30 min' },
+                  { km: '3', label: '3 km', fee: '7.00', time: '25-40 min' },
+                  { km: '5', label: '5 km', fee: '9.00', time: '30-45 min' },
+                  { km: '8', label: '8 km', fee: '12.00', time: '40-55 min' },
+                  { km: '12', label: '12 km', fee: '16.00', time: '45-60 min' }
                 ].map(preset => (
                   <button
                     key={preset.km}
                     type="button"
                     onClick={() => {
                       setRadiusKm(preset.km);
-                      if (!name.trim()) setName(`Raio ${preset.label}`);
-                      if (!fee) setFee(preset.fee);
+                      setDefaultQuickFee(preset.fee);
                       setEstimatedTime(preset.time);
                     }}
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
                       radiusKm === preset.km
-                        ? 'bg-orange-500/20 text-orange-300 border-orange-500/50'
+                        ? 'bg-violet-600 text-white border-violet-500 shadow-sm'
                         : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-white'
                     }`}
                   >
-                    {preset.label}
+                    Até {preset.label}
                   </button>
                 ))}
               </div>
             </div>
-            <div ref={mapContainerRef} className="w-full h-64 rounded-xl overflow-hidden border border-slate-800 bg-slate-950 z-10"></div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-4 gap-3">
+              {/* Painel Lateral Estilo iFood */}
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between gap-3">
+                <div className="grid grid-cols-2 gap-2 text-center">
+                  <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5">
+                    <div className="text-lg font-black text-violet-400">{activeCount}</div>
+                    <div className="text-[10px] font-bold text-slate-400 uppercase">Áreas ativas</div>
+                  </div>
+                  <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5">
+                    <div className="text-lg font-black text-white">{radiusKm} km</div>
+                    <div className="text-[10px] font-bold text-slate-400 uppercase">Alcance</div>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                      Raio personalizado (km)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0.5"
+                      max="25"
+                      value={radiusKm}
+                      onChange={e => setRadiusKm(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none focus:border-violet-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                      Taxa padrão p/ clique (R$)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.50"
+                      min="0"
+                      value={defaultQuickFee}
+                      onChange={e => setDefaultQuickFee(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none focus:border-violet-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() => fetchNearbyNeighborhoods(radiusKm)}
+                    disabled={loadingNearby}
+                    className="w-full py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold transition flex items-center justify-center gap-1.5"
+                  >
+                    <i className={`fa-solid ${loadingNearby ? 'fa-spinner fa-spin' : 'fa-magnifying-glass-location'}`}></i>
+                    <span>{loadingNearby ? 'Buscando bairros...' : 'Atualizar bairros no raio'}</span>
+                  </button>
+                  {nearbyNeighborhoods.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleSelectAllNearby}
+                      disabled={isSubmitting}
+                      className="w-full py-2 px-3 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-black transition flex items-center justify-center gap-1.5 shadow-md"
+                    >
+                      <i className="fa-solid fa-check-double"></i>
+                      <span>Selecionar todos ({nearbyNeighborhoods.filter(n => !findMatchingZone(n.name)).length})</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Mapa Interativo */}
+              <div className="lg:col-span-3">
+                <div ref={mapContainerRef} className="w-full h-80 rounded-xl overflow-hidden border border-slate-800 bg-slate-950 z-10"></div>
+              </div>
+            </div>
+
+            {/* Bairros Encontrados no Raio (Seleção com 1 clique) */}
+            <div className="pt-2 border-t border-slate-800/80">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wider">
+                  Bairros encontrados no raio de {radiusKm} km ({nearbyNeighborhoods.length})
+                </span>
+                <span className="text-[10px] text-slate-500">
+                  Roxo = Selecionado • Cinza = Clique para adicionar
+                </span>
+              </div>
+              {loadingNearby ? (
+                <div className="text-xs text-slate-400 py-2">Carregando bairros reais ao redor do restaurante...</div>
+              ) : nearbyNeighborhoods.length === 0 ? (
+                <div className="text-xs text-slate-500 py-1">
+                  {nearbySource === 'fallback'
+                    ? 'Não foi possível consultar o mapa de bairros agora; use o formulário abaixo para cadastrar manualmente.'
+                    : 'Nenhum bairro mapeado neste raio. Tente aumentar o raio em km ou cadastre manualmente abaixo.'}
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-2 max-h-40 overflow-y-auto pr-1">
+                  {nearbyNeighborhoods.map(nb => {
+                    const matched = findMatchingZone(nb.name);
+                    const isSelected = Boolean(matched && matched.is_active);
+                    const isPaused = Boolean(matched && !matched.is_active);
+                    return (
+                      <button
+                        key={nb.name}
+                        type="button"
+                        onClick={() => handleSelectNeighborhood(nb)}
+                        className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border transition flex items-center gap-1.5 ${
+                          isSelected
+                            ? 'bg-violet-600/25 text-violet-200 border-violet-500/60 hover:bg-violet-600/35'
+                            : isPaused
+                            ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                            : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-violet-500/50 hover:text-white'
+                        }`}
+                      >
+                        <span>{isSelected ? '✓' : isPaused ? '⏸' : '+'}</span>
+                        <span>{nb.name}</span>
+                        <span className="text-[10px] opacity-75 font-mono">
+                          {nb.distance_km}km {matched ? `• R$${Number(matched.fee).toFixed(2).replace('.', ',')}` : ''}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Formulário: Adicionar Novo Bairro ou Raio */}
@@ -3686,13 +3926,77 @@
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-4 self-end sm:self-auto">
-                      <div className="text-right">
-                        <span className="text-sm font-black text-emerald-400 font-mono block">
-                          R$ {Number(zone.fee).toFixed(2).replace('.', ',')}
-                        </span>
-                        <span className="text-[10px] text-slate-500 uppercase tracking-wider">Taxa de Entrega</span>
-                      </div>
+                    <div className="flex flex-wrap items-center gap-3 self-end sm:self-auto">
+                      {editingZoneId === zone.id ? (
+                        <div className="flex flex-wrap items-center gap-2 bg-slate-950 border border-violet-500/40 rounded-xl p-2">
+                          <div>
+                            <label className="block text-[9px] text-slate-400 uppercase font-bold">Taxa (R$)</label>
+                            <input
+                              type="number"
+                              step="0.50"
+                              value={editFee}
+                              onChange={e => setEditFee(e.target.value)}
+                              className="w-20 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white font-mono"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[9px] text-slate-400 uppercase font-bold">Mínimo (R$)</label>
+                            <input
+                              type="number"
+                              step="1"
+                              value={editMinOrder}
+                              onChange={e => setEditMinOrder(e.target.value)}
+                              className="w-20 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white font-mono"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[9px] text-slate-400 uppercase font-bold">Tempo</label>
+                            <input
+                              type="text"
+                              value={editTime}
+                              onChange={e => setEditTime(e.target.value)}
+                              className="w-24 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleSaveZoneEdit(zone)}
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
+                          >
+                            Salvar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingZoneId(null)}
+                            className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="text-right">
+                            <span className="text-sm font-black text-emerald-400 font-mono block">
+                              R$ {Number(zone.fee).toFixed(2).replace('.', ',')}
+                            </span>
+                            <span className="text-[10px] text-slate-500 uppercase tracking-wider">Taxa de Entrega</span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingZoneId(zone.id);
+                              setEditFee(String(zone.fee ?? 0));
+                              setEditMinOrder(String(zone.min_order ?? 0));
+                              setEditTime(zone.estimated_time || '30-45 min');
+                            }}
+                            className="w-8 h-8 rounded-xl bg-slate-800 hover:bg-violet-500/20 text-slate-300 hover:text-violet-300 border border-slate-700 transition flex items-center justify-center text-xs"
+                            title={`Editar taxa de ${zone.name}`}
+                          >
+                            <i className="fa-solid fa-pen"></i>
+                          </button>
+                        </>
+                      )}
 
                       {/* Botão de Toggle Ativo / Pausado */}
                       <button
