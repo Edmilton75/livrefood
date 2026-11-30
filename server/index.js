@@ -630,6 +630,7 @@ function getAuthoritativeOptionGroups(product) {
     } catch (e) {}
   }
   const cat = String(product?.category || '').toLowerCase();
+  const nm = String(product?.name || '').toLowerCase();
   if (cat.includes('burger') || cat.includes('hambur') || cat.includes('lanche')) {
     return [
       { id: 'meat_point', name: 'Ponto da Carne', items: [{ id: 'mp_1', name: 'Ao Ponto (Suculento)', price: 0 }, { id: 'mp_2', name: 'Bem Passado', price: 0 }, { id: 'mp_3', name: 'Mal Passado', price: 0 }] },
