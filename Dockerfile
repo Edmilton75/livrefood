@@ -15,7 +15,7 @@ RUN npm ci
 COPY scripts ./scripts
 COPY customer-pwa ./customer-pwa
 COPY restaurant-kds ./restaurant-kds
-COPY restaurant-cardapio ./restaurant-cardapio
+COPY restaurant-admin ./restaurant-admin
 COPY superadmin ./superadmin
 COPY driver-app ./driver-app
 
