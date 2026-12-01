@@ -11,6 +11,10 @@ services:
       dockerfile: Dockerfile
     container_name: delivery-saas-app
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       - NODE_ENV=production
       - PORT=3000

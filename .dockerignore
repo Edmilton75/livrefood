@@ -21,6 +21,13 @@ server/delivery.db
 server/delivery.db-journal
 server/delivery.db-wal
 server/delivery.db-shm
+server/delivery_backup_*.db
+server/uploads
+backups
+dist
+docs
+fleetbase
+tools
 *.sqlite
 *.sqlite3
 

@@ -1,40 +1,58 @@
 # ========================================================
-# Dockerfile Multi-Tenant Delivery SaaS (Produção)
-# Baseado em Node.js 22 LTS Alpine (Leve, Seguro e Rápido)
+# Dockerfile Multi-Stage — LivreFood Delivery SaaS (Produção)
+# Stage 1 (builder): compila os frontends React/JSX com esbuild
+# Stage 2 (runner):  imagem enxuta node:22-alpine sem root (USER node)
 # ========================================================
-FROM node:22-alpine
 
-# Instala curl para healthcheck e tzdata para fuso horário de Brasília
-RUN apk add --no-cache curl tzdata
+# ---------- Stage 1: Builder ----------
+FROM node:22-alpine AS builder
 
-# Configura Timezone oficial para o Brasil (Horário de Brasília)
-ENV TZ=America/Sao_Paulo
+WORKDIR /build
 
-WORKDIR /app
-
-# Instala dependências e compila os bundles React (esbuild -> dist/)
 COPY package*.json ./
 RUN npm ci
 
-# Copia todos os arquivos da aplicação e gera dist/ pré-compilado
-COPY . .
-RUN npm run build && npm prune --omit=dev
+COPY scripts ./scripts
+COPY customer-pwa ./customer-pwa
+COPY restaurant-kds ./restaurant-kds
+COPY restaurant-cardapio ./restaurant-cardapio
+COPY superadmin ./superadmin
+COPY driver-app ./driver-app
 
-# Cria os diretórios necessários para persistência de dados, uploads e backups
-RUN mkdir -p /app/data /app/data/uploads /app/backups
+RUN npm run build
 
-# Define as variáveis de ambiente padrão para container
+# ---------- Stage 2: Runner (Produção sem privilégios) ----------
+FROM node:22-alpine AS runner
+
+# Instala curl para healthcheck e tzdata para fuso horário oficial
+RUN apk add --no-cache curl tzdata
+
+ENV TZ=America/Sao_Paulo
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV DB_PATH=/app/data/delivery.db
 ENV UPLOADS_DIR=/app/data/uploads
 
-# Expõe a porta interna da aplicação
+WORKDIR /app
+
+# Copia apenas runtime e artefatos compilados com dono node:node
+COPY --chown=node:node package*.json ./
+COPY --chown=node:node server ./server
+COPY --chown=node:node public ./public
+COPY --chown=node:node restaurant-admin ./restaurant-admin
+COPY --chown=node:node scripts/backup.js ./scripts/backup.js
+COPY --from=builder --chown=node:node /build/dist ./dist
+
+# Diretórios graváveis de dados persistentes pertencentes ao usuário node
+RUN mkdir -p /app/data /app/data/uploads /app/backups \
+  && chown -R node:node /app/data /app/backups
+
+# Executa com usuário sem privilégios (container hardening)
+USER node
+
 EXPOSE 3000
 
-# Healthcheck nativo do Docker verificando a API e o banco SQLite
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD curl -f http://localhost:3000/api/health || exit 1
 
-# Comando de inicialização do servidor
 CMD ["node", "server/index.js"]

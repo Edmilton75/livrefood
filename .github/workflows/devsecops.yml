@@ -1,0 +1,83 @@
+name: DevSecOps CI — Build, SAST & Container Scan
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  build-and-smoke:
+    name: Build Frontends & Node Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install devDependencies & build bundles
+        run: |
+          npm ci
+          npm run build
+
+      - name: Verify backend JS syntax
+        run: |
+          node --check server/index.js
+          node --check server/asaas.js
+          node --check server/whatsapp.js
+
+  sast-semgrep:
+    name: SAST Security Scan (Semgrep)
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep SAST (JavaScript & OWASP Top 10)
+        run: |
+          semgrep scan \
+            --config p/javascript \
+            --config p/owasp-top-ten \
+            --config p/secrets \
+            --exclude dist \
+            --exclude node_modules \
+            --exclude scripts \
+            --error
+
+  container-trivy:
+    name: Docker Multi-Stage Build & Trivy Scan
+    runs-on: ubuntu-latest
+    needs: build-and-smoke
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build multi-stage Docker image
+        run: docker build -t livrefood:ci .
+
+      - name: Verify container runs as non-root (USER node)
+        run: |
+          CONTAINER_USER=$(docker inspect --format='{{.Config.User}}' livrefood:ci)
+          echo "Container USER=$CONTAINER_USER"
+          test "$CONTAINER_USER" = "node"
+
+      - name: Run Trivy vulnerability scanner (Docker image)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: "livrefood:ci"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
