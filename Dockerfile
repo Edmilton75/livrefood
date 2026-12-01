@@ -24,8 +24,13 @@ RUN npm run build
 # ---------- Stage 2: Runner (Produção sem privilégios) ----------
 FROM node:22-alpine AS runner
 
-# Instala curl para healthcheck e tzdata para fuso horário oficial
-RUN apk add --no-cache curl tzdata
+# Atualiza pacotes do sistema (corrige CVEs de OpenSSL/Alpine), instala curl e tzdata,
+# e remove npm/yarn/corepack da imagem final para reduzir superfície de ataque e zerar CVEs
+RUN apk upgrade --no-cache \
+  && apk add --no-cache curl tzdata \
+  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+            /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+            /opt/yarn* /usr/local/bin/yarn /usr/local/bin/yarnpkg
 
 ENV TZ=America/Sao_Paulo
 ENV NODE_ENV=production
