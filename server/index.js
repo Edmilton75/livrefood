@@ -28,6 +28,25 @@ const { DatabaseSync } = require('node:sqlite');
   } catch (e) {}
 })();
 
+function sendJson(res, statusCode, payload) {
+  res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(payload));
+}
+
+function normalizeText(str) {
+  return String(str || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 4500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(String(password), salt, 64).toString('hex');
@@ -523,8 +542,7 @@ function getSessionFromReq(req) {
 function requireSuperAdmin(req, res) {
   const sess = getSessionFromReq(req);
   if (!sess || sess.type !== 'SUPERADMIN') {
-    res.writeHead(401, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Autenticação de SuperAdmin obrigatória.' }));
+    sendJson(res, 401, { error: 'Autenticação de SuperAdmin obrigatória.' });
     return null;
   }
   return sess;
@@ -533,8 +551,7 @@ function requireSuperAdmin(req, res) {
 function requireTenantAuth(req, res, targetSlug = null, allowedRoles = null) {
   const sess = getSessionFromReq(req);
   if (!sess) {
-    res.writeHead(401, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Sessão expirada ou não autenticada. Faça login novamente.' }));
+    sendJson(res, 401, { error: 'Sessão expirada ou não autenticada. Faça login novamente.' });
     return null;
   }
   if (sess.type === 'SUPERADMIN') return sess;
@@ -542,31 +559,27 @@ function requireTenantAuth(req, res, targetSlug = null, allowedRoles = null) {
     if (Array.isArray(allowedRoles) && allowedRoles.length > 0) {
       const userRole = String(sess.role || 'ADMIN').toUpperCase();
       if (!allowedRoles.includes(userRole)) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Permissão insuficiente para esta operação.' }));
+        sendJson(res, 403, { error: 'Permissão insuficiente para esta operação.' });
         return null;
       }
     }
     return sess;
   }
-  res.writeHead(403, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ error: 'Acesso negado para esta loja.' }));
+  sendJson(res, 403, { error: 'Acesso negado para esta loja.' });
   return null;
 }
 
 function requireDriverOrTenantAuth(req, res, targetSlug = null) {
   const sess = getSessionFromReq(req);
   if (!sess) {
-    res.writeHead(401, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Autenticação do entregador ou loja obrigatória.' }));
+    sendJson(res, 401, { error: 'Autenticação do entregador ou loja obrigatória.' });
     return null;
   }
   if (sess.type === 'SUPERADMIN') return sess;
   if ((sess.type === 'TENANT' || sess.type === 'DRIVER') && (!targetSlug || sess.slug === targetSlug)) {
     return sess;
   }
-  res.writeHead(403, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ error: 'Acesso negado para esta loja.' }));
+  sendJson(res, 403, { error: 'Acesso negado para esta loja.' });
   return null;
 }
 
@@ -1101,8 +1114,7 @@ const server = http.createServer(async (req, res) => {
       }));
       return;
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'error', error: e.message }));
+      sendJson(res, 500, { status: 'error', error: e.message });
       return;
     }
   }
@@ -1182,23 +1194,19 @@ const server = http.createServer(async (req, res) => {
       const expectedPass = process.env.SUPERADMIN_PASSWORD || (IS_PROD ? '' : '123456');
 
       if (!expectedPass) {
-        res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'SUPERADMIN_PASSWORD não configurada no ambiente de produção.' }));
+        sendJson(res, 503, { error: 'SUPERADMIN_PASSWORD não configurada no ambiente de produção.' });
         return;
       }
 
       if (!safeCompareSecret(email, expectedEmail) || !safeCompareSecret(password, expectedPass)) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Credenciais de SuperAdmin inválidas.' }));
+        sendJson(res, 401, { error: 'Credenciais de SuperAdmin inválidas.' });
         return;
       }
 
       const sess = createSession({ type: 'SUPERADMIN', subject: expectedEmail });
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, token: sess.token, email: expectedEmail }));
+      sendJson(res, 200, { success: true, token: sess.token, email: expectedEmail });
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -1214,15 +1222,13 @@ const server = http.createServer(async (req, res) => {
       const password = String(data.password || '');
 
       if (!term || !password) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Informe seu e-mail ou link da loja e sua senha.' }));
+        sendJson(res, 400, { error: 'Informe seu e-mail ou link da loja e sua senha.' });
         return;
       }
 
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ? OR LOWER(email) = ?').get(term, term);
       if (!tenant || !verifyPassword(password, tenant.password_hash)) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Credenciais inválidas. Verifique seu link/e-mail e senha.' }));
+        sendJson(res, 401, { error: 'Credenciais inválidas. Verifique seu link/e-mail e senha.' });
         return;
       }
 
@@ -1248,8 +1254,7 @@ const server = http.createServer(async (req, res) => {
         }
       }));
     } catch (err) {
-      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Erro no login: ' + err.message }));
+      sendJson(res, err.statusCode || 500, { error: 'Erro no login: ' + err.message });
     }
     return;
   }
@@ -1263,22 +1268,19 @@ const server = http.createServer(async (req, res) => {
       const data = await parseJsonBody(req);
       const term = String(data.emailOrSlug || '').trim().toLowerCase();
       if (!term) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Informe o link da loja (slug) ou e-mail cadastrado.' }));
+        sendJson(res, 400, { error: 'Informe o link da loja (slug) ou e-mail cadastrado.' });
         return;
       }
 
       const tenant = db.prepare('SELECT id, slug, name, phone, email FROM tenants WHERE slug = ? OR LOWER(email) = ?').get(term, term);
       if (!tenant) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Restaurante não encontrado com esse link ou e-mail.' }));
+        sendJson(res, 404, { error: 'Restaurante não encontrado com esse link ou e-mail.' });
         return;
       }
 
       const allowTestOtp = !IS_PROD || process.env.ALLOW_TEST_OTP === 'true';
       if (!tenant.phone && !allowTestOtp) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Esta loja não possui WhatsApp cadastrado. Solicite a redefinição ao SuperAdmin.' }));
+        sendJson(res, 400, { error: 'Esta loja não possui WhatsApp cadastrado. Solicite a redefinição ao SuperAdmin.' });
         return;
       }
 
@@ -1310,8 +1312,7 @@ const server = http.createServer(async (req, res) => {
         ...(allowTestOtp ? { testCode: code } : {})
       }));
     } catch (err) {
-      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message || 'Erro ao solicitar recuperação de senha.' }));
+      sendJson(res, err.statusCode || 500, { error: err.message || 'Erro ao solicitar recuperação de senha.' });
     }
     return;
   }
@@ -1328,42 +1329,36 @@ const server = http.createServer(async (req, res) => {
       const newPassword = String(data.newPassword || '');
 
       if (!term || !code) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Informe a loja e o código de verificação.' }));
+        sendJson(res, 400, { error: 'Informe a loja e o código de verificação.' });
         return;
       }
       if (newPassword.length < 8) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'A nova senha deve ter no mínimo 8 caracteres.' }));
+        sendJson(res, 400, { error: 'A nova senha deve ter no mínimo 8 caracteres.' });
         return;
       }
 
       const tenant = db.prepare('SELECT id, slug, name FROM tenants WHERE slug = ? OR LOWER(email) = ?').get(term, term);
       if (!tenant) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Restaurante não encontrado.' }));
+        sendJson(res, 404, { error: 'Restaurante não encontrado.' });
         return;
       }
 
       const record = tenantResetStore.get(tenant.slug);
       if (!record || Date.now() > record.expiresAt) {
         tenantResetStore.delete(tenant.slug);
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Código expirado ou não solicitado. Peça um novo código.' }));
+        sendJson(res, 400, { error: 'Código expirado ou não solicitado. Peça um novo código.' });
         return;
       }
 
       if (record.attempts >= 5) {
         tenantResetStore.delete(tenant.slug);
-        res.writeHead(429, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Muitas tentativas incorretas. Solicite um novo código.' }));
+        sendJson(res, 429, { error: 'Muitas tentativas incorretas. Solicite um novo código.' });
         return;
       }
 
       if (!safeCompareSecret(code, record.code)) {
         record.attempts += 1;
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Código de verificação inválido.' }));
+        sendJson(res, 401, { error: 'Código de verificação inválido.' });
         return;
       }
 
@@ -1386,8 +1381,7 @@ const server = http.createServer(async (req, res) => {
         message: 'Senha redefinida com sucesso! Você já pode entrar no painel.'
       }));
     } catch (err) {
-      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message || 'Erro ao redefinir senha.' }));
+      sendJson(res, err.statusCode || 500, { error: err.message || 'Erro ao redefinir senha.' });
     }
     return;
   }
@@ -1409,8 +1403,7 @@ const server = http.createServer(async (req, res) => {
       const name = String(data.name || '').trim();
 
       if (!rawPhone || rawPhone.length < 8) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Número de telefone/WhatsApp inválido.' }));
+        sendJson(res, 400, { error: 'Número de telefone/WhatsApp inválido.' });
         return;
       }
 
@@ -1440,8 +1433,7 @@ const server = http.createServer(async (req, res) => {
         phone: rawPhone
       }));
     } catch (err) {
-      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Erro ao gerar código: ' + err.message }));
+      sendJson(res, err.statusCode || 500, { error: 'Erro ao gerar código: ' + err.message });
     }
     return;
   }
@@ -1460,8 +1452,7 @@ const server = http.createServer(async (req, res) => {
       const name = String(data.name || '').trim();
 
       if (!rawPhone) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Telefone é obrigatório.' }));
+        sendJson(res, 400, { error: 'Telefone é obrigatório.' });
         return;
       }
 
@@ -1470,8 +1461,7 @@ const server = http.createServer(async (req, res) => {
       const validStored = stored && Date.now() <= stored.expiresAt && safeCompareSecret(stored.code, code);
       const validTest = allowTestOtp && code === '1234';
       if (!validStored && !validTest) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Código inválido ou expirado.' }));
+        sendJson(res, 400, { error: 'Código inválido ou expirado.' });
         return;
       }
 
@@ -1489,8 +1479,7 @@ const server = http.createServer(async (req, res) => {
         }
       }));
     } catch (err) {
-      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Erro ao verificar código: ' + err.message }));
+      sendJson(res, err.statusCode || 500, { error: 'Erro ao verificar código: ' + err.message });
     }
     return;
   }
@@ -1503,15 +1492,13 @@ const server = http.createServer(async (req, res) => {
     const slug = custOrdersMatch[1];
     const sess = getSessionFromReq(req);
     if (!sess) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Faça login com seu telefone para consultar seu histórico.' }));
+      sendJson(res, 401, { error: 'Faça login com seu telefone para consultar seu histórico.' });
       return;
     }
 
     const rawPhone = String(parsedUrl.searchParams.get('phone') || sess.subject || '').replace(/\D/g, '');
     if (!rawPhone) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Telefone é obrigatório.' }));
+      sendJson(res, 400, { error: 'Telefone é obrigatório.' });
       return;
     }
 
@@ -1519,8 +1506,7 @@ const server = http.createServer(async (req, res) => {
       || (sess.type === 'TENANT' && sess.slug === slug)
       || (sess.type === 'CUSTOMER' && sess.subject === rawPhone);
     if (!isAllowed) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Acesso negado ao histórico de outro cliente.' }));
+      sendJson(res, 403, { error: 'Acesso negado ao histórico de outro cliente.' });
       return;
     }
 
@@ -1543,11 +1529,9 @@ const server = http.createServer(async (req, res) => {
         };
       });
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(parsed));
+      sendJson(res, 200, parsed);
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Erro ao buscar pedidos: ' + err.message }));
+      sendJson(res, 500, { error: 'Erro ao buscar pedidos: ' + err.message });
     }
     return;
   }
@@ -1558,8 +1542,7 @@ const server = http.createServer(async (req, res) => {
     const slug = custAnonMatch[1];
     const sess = getSessionFromReq(req);
     if (!sess) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Autenticação obrigatória para solicitar exclusão/anonimização (LGPD).' }));
+      sendJson(res, 401, { error: 'Autenticação obrigatória para solicitar exclusão/anonimização (LGPD).' });
       return;
     }
     try {
@@ -1569,8 +1552,7 @@ const server = http.createServer(async (req, res) => {
         || (sess.type === 'TENANT' && sess.slug === slug)
         || (sess.type === 'CUSTOMER' && sess.subject === rawPhone);
       if (!isAllowed || !rawPhone) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Não autorizado a anonimizar dados de outro titular.' }));
+        sendJson(res, 403, { error: 'Não autorizado a anonimizar dados de outro titular.' });
         return;
       }
 
@@ -1592,8 +1574,7 @@ const server = http.createServer(async (req, res) => {
         message: 'Seus dados pessoais identificáveis foram anonimizados conforme a LGPD.'
       }));
     } catch (err) {
-      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 500, { error: err.message });
     }
     return;
   }
@@ -1608,8 +1589,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const order = db.prepare('SELECT * FROM orders WHERE tenant_slug = ? AND id = ?').get(slug, orderId);
       if (!order) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Pedido não encontrado.' }));
+        sendJson(res, 404, { error: 'Pedido não encontrado.' });
         return;
       }
 
@@ -1679,8 +1659,7 @@ const server = http.createServer(async (req, res) => {
         elapsed_minutes: elapsedMinutes
       }));
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Erro ao rastrear pedido: ' + err.message }));
+      sendJson(res, 500, { error: 'Erro ao rastrear pedido: ' + err.message });
     }
     return;
   }
@@ -1693,43 +1672,36 @@ const server = http.createServer(async (req, res) => {
     try {
       const order = db.prepare('SELECT * FROM orders WHERE tenant_slug = ? AND id = ?').get(slug, orderId);
       if (!order) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Pedido não encontrado.' }));
+        sendJson(res, 404, { error: 'Pedido não encontrado.' });
         return;
       }
       if (order.status !== 'DELIVERED') {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'A avaliação só fica disponível após a entrega do pedido.' }));
+        sendJson(res, 400, { error: 'A avaliação só fica disponível após a entrega do pedido.' });
         return;
       }
       const sess = getSessionFromReq(req);
       const orderDigits = String(order.customer_phone || '').replace(/\D/g, '');
       if (sess && sess.type === 'CUSTOMER' && sess.subject !== orderDigits) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Você não tem permissão para avaliar este pedido.' }));
+        sendJson(res, 403, { error: 'Você não tem permissão para avaliar este pedido.' });
         return;
       }
       if (order.rating && (!sess || (sess.type !== 'CUSTOMER' && sess.type !== 'TENANT' && sess.type !== 'SUPERADMIN'))) {
-        res.writeHead(409, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Este pedido já foi avaliado.' }));
+        sendJson(res, 409, { error: 'Este pedido já foi avaliado.' });
         return;
       }
       const data = await parseJsonBody(req);
       const rating = parseInt(data.rating, 10);
       if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Informe uma nota de 1 a 5 estrelas.' }));
+        sendJson(res, 400, { error: 'Informe uma nota de 1 a 5 estrelas.' });
         return;
       }
       const comment = String(data.comment || '').trim().slice(0, 500);
       const ratedAt = new Date().toISOString();
       db.prepare('UPDATE orders SET rating = ?, rating_comment = ?, rated_at = ? WHERE id = ?').run(rating, comment || null, ratedAt, order.id);
       broadcastEvent('ORDER_RATED', { orderId: order.id, orderNumber: order.order_number, rating, rating_comment: comment || null, rated_at: ratedAt }, slug);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, rating, rating_comment: comment || null, rated_at: ratedAt }));
+      sendJson(res, 200, { success: true, rating, rating_comment: comment || null, rated_at: ratedAt });
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -1744,29 +1716,25 @@ const server = http.createServer(async (req, res) => {
     try {
       const data = await parseJsonBody(req);
       if (!data.name || !data.slug || !data.phone) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Nome do restaurante, WhatsApp e Link da loja são obrigatórios.' }));
+        sendJson(res, 400, { error: 'Nome do restaurante, WhatsApp e Link da loja são obrigatórios.' });
         return;
       }
 
       const rawPassword = String(data.password || '');
       if (rawPassword.length < 8) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'A senha da loja deve ter no mínimo 8 caracteres.' }));
+        sendJson(res, 400, { error: 'A senha da loja deve ter no mínimo 8 caracteres.' });
         return;
       }
 
       const slug = data.slug.toLowerCase().replace(/[^a-z0-9-]/g, '');
       if (slug.length < 3) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'O link da loja precisa ter pelo menos 3 letras ou números.' }));
+        sendJson(res, 400, { error: 'O link da loja precisa ter pelo menos 3 letras ou números.' });
         return;
       }
 
       const existing = db.prepare('SELECT id FROM tenants WHERE slug = ?').get(slug);
       if (existing) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Este link já está em uso por outro restaurante.' }));
+        sendJson(res, 400, { error: 'Este link já está em uso por outro restaurante.' });
         return;
       }
 
@@ -1845,8 +1813,7 @@ const server = http.createServer(async (req, res) => {
         message: 'Loja criada com sucesso! Seu cardápio e zonas de entrega já estão prontos.'
       }));
     } catch (err) {
-      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Erro ao cadastrar loja: ' + err.message }));
+      sendJson(res, err.statusCode || 500, { error: 'Erro ao cadastrar loja: ' + err.message });
     }
     return;
   }
@@ -1863,12 +1830,10 @@ const server = http.createServer(async (req, res) => {
     if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER', 'KITCHEN'])) return;
     const tenant = db.prepare('SELECT id, slug, name, plan_tier, plan_price, subscription_status, subscription_id, subscription_cycle, subscription_billing_type, subscription_paid_at, trial_ends_at FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+      sendJson(res, 404, { error: 'Loja não encontrada' });
       return;
     }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(tenant));
+    sendJson(res, 200, tenant);
     return;
   }
 
@@ -1879,8 +1844,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+        sendJson(res, 404, { error: 'Loja não encontrada' });
         return;
       }
 
@@ -1889,21 +1853,18 @@ const server = http.createServer(async (req, res) => {
       const billingType = (data.billingType || 'PIX').toUpperCase();
       const planTier = String(data.plan_tier || tenant.plan_tier || 'PRO').toUpperCase();
       if (!PLAN_PRICING[planTier]) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' }));
+        sendJson(res, 400, { error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' });
         return;
       }
 
       const rawCpfCnpj = String(data.cpfCnpj || data.creditCard?.cpfCnpj || tenant.cpf_cnpj || '').replace(/\D/g, '');
       const hasAsaasSubKey = !!(process.env.ASAAS_SUPERADMIN_KEY || process.env.ASAAS_API_KEY);
       if (rawCpfCnpj && rawCpfCnpj.length !== 11 && rawCpfCnpj.length !== 14) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'CPF/CNPJ inválido. Informe 11 dígitos (CPF) ou 14 dígitos (CNPJ).' }));
+        sendJson(res, 400, { error: 'CPF/CNPJ inválido. Informe 11 dígitos (CPF) ou 14 dígitos (CNPJ).' });
         return;
       }
       if (hasAsaasSubKey && !rawCpfCnpj) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Informe um CPF (11 dígitos) ou CNPJ (14 dígitos) válido para gerar a cobrança no Asaas.' }));
+        sendJson(res, 400, { error: 'Informe um CPF (11 dígitos) ou CNPJ (14 dígitos) válido para gerar a cobrança no Asaas.' });
         return;
       }
       if (rawCpfCnpj && rawCpfCnpj !== tenant.cpf_cnpj) {
@@ -1974,8 +1935,7 @@ const server = http.createServer(async (req, res) => {
         tenant: safeUpdated
       }));
     } catch (err) {
-      res.writeHead(err.statusCode || 500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Erro ao gerar assinatura: ' + err.message }));
+      sendJson(res, err.statusCode || 500, { error: 'Erro ao gerar assinatura: ' + err.message });
     }
     return;
   }
@@ -1987,15 +1947,13 @@ const server = http.createServer(async (req, res) => {
     const slug = pathname.split('/')[2];
     if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
     if (IS_PROD && asaas.IS_ASAAS_PROD) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Simulação de assinatura desabilitada em produção.' }));
+      sendJson(res, 403, { error: 'Simulação de assinatura desabilitada em produção.' });
       return;
     }
     try {
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+        sendJson(res, 404, { error: 'Loja não encontrada' });
         return;
       }
 
@@ -2021,8 +1979,7 @@ const server = http.createServer(async (req, res) => {
         tenant: updated
       }));
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 500, { error: err.message });
     }
     return;
   }
@@ -2042,8 +1999,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const tenant = db.prepare('SELECT id, slug, name, lat, lng, address FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+        sendJson(res, 404, { error: 'Loja não encontrada' });
         return;
       }
 
@@ -2086,9 +2042,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       // Tentar casar pelo nome do bairro nas zonas da loja
-      const cleanBairro = bairroParam.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      const cleanBairro = normalizeText(bairroParam);
       let matchedZone = zones.find(z => {
-        const zn = (z.name || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        const zn = normalizeText(z.name);
         return cleanBairro && (zn.includes(cleanBairro) || cleanBairro.includes(zn));
       });
 
@@ -2127,8 +2083,7 @@ const server = http.createServer(async (req, res) => {
         address: geo.address || addrParam
       }));
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 500, { error: err.message });
     }
     return;
   }
@@ -2227,7 +2182,7 @@ const server = http.createServer(async (req, res) => {
         for (const el of els) {
           const clean = String(el.tags?.name || '').trim();
           if (!clean || clean.length < 2) continue;
-          const norm = clean.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+          const norm = normalizeText(clean);
           if (!byNorm.has(norm) && Number.isFinite(el.lat) && Number.isFinite(el.lon)) {
             byNorm.set(norm, { norm, name: clean, lat: el.lat, lng: el.lon });
           }
@@ -2245,8 +2200,7 @@ const server = http.createServer(async (req, res) => {
     const slug = pathname.split('/')[2];
     const tenant = db.prepare('SELECT lat, lng, name, address, cep FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+      sendJson(res, 404, { error: 'Loja não encontrada' });
       return;
     }
 
@@ -2261,7 +2215,7 @@ const server = http.createServer(async (req, res) => {
       const addPoint = (rawName, pLat, pLng) => {
         const clean = String(rawName || '').trim();
         if (!clean || clean.length < 2) return;
-        const norm = clean.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        const norm = normalizeText(clean);
         if (!byNorm.has(norm)) byNorm.set(norm, { norm, name: clean, lat: Number(pLat), lng: Number(pLng) });
       };
 
@@ -2321,7 +2275,7 @@ const server = http.createServer(async (req, res) => {
       for (const z of existingZones) {
         const zName = String(z.name || '').trim();
         if (!zName || /^raio\b/i.test(zName)) continue;
-        const norm = zName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        const norm = normalizeText(zName);
         if (!byNorm.has(norm)) {
           try {
             const c = new AbortController();
@@ -2367,11 +2321,9 @@ const server = http.createServer(async (req, res) => {
         enriching: global.__overpassInflight.has(regionKey),
         source: neighborhoods.length > 0 ? 'osm+voronoi' : 'fallback'
       };
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(payload));
+      sendJson(res, 200, payload);
     } catch (err) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ center: { lat, lng }, radius_km: radiusKm, neighborhoods: [], source: 'fallback', warning: err.message }));
+      sendJson(res, 200, { center: { lat, lng }, radius_km: radiusKm, neighborhoods: [], source: 'fallback', warning: err.message });
     }
     return;
   }
@@ -2380,8 +2332,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname.match(/^\/api\/([a-z0-9-]+)\/delivery-zones$/) && method === 'GET') {
     const slug = pathname.split('/')[2];
     const zones = db.prepare('SELECT * FROM delivery_zones WHERE tenant_slug = ? ORDER BY fee ASC').all(slug);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(zones));
+    sendJson(res, 200, zones);
     return;
   }
 
@@ -2394,8 +2345,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const data = await parseJsonBody(req);
       if (!data.name) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Nome do bairro ou região é obrigatório' }));
+        sendJson(res, 400, { error: 'Nome do bairro ou região é obrigatório' });
         return;
       }
       const zoneId = 'z_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
@@ -2414,11 +2364,9 @@ const server = http.createServer(async (req, res) => {
       );
       const created = db.prepare('SELECT * FROM delivery_zones WHERE id = ?').get(zoneId);
       broadcastEvent('ZONE_UPDATED', created, slug);
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(created));
+      sendJson(res, 201, created);
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -2433,8 +2381,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const zone = db.prepare('SELECT * FROM delivery_zones WHERE id = ?').get(zoneId);
       if (!zone) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Zona não encontrada' }));
+        sendJson(res, 404, { error: 'Zona não encontrada' });
         return;
       }
       if (!requireTenantAuth(req, res, zone.tenant_slug, ['ADMIN', 'CASHIER'])) return;
@@ -2453,11 +2400,9 @@ const server = http.createServer(async (req, res) => {
 
       const updated = db.prepare('SELECT * FROM delivery_zones WHERE id = ?').get(zoneId);
       broadcastEvent('ZONE_UPDATED', updated, zone.tenant_slug);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(updated));
+      sendJson(res, 200, updated);
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -2471,15 +2416,13 @@ const server = http.createServer(async (req, res) => {
     const zoneId = pathname.split('/')[3];
     const zone = db.prepare('SELECT * FROM delivery_zones WHERE id = ?').get(zoneId);
     if (!zone) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Zona não encontrada' }));
+      sendJson(res, 404, { error: 'Zona não encontrada' });
       return;
     }
     if (!requireTenantAuth(req, res, zone.tenant_slug, ['ADMIN', 'CASHIER'])) return;
     db.prepare('DELETE FROM delivery_zones WHERE id = ?').run(zoneId);
     broadcastEvent('ZONE_DELETED', { id: zoneId }, zone.tenant_slug);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, id: zoneId }));
+    sendJson(res, 200, { success: true, id: zoneId });
     return;
   }
 
@@ -2492,8 +2435,7 @@ const server = http.createServer(async (req, res) => {
     const slug = pathname.split('/')[2];
     if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     const coupons = db.prepare('SELECT * FROM coupons WHERE tenant_slug = ? ORDER BY created_at DESC').all(slug);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(coupons));
+    sendJson(res, 200, coupons);
     return;
   }
 
@@ -2504,16 +2446,14 @@ const server = http.createServer(async (req, res) => {
     try {
       const data = await parseJsonBody(req);
       if (!data.code || !data.discount_value) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Código e valor do desconto são obrigatórios.' }));
+        sendJson(res, 400, { error: 'Código e valor do desconto são obrigatórios.' });
         return;
       }
       const id = 'cup_' + Date.now();
       const code = data.code.toUpperCase().replace(/[^A-Z0-9]/g, '');
       const existing = db.prepare('SELECT id FROM coupons WHERE tenant_slug = ? AND code = ?').get(slug, code);
       if (existing) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Já existe um cupom com esse código.' }));
+        sendJson(res, 400, { error: 'Já existe um cupom com esse código.' });
         return;
       }
       db.prepare(`
@@ -2522,11 +2462,9 @@ const server = http.createServer(async (req, res) => {
       `).run(id, slug, code, data.discount_type || 'PERCENT', parseFloat(data.discount_value), parseFloat(data.min_order) || 0, parseInt(data.max_uses) || 100, data.expires_at || null);
       const created = db.prepare('SELECT * FROM coupons WHERE id = ?').get(id);
       broadcastEvent('COUPON_CREATED', created, slug);
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(created));
+      sendJson(res, 201, created);
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -2541,24 +2479,20 @@ const server = http.createServer(async (req, res) => {
       const code = (data.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
       const coupon = db.prepare('SELECT * FROM coupons WHERE tenant_slug = ? AND code = ? AND is_active = 1').get(slug, code);
       if (!coupon) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ valid: false, error: 'Cupom não encontrado ou expirado.' }));
+        sendJson(res, 400, { valid: false, error: 'Cupom não encontrado ou expirado.' });
         return;
       }
       if (coupon.max_uses > 0 && coupon.times_used >= coupon.max_uses) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ valid: false, error: 'Este cupom já atingiu o limite de usos.' }));
+        sendJson(res, 400, { valid: false, error: 'Este cupom já atingiu o limite de usos.' });
         return;
       }
       if (coupon.expires_at && new Date(coupon.expires_at) < new Date()) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ valid: false, error: 'Este cupom está expirado.' }));
+        sendJson(res, 400, { valid: false, error: 'Este cupom está expirado.' });
         return;
       }
       const subtotal = parseFloat(data.subtotal) || 0;
       if (subtotal < coupon.min_order) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ valid: false, error: `Pedido mínimo para este cupom: R$ ${coupon.min_order.toFixed(2)}` }));
+        sendJson(res, 400, { valid: false, error: `Pedido mínimo para este cupom: R$ ${coupon.min_order.toFixed(2)}` });
         return;
       }
       let discount = 0;
@@ -2567,11 +2501,9 @@ const server = http.createServer(async (req, res) => {
       } else {
         discount = Math.min(coupon.discount_value, subtotal);
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ valid: true, coupon, discount: parseFloat(discount.toFixed(2)) }));
+      sendJson(res, 200, { valid: true, coupon, discount: parseFloat(discount.toFixed(2)) });
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -2584,8 +2516,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const coupon = db.prepare('SELECT * FROM coupons WHERE id = ?').get(id);
       if (!coupon) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Cupom não encontrado' }));
+        sendJson(res, 404, { error: 'Cupom não encontrado' });
         return;
       }
       if (!requireTenantAuth(req, res, coupon.tenant_slug, ['ADMIN', 'CASHIER'])) return;
@@ -2593,11 +2524,9 @@ const server = http.createServer(async (req, res) => {
       const newActive = data.is_active !== undefined ? (data.is_active ? 1 : 0) : coupon.is_active;
       db.prepare('UPDATE coupons SET is_active = ? WHERE id = ?').run(newActive, id);
       const updated = db.prepare('SELECT * FROM coupons WHERE id = ?').get(id);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(updated));
+      sendJson(res, 200, updated);
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -2609,14 +2538,12 @@ const server = http.createServer(async (req, res) => {
     const id = pathname.split('/')[3];
     const coupon = db.prepare('SELECT * FROM coupons WHERE id = ?').get(id);
     if (!coupon) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Cupom não encontrado' }));
+      sendJson(res, 404, { error: 'Cupom não encontrado' });
       return;
     }
     if (!requireTenantAuth(req, res, coupon.tenant_slug, ['ADMIN', 'CASHIER'])) return;
     db.prepare('DELETE FROM coupons WHERE id = ?').run(id);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, id }));
+    sendJson(res, 200, { success: true, id });
     return;
   }
 
@@ -2629,8 +2556,7 @@ const server = http.createServer(async (req, res) => {
     const slug = pathname.split('/')[2];
     const hours = db.prepare('SELECT * FROM business_hours WHERE tenant_slug = ? ORDER BY day_of_week ASC').all(slug);
     const tenant = db.prepare('SELECT is_open FROM tenants WHERE slug = ?').get(slug);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ hours, is_open: tenant ? tenant.is_open : 1 }));
+    sendJson(res, 200, { hours, is_open: tenant ? tenant.is_open : 1 });
     return;
   }
 
@@ -2651,11 +2577,9 @@ const server = http.createServer(async (req, res) => {
       }
       const hours = db.prepare('SELECT * FROM business_hours WHERE tenant_slug = ? ORDER BY day_of_week ASC').all(slug);
       broadcastEvent('HOURS_UPDATED', { slug, hours }, slug);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, hours }));
+      sendJson(res, 200, { success: true, hours });
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -2668,15 +2592,13 @@ const server = http.createServer(async (req, res) => {
     if (!requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER'])) return;
     const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+      sendJson(res, 404, { error: 'Loja não encontrada' });
       return;
     }
     const newOpen = tenant.is_open === 1 ? 0 : 1;
     db.prepare('UPDATE tenants SET is_open = ? WHERE slug = ?').run(newOpen, slug);
     broadcastEvent('STORE_TOGGLE', { slug, is_open: newOpen }, slug);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, is_open: newOpen }));
+    sendJson(res, 200, { success: true, is_open: newOpen });
     return;
   }
 
@@ -2685,8 +2607,7 @@ const server = http.createServer(async (req, res) => {
     const slug = pathname.split('/')[2];
     const tenant = db.prepare('SELECT is_open, name FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+      sendJson(res, 404, { error: 'Loja não encontrada' });
       return;
     }
     const { dayOfWeek, currentTime } = getSaoPauloNow();
@@ -2699,8 +2620,7 @@ const server = http.createServer(async (req, res) => {
       schedule = { open: todayHours.open_time, close: todayHours.close_time };
     }
     const isOpen = tenant.is_open === 1 && autoOpen;
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ is_open: isOpen, manual: tenant.is_open, auto: autoOpen, schedule, name: tenant.name }));
+    sendJson(res, 200, { is_open: isOpen, manual: tenant.is_open, auto: autoOpen, schedule, name: tenant.name });
     return;
   }
 
@@ -2800,8 +2720,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const data = await parseJsonBody(req);
       if (!data.name || !data.slug) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Nome e slug são obrigatórios' }));
+        sendJson(res, 400, { error: 'Nome e slug são obrigatórios' });
         return;
       }
 
@@ -2809,23 +2728,20 @@ const server = http.createServer(async (req, res) => {
       const slug = data.slug.toLowerCase().trim().replace(/[^a-z0-9-]/g, '-');
       const rawPass = String(data.password || '').trim();
       if (rawPass && rawPass.length < 6) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'A senha do lojista deve ter no mínimo 6 caracteres.' }));
+        sendJson(res, 400, { error: 'A senha do lojista deve ter no mínimo 6 caracteres.' });
         return;
       }
       const passHash = rawPass ? hashPassword(rawPass) : (!IS_PROD ? hashPassword('123456') : hashPassword(crypto.randomBytes(16).toString('hex')));
       const planTier = String(data.plan_tier || 'PRO').toUpperCase();
       if (!PLAN_PRICING[planTier]) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' }));
+        sendJson(res, 400, { error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' });
         return;
       }
       const parsedPrice = data.plan_price !== undefined && data.plan_price !== '' ? parseFloat(data.plan_price) : NaN;
       const planPrice = !isNaN(parsedPrice) ? parsedPrice : PLAN_PRICING[planTier].monthly;
       const subStatus = String(data.subscription_status || 'ACTIVE').toUpperCase();
       if (!['ACTIVE', 'TRIAL', 'SUSPENDED'].includes(subStatus)) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Status de assinatura inválido. Use ACTIVE, TRIAL ou SUSPENDED.' }));
+        sendJson(res, 400, { error: 'Status de assinatura inválido. Use ACTIVE, TRIAL ou SUSPENDED.' });
         return;
       }
       const logoUrl = sanitizeImageUrl(data.logo_url) || 'https://images.unsplash.com/photo-1555396273-367ea4eb4db5?w=200&q=80';
@@ -2857,11 +2773,9 @@ const server = http.createServer(async (req, res) => {
       const safeCreated = sanitizeTenant(created, { includeEmail: true });
       broadcastEvent('TENANT_CREATED', sanitizeTenant(created));
 
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(safeCreated));
+      sendJson(res, 201, safeCreated);
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -2874,11 +2788,9 @@ const server = http.createServer(async (req, res) => {
       const kind = String(data.kind || 'image').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 16) || 'image';
       const slugHint = String(data.slug || 'store').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 24) || 'store';
       const saved = saveUploadedImage({ dataUrl: data.dataUrl, prefix: `${slugHint}_${kind}` });
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, ...saved }));
+      sendJson(res, 200, { success: true, ...saved });
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -2889,8 +2801,7 @@ const server = http.createServer(async (req, res) => {
     const slug = parts[3];
     const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Restaurante não encontrado' }));
+      sendJson(res, 404, { error: 'Restaurante não encontrado' });
       return;
     }
 
@@ -2898,8 +2809,7 @@ const server = http.createServer(async (req, res) => {
     db.prepare('UPDATE tenants SET subscription_status = ? WHERE slug = ?').run(newStatus, slug);
     broadcastEvent('TENANT_STATUS_CHANGED', { slug, subscription_status: newStatus });
 
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, slug, subscription_status: newStatus }));
+    sendJson(res, 200, { success: true, slug, subscription_status: newStatus });
     return;
   }
 
@@ -2910,8 +2820,7 @@ const server = http.createServer(async (req, res) => {
     const slug = tenantImpersonateMatch[1];
     const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Restaurante não encontrado' }));
+      sendJson(res, 404, { error: 'Restaurante não encontrado' });
       return;
     }
     const sess = createSession({
@@ -2938,8 +2847,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Restaurante não encontrado' }));
+        sendJson(res, 404, { error: 'Restaurante não encontrado' });
         return;
       }
       const data = await parseJsonBody(req);
@@ -2953,8 +2861,7 @@ const server = http.createServer(async (req, res) => {
       const newPassword = data.password !== undefined ? String(data.password).trim() : '';
       if (newPassword) {
         if (newPassword.length < 6) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'A nova senha do lojista deve ter no mínimo 6 caracteres.' }));
+          sendJson(res, 400, { error: 'A nova senha do lojista deve ter no mínimo 6 caracteres.' });
           return;
         }
         passHash = hashPassword(newPassword);
@@ -2964,8 +2871,7 @@ const server = http.createServer(async (req, res) => {
       if (data.plan_tier !== undefined) {
         const candidateTier = String(data.plan_tier).toUpperCase().trim();
         if (!PLAN_PRICING[candidateTier]) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' }));
+          sendJson(res, 400, { error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' });
           return;
         }
         planTier = candidateTier;
@@ -2983,8 +2889,7 @@ const server = http.createServer(async (req, res) => {
       if (data.subscription_status !== undefined) {
         const candidateStatus = String(data.subscription_status).toUpperCase().trim();
         if (!['ACTIVE', 'TRIAL', 'SUSPENDED'].includes(candidateStatus)) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Status de assinatura inválido. Use ACTIVE, TRIAL ou SUSPENDED.' }));
+          sendJson(res, 400, { error: 'Status de assinatura inválido. Use ACTIVE, TRIAL ou SUSPENDED.' });
           return;
         }
         subStatus = candidateStatus;
@@ -3003,11 +2908,9 @@ const server = http.createServer(async (req, res) => {
       const safeUpdated = sanitizeTenant(updated, { includeEmail: true });
       broadcastEvent('TENANT_UPDATED', sanitizeTenant(updated), slug);
       broadcastEvent('PLAN_UPDATED', { slug, plan_tier: planTier, plan_price: planPrice }, slug);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, tenant: safeUpdated }));
+      sendJson(res, 200, { success: true, tenant: safeUpdated });
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -3019,8 +2922,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const tenant = db.prepare('SELECT id, slug, name FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Restaurante não encontrado' }));
+        sendJson(res, 404, { error: 'Restaurante não encontrado' });
         return;
       }
       db.exec('BEGIN');
@@ -3044,12 +2946,10 @@ const server = http.createServer(async (req, res) => {
       }
 
       broadcastEvent('TENANT_DELETED', { slug });
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, slug, message: 'Restaurante excluído com sucesso!' }));
+      sendJson(res, 200, { success: true, slug, message: 'Restaurante excluído com sucesso!' });
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch (e) {}
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Erro ao excluir restaurante: ' + err.message }));
+      sendJson(res, 500, { error: 'Erro ao excluir restaurante: ' + err.message });
     }
     return;
   }
@@ -3065,12 +2965,10 @@ const server = http.createServer(async (req, res) => {
     const slug = pathname.split('/')[2];
     const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+      sendJson(res, 404, { error: 'Loja não encontrada' });
       return;
     }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(sanitizeTenant(tenant)));
+    sendJson(res, 200, sanitizeTenant(tenant));
     return;
   }
 
@@ -3082,11 +2980,9 @@ const server = http.createServer(async (req, res) => {
       const data = await parseJsonBody(req, 5 * 1024 * 1024);
       const kind = String(data.kind || 'image').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 16) || 'image';
       const saved = saveUploadedImage({ dataUrl: data.dataUrl, prefix: `${slug}_${kind}` });
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, ...saved }));
+      sendJson(res, 200, { success: true, ...saved });
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -3099,8 +2995,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+        sendJson(res, 404, { error: 'Loja não encontrada' });
         return;
       }
       const data = await parseJsonBody(req);
@@ -3142,11 +3037,9 @@ const server = http.createServer(async (req, res) => {
       const updated = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       const safeUpdated = sanitizeTenant(updated);
       broadcastEvent('TENANT_UPDATED', safeUpdated, slug);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, tenant: safeUpdated }));
+      sendJson(res, 200, { success: true, tenant: safeUpdated });
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -3159,27 +3052,23 @@ const server = http.createServer(async (req, res) => {
       const data = await parseJsonBody(req);
       const tier = String(data.plan_tier || 'PRO').toUpperCase();
       if (!PLAN_PRICING[tier]) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' }));
+        sendJson(res, 400, { error: 'Plano inválido. Use START, PRO ou ENTERPRISE.' });
         return;
       }
       const price = PLAN_PRICING[tier].monthly;
       db.prepare('UPDATE tenants SET plan_tier = ?, plan_price = ? WHERE slug = ?').run(tier, price, slug);
       const updatedTenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!updatedTenant) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Loja não encontrada.' }));
+        sendJson(res, 404, { error: 'Loja não encontrada.' });
         return;
       }
       const safeTenant = sanitizeTenant(updatedTenant);
       broadcastEvent('PLAN_UPDATED', { slug, plan_tier: tier, plan_price: price }, slug);
       broadcastEvent('TENANT_UPDATED', safeTenant, slug);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, plan_tier: tier, plan_price: price, tenant: safeTenant }));
+      sendJson(res, 200, { success: true, plan_tier: tier, plan_price: price, tenant: safeTenant });
       return;
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Erro ao atualizar plano: ' + e.message }));
+      sendJson(res, 500, { error: 'Erro ao atualizar plano: ' + e.message });
       return;
     }
   }
@@ -3195,23 +3084,20 @@ const server = http.createServer(async (req, res) => {
     // B-04: Bloquear cardápio de lojas suspensas
     const tenantCheck = db.prepare('SELECT subscription_status FROM tenants WHERE slug = ?').get(slug);
     if (!tenantCheck) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Loja não encontrada.' }));
+      sendJson(res, 404, { error: 'Loja não encontrada.' });
       return;
     }
     if (tenantCheck.subscription_status === 'SUSPENDED') {
       const sess = getSessionFromReq(req);
       const canPreview = sess && (sess.type === 'SUPERADMIN' || (sess.type === 'TENANT' && sess.slug === slug));
       if (!canPreview) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Esta loja está temporariamente indisponível.' }));
+        sendJson(res, 403, { error: 'Esta loja está temporariamente indisponível.' });
         return;
       }
     }
 
     const products = db.prepare('SELECT * FROM products WHERE tenant_slug = ? ORDER BY category, name').all(slug);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(products));
+    sendJson(res, 200, products);
     return;
   }
 
@@ -3228,8 +3114,7 @@ const server = http.createServer(async (req, res) => {
       const data = await parseJsonBody(req);
       const parsedPrice = parseFloat(data.price);
       if (!data.name || !Number.isFinite(parsedPrice) || parsedPrice <= 0) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Nome e preço válido (> 0) são obrigatórios' }));
+        sendJson(res, 400, { error: 'Nome e preço válido (> 0) são obrigatórios' });
         return;
       }
 
@@ -3257,13 +3142,11 @@ const server = http.createServer(async (req, res) => {
         );
         const updated = db.prepare('SELECT * FROM products WHERE id = ? AND tenant_slug = ?').get(data.id, slug);
         if (!updated) {
-          res.writeHead(404, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Produto não encontrado para esta loja.' }));
+          sendJson(res, 404, { error: 'Produto não encontrado para esta loja.' });
           return;
         }
         broadcastEvent('PRODUCT_UPDATED', updated, slug);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(updated));
+        sendJson(res, 200, updated);
         return;
       }
 
@@ -3285,11 +3168,9 @@ const server = http.createServer(async (req, res) => {
       const created = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
       broadcastEvent('PRODUCT_UPDATED', created, slug);
 
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(created));
+      sendJson(res, 201, created);
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -3304,8 +3185,7 @@ const server = http.createServer(async (req, res) => {
     const prodId = parts[3];
     const product = db.prepare('SELECT * FROM products WHERE id = ?').get(prodId);
     if (!product) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Produto não encontrado' }));
+      sendJson(res, 404, { error: 'Produto não encontrado' });
       return;
     }
     if (!requireTenantAuth(req, res, product.tenant_slug, ['ADMIN', 'CASHIER'])) return;
@@ -3314,8 +3194,7 @@ const server = http.createServer(async (req, res) => {
     db.prepare('UPDATE products SET is_paused = ? WHERE id = ?').run(newPaused, prodId);
     broadcastEvent('PRODUCT_PAUSED_CHANGED', { id: prodId, is_paused: newPaused }, product.tenant_slug);
 
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, id: prodId, is_paused: newPaused }));
+    sendJson(res, 200, { success: true, id: prodId, is_paused: newPaused });
     return;
   }
 
@@ -3327,15 +3206,13 @@ const server = http.createServer(async (req, res) => {
     const prodId = parts[3];
     const product = db.prepare('SELECT * FROM products WHERE id = ?').get(prodId);
     if (!product) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Produto não encontrado' }));
+      sendJson(res, 404, { error: 'Produto não encontrado' });
       return;
     }
     if (!requireTenantAuth(req, res, product.tenant_slug, ['ADMIN', 'CASHIER'])) return;
     db.prepare('DELETE FROM products WHERE id = ?').run(prodId);
     broadcastEvent('PRODUCT_UPDATED', { deletedId: prodId }, product.tenant_slug);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, id: prodId }));
+    sendJson(res, 200, { success: true, id: prodId });
     return;
   }
 
@@ -3359,8 +3236,7 @@ const server = http.createServer(async (req, res) => {
       const rawPhone = String(data.phone || '').replace(/\D/g, '');
 
       if (!pin || (!driverId && !rawPhone)) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Selecione o entregador (ou informe telefone) e digite o PIN.' }));
+        sendJson(res, 400, { error: 'Selecione o entregador (ou informe telefone) e digite o PIN.' });
         return;
       }
 
@@ -3376,18 +3252,15 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (!driver) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'PIN de entregador inválido.' }));
+        sendJson(res, 401, { error: 'PIN de entregador inválido.' });
         return;
       }
 
       const sess = createSession({ type: 'DRIVER', slug, subject: driver.id, role: 'DRIVER' });
       const { pin_hash, ...safeDriver } = driver;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, token: sess.token, driver: safeDriver }));
+      sendJson(res, 200, { success: true, token: sess.token, driver: safeDriver });
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -3414,8 +3287,7 @@ const server = http.createServer(async (req, res) => {
             status: d.status
           };
         });
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(result));
+    sendJson(res, 200, result);
     return;
   }
 
@@ -3431,8 +3303,7 @@ const server = http.createServer(async (req, res) => {
 
       const data = await parseJsonBody(req);
       if (!data.name) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Nome do motoboy é obrigatório' }));
+        sendJson(res, 400, { error: 'Nome do motoboy é obrigatório' });
         return;
       }
 
@@ -3448,8 +3319,7 @@ const server = http.createServer(async (req, res) => {
       if (rawFee !== undefined && rawFee !== null && String(rawFee).trim() !== '') {
         const parsedFee = parseFloat(String(rawFee).replace(',', '.'));
         if (!Number.isFinite(parsedFee) || parsedFee < 0) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Taxa fixa inválida. Informe um valor >= 0 ou deixe vazio para usar a taxa do pedido.' }));
+          sendJson(res, 400, { error: 'Taxa fixa inválida. Informe um valor >= 0 ou deixe vazio para usar a taxa do pedido.' });
           return;
         }
         feePerDelivery = parsedFee;
@@ -3473,11 +3343,9 @@ const server = http.createServer(async (req, res) => {
       const created = db.prepare('SELECT id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, lat, lng FROM drivers WHERE id = ?').get(id);
       broadcastEvent('DRIVERS_UPDATED', { action: 'CREATED', driver: created }, slug);
 
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(created));
+      sendJson(res, 201, created);
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -3491,15 +3359,13 @@ const server = http.createServer(async (req, res) => {
     try {
       const driver = db.prepare('SELECT id, tenant_slug, name, vehicle, status, fee_per_delivery FROM drivers WHERE id = ?').get(driverId);
       if (!driver) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Motoboy não encontrado.' }));
+        sendJson(res, 404, { error: 'Motoboy não encontrado.' });
         return;
       }
       const sess = requireDriverOrTenantAuth(req, res, driver.tenant_slug);
       if (!sess) return;
       if (sess.type === 'DRIVER' && sess.subject !== driverId) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Entregador só pode alterar o próprio status.' }));
+        sendJson(res, 403, { error: 'Entregador só pode alterar o próprio status.' });
         return;
       }
 
@@ -3508,8 +3374,7 @@ const server = http.createServer(async (req, res) => {
       if (data.status !== undefined) {
         const candidate = String(data.status).toUpperCase();
         if (!['AVAILABLE', 'BUSY', 'OFFLINE'].includes(candidate)) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Status inválido. Use AVAILABLE, BUSY ou OFFLINE.' }));
+          sendJson(res, 400, { error: 'Status inválido. Use AVAILABLE, BUSY ou OFFLINE.' });
           return;
         }
         nextStatus = candidate;
@@ -3518,8 +3383,7 @@ const server = http.createServer(async (req, res) => {
       if (data.pin !== undefined && sess.type !== 'DRIVER') {
         const newPin = String(data.pin).trim();
         if (newPin.length < 4) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'O PIN deve ter pelo menos 4 dígitos.' }));
+          sendJson(res, 400, { error: 'O PIN deve ter pelo menos 4 dígitos.' });
           return;
         }
         db.prepare('UPDATE drivers SET status = ?, pin_hash = ? WHERE id = ?').run(nextStatus, hashPassword(newPin), driverId);
@@ -3529,11 +3393,9 @@ const server = http.createServer(async (req, res) => {
 
       const updated = db.prepare('SELECT id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, lat, lng FROM drivers WHERE id = ?').get(driverId);
       broadcastEvent('DRIVERS_UPDATED', { action: 'STATUS_UPDATED', driver: updated }, driver.tenant_slug);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, driver: updated }));
+      sendJson(res, 200, { success: true, driver: updated });
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -3546,8 +3408,7 @@ const server = http.createServer(async (req, res) => {
     const driverId = parts[3];
     const driver = db.prepare('SELECT * FROM drivers WHERE id = ?').get(driverId);
     if (!driver) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Motoboy não encontrado' }));
+      sendJson(res, 404, { error: 'Motoboy não encontrado' });
       return;
     }
     if (!requireTenantAuth(req, res, driver.tenant_slug, ['ADMIN', 'CASHIER'])) return;
@@ -3561,12 +3422,10 @@ const server = http.createServer(async (req, res) => {
         if (s.type === 'DRIVER' && s.subject === driverId) activeSessions.delete(tok);
       }
       broadcastEvent('DRIVERS_UPDATED', { action: 'DELETED', driverId }, driver.tenant_slug);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, driverId }));
+      sendJson(res, 200, { success: true, driverId });
     } catch (err) {
       try { db.exec('ROLLBACK'); } catch (e) {}
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Erro ao remover motoboy: ' + err.message }));
+      sendJson(res, 500, { error: 'Erro ao remover motoboy: ' + err.message });
     }
     return;
   }
@@ -3580,32 +3439,27 @@ const server = http.createServer(async (req, res) => {
     try {
       const driver = db.prepare('SELECT id, tenant_slug FROM drivers WHERE id = ?').get(driverId);
       if (!driver) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Motoboy não encontrado.' }));
+        sendJson(res, 404, { error: 'Motoboy não encontrado.' });
         return;
       }
       const sess = requireDriverOrTenantAuth(req, res, driver.tenant_slug);
       if (!sess) return;
       if (sess.type === 'DRIVER' && sess.subject !== driverId) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Entregador só pode atualizar a própria localização.' }));
+        sendJson(res, 403, { error: 'Entregador só pode atualizar a própria localização.' });
         return;
       }
       const body = await parseJsonBody(req);
       const lat = Number(body.lat);
       const lng = Number(body.lng);
       if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Coordenadas inválidas.' }));
+        sendJson(res, 400, { error: 'Coordenadas inválidas.' });
         return;
       }
       db.prepare('UPDATE drivers SET lat = ?, lng = ? WHERE id = ?').run(lat, lng, driverId);
       broadcastEvent('DRIVER_LOCATION_UPDATED', { driverId, lat, lng }, driver.tenant_slug);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, driverId, lat, lng }));
+      sendJson(res, 200, { success: true, driverId, lat, lng });
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -3649,8 +3503,7 @@ const server = http.createServer(async (req, res) => {
       };
     });
 
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(report));
+    sendJson(res, 200, report);
     return;
   }
 
@@ -3669,8 +3522,7 @@ const server = http.createServer(async (req, res) => {
     // B-05: Verificar se tenant existe
     const tenantExists = db.prepare('SELECT id FROM tenants WHERE slug = ?').get(slug);
     if (!tenantExists) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Loja não encontrada.' }));
+      sendJson(res, 404, { error: 'Loja não encontrada.' });
       return;
     }
 
@@ -3713,8 +3565,7 @@ const server = http.createServer(async (req, res) => {
             ORDER BY created_at DESC
             LIMIT 200
           `).all(slug);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify([...activeOrders, ...deliveredToday]));
+      sendJson(res, 200, [...activeOrders, ...deliveredToday]);
       return;
     }
 
@@ -3758,12 +3609,10 @@ const server = http.createServer(async (req, res) => {
     const orderId = pathname.split('/')[3];
     const order = db.prepare('SELECT id, order_number, status, payment_status, total FROM orders WHERE id = ?').get(orderId);
     if (!order) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Pedido não encontrado' }));
+      sendJson(res, 404, { error: 'Pedido não encontrado' });
       return;
     }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(order));
+    sendJson(res, 200, order);
     return;
   }
 
@@ -3781,18 +3630,15 @@ const server = http.createServer(async (req, res) => {
 
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Loja não encontrada.' }));
+        sendJson(res, 404, { error: 'Loja não encontrada.' });
         return;
       }
       if (tenant.subscription_status === 'SUSPENDED') {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Esta loja está temporariamente indisponível para pedidos.' }));
+        sendJson(res, 403, { error: 'Esta loja está temporariamente indisponível para pedidos.' });
         return;
       }
       if (tenant.is_open === 0) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Esta loja está fechada no momento e não está recebendo novos pedidos.' }));
+        sendJson(res, 400, { error: 'Esta loja está fechada no momento e não está recebendo novos pedidos.' });
         return;
       }
 
@@ -3800,8 +3646,7 @@ const server = http.createServer(async (req, res) => {
       const { dayOfWeek, currentTime } = getSaoPauloNow();
       const todayHours = db.prepare('SELECT * FROM business_hours WHERE tenant_slug = ? AND day_of_week = ? AND is_active = 1').get(slug, dayOfWeek);
       if (todayHours && !isWithinHours(currentTime, todayHours.open_time, todayHours.close_time)) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Esta loja está fora do horário de funcionamento (${todayHours.open_time} às ${todayHours.close_time}).` }));
+        sendJson(res, 400, { error: `Esta loja está fora do horário de funcionamento (${todayHours.open_time} às ${todayHours.close_time}).` });
         return;
       }
 
@@ -3814,21 +3659,18 @@ const server = http.createServer(async (req, res) => {
             ? JSON.parse(data.items_json)
             : data.items_json;
         } catch {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Campo items_json inválido. Envie um JSON array válido.' }));
+          sendJson(res, 400, { error: 'Campo items_json inválido. Envie um JSON array válido.' });
           return;
         }
       }
 
       // Validação antecipada de campos obrigatórios
       if (!Array.isArray(data.items) || data.items.length === 0) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'O pedido deve conter ao menos um item (campo items).' }));
+        sendJson(res, 400, { error: 'O pedido deve conter ao menos um item (campo items).' });
         return;
       }
       if (!data.customer_name || !data.customer_phone || !data.customer_address) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Campos obrigatórios: customer_name, customer_phone, customer_address.' }));
+        sendJson(res, 400, { error: 'Campos obrigatórios: customer_name, customer_phone, customer_address.' });
         return;
       }
 
@@ -3841,21 +3683,18 @@ const server = http.createServer(async (req, res) => {
         const qty = Number(item?.quantity ?? item?.qty ?? 1);
         const unitPrice = Number(item?.price);
         if (!Number.isFinite(qty) || qty < 1 || qty > 100 || !Number.isFinite(unitPrice) || unitPrice <= 0) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Item do pedido com preço ou quantidade inválida.' }));
+          sendJson(res, 400, { error: 'Item do pedido com preço ou quantidade inválida.' });
           return;
         }
         const prodId = item?.id || item?.productId;
         if (catalogRows.length > 0 && (!prodId || !catalogMap.has(prodId))) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: `Item "${item?.name || prodId || 'desconhecido'}" não encontrado no cardápio desta loja.` }));
+          sendJson(res, 400, { error: `Item "${item?.name || prodId || 'desconhecido'}" não encontrado no cardápio desta loja.` });
           return;
         }
         if (prodId && catalogMap.has(prodId)) {
           const catalogItem = catalogMap.get(prodId);
           if (catalogItem.is_paused === 1) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: `O item "${item.name || prodId}" está temporariamente pausado.` }));
+            sendJson(res, 400, { error: `O item "${item.name || prodId}" está temporariamente pausado.` });
             return;
           }
 
@@ -3878,8 +3717,7 @@ const server = http.createServer(async (req, res) => {
             const chosenName = String(chosen?.name || '').trim().toLowerCase();
             const matchedOpt = (chosenId && allowedById.get(chosenId)) || (chosenName && allowedByName.get(chosenName));
             if (!matchedOpt || Number(chosen?.price) < 0) {
-              res.writeHead(400, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ error: `Adicional inválido "${chosen?.name || chosen?.id || ''}" para o item selecionado.` }));
+              sendJson(res, 400, { error: `Adicional inválido "${chosen?.name || chosen?.id || ''}" para o item selecionado.` });
               return;
             }
             const authoritativeOptPrice = Number(matchedOpt.price) || 0;
@@ -3889,8 +3727,7 @@ const server = http.createServer(async (req, res) => {
 
           const authoritativeUnitPrice = Number(catalogItem.price) + serverAddonsTotal;
           if (unitPrice + 0.01 < authoritativeUnitPrice) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Divergência de preço detectada no pedido. Atualize o cardápio e tente novamente.' }));
+            sendJson(res, 400, { error: 'Divergência de preço detectada no pedido. Atualize o cardápio e tente novamente.' });
             return;
           }
           item.price = authoritativeUnitPrice;
@@ -4107,12 +3944,10 @@ const server = http.createServer(async (req, res) => {
         }).catch(() => {});
       }
 
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(createdOrder));
+      sendJson(res, 201, createdOrder);
     } catch (err) {
       console.error('Erro ao criar pedido:', err);
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -4143,8 +3978,7 @@ const server = http.createServer(async (req, res) => {
       }
       users = db.prepare('SELECT id, tenant_slug, name, role, is_active, created_at FROM store_users WHERE tenant_slug = ? ORDER BY role, name').all(slug);
     }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(users));
+    sendJson(res, 200, users);
     return;
   }
 
@@ -4156,8 +3990,7 @@ const server = http.createServer(async (req, res) => {
       const data = await parseJsonBody(req);
       const rawPin = String(data.pin || '').trim();
       if (!data.name || !rawPin || rawPin.length < 4) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Nome e PIN (mínimo 4 dígitos) são obrigatórios.' }));
+        sendJson(res, 400, { error: 'Nome e PIN (mínimo 4 dígitos) são obrigatórios.' });
         return;
       }
 
@@ -4165,8 +3998,7 @@ const server = http.createServer(async (req, res) => {
       const existingUsers = db.prepare('SELECT id, pin FROM store_users WHERE tenant_slug = ?').all(slug);
       const pinConflict = existingUsers.some(u => verifyPassword(rawPin, u.pin));
       if (pinConflict) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Este PIN já está sendo usado por outro operador desta loja.' }));
+        sendJson(res, 400, { error: 'Este PIN já está sendo usado por outro operador desta loja.' });
         return;
       }
 
@@ -4180,11 +4012,9 @@ const server = http.createServer(async (req, res) => {
       `).run(id, slug, data.name.trim(), hashPassword(rawPin), role);
 
       const created = db.prepare('SELECT id, tenant_slug, name, role, is_active, created_at FROM store_users WHERE id = ?').get(id);
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, user: created }));
+      sendJson(res, 201, { success: true, user: created });
     } catch (e) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 400, { error: e.message });
     }
     return;
   }
@@ -4268,13 +4098,11 @@ const server = http.createServer(async (req, res) => {
         total_revenue_open: tables.reduce((acc, t) => acc + (t.total_amount || 0), 0)
       };
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ tables, stats }));
+      sendJson(res, 200, { tables, stats });
       return;
     } catch (err) {
       console.error('Erro ao listar mesas:', err);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ tables: [], stats: { total_tables: 0, available_tables: 0, occupied_tables: 0, billing_tables: 0, total_revenue_open: 0 } }));
+      sendJson(res, 200, { tables: [], stats: { total_tables: 0, available_tables: 0, occupied_tables: 0, billing_tables: 0, total_revenue_open: 0 } });
       return;
     }
   }
@@ -4287,15 +4115,13 @@ const server = http.createServer(async (req, res) => {
       const data = await parseJsonBody(req);
       const tableNumber = parseInt(data.table_number, 10);
       if (!tableNumber) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Número da mesa é obrigatório.' }));
+        sendJson(res, 400, { error: 'Número da mesa é obrigatório.' });
         return;
       }
 
       const existing = db.prepare('SELECT id FROM dining_tables WHERE tenant_slug = ? AND table_number = ?').get(slug, tableNumber);
       if (existing) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `A Mesa ${tableNumber} já está cadastrada.` }));
+        sendJson(res, 400, { error: `A Mesa ${tableNumber} já está cadastrada.` });
         return;
       }
 
@@ -4310,11 +4136,9 @@ const server = http.createServer(async (req, res) => {
 
       broadcastEvent('tables_updated', { action: 'table_created', table_number: tableNumber }, slug);
 
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, message: 'Mesa cadastrada com sucesso!' }));
+      sendJson(res, 201, { success: true, message: 'Mesa cadastrada com sucesso!' });
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 500, { error: e.message });
     }
     return;
   }
@@ -4330,8 +4154,7 @@ const server = http.createServer(async (req, res) => {
 
       const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
       if (!table) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Mesa não encontrada.' }));
+        sendJson(res, 404, { error: 'Mesa não encontrada.' });
         return;
       }
 
@@ -4349,11 +4172,9 @@ const server = http.createServer(async (req, res) => {
 
       broadcastEvent('tables_updated', { action: 'table_opened', table_id: tableId, table_number: table.table_number }, slug);
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, message: `Mesa ${table.table_number} aberta com sucesso!` }));
+      sendJson(res, 200, { success: true, message: `Mesa ${table.table_number} aberta com sucesso!` });
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 500, { error: e.message });
     }
     return;
   }
@@ -4369,14 +4190,12 @@ const server = http.createServer(async (req, res) => {
 
       const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
       if (!table) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Mesa não encontrada.' }));
+        sendJson(res, 404, { error: 'Mesa não encontrada.' });
         return;
       }
 
       if (!data.items || !Array.isArray(data.items) || data.items.length === 0) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Informe pelo menos um item para enviar à cozinha.' }));
+        sendJson(res, 400, { error: 'Informe pelo menos um item para enviar à cozinha.' });
         return;
       }
 
@@ -4432,11 +4251,9 @@ const server = http.createServer(async (req, res) => {
       // Disparar Webhook para PDVs externos integrados
       dispatchWebhook(slug, 'order.created', newOrder).catch(() => {});
 
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, order: newOrder, message: 'Pedido lançado e enviado para a cozinha!' }));
+      sendJson(res, 201, { success: true, order: newOrder, message: 'Pedido lançado e enviado para a cozinha!' });
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 500, { error: e.message });
     }
     return;
   }
@@ -4451,11 +4268,9 @@ const server = http.createServer(async (req, res) => {
       db.prepare("UPDATE dining_tables SET status = 'BILLING' WHERE id = ? AND tenant_slug = ?").run(tableId, slug);
       broadcastEvent('tables_updated', { action: 'bill_requested', table_id: tableId }, slug);
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, message: 'Conta solicitada. Mesa aguardando fechamento!' }));
+      sendJson(res, 200, { success: true, message: 'Conta solicitada. Mesa aguardando fechamento!' });
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 500, { error: e.message });
     }
     return;
   }
@@ -4471,8 +4286,7 @@ const server = http.createServer(async (req, res) => {
 
       const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
       if (!table) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Mesa não encontrada.' }));
+        sendJson(res, 404, { error: 'Mesa não encontrada.' });
         return;
       }
 
@@ -4495,11 +4309,9 @@ const server = http.createServer(async (req, res) => {
       broadcastEvent('order_updated', { table_closed: true, table_number: table.table_number }, slug);
       broadcastEvent('tables_updated', { action: 'table_closed', table_id: tableId, table_number: table.table_number }, slug);
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, message: `Mesa ${table.table_number} recebida e liberada com sucesso!` }));
+      sendJson(res, 200, { success: true, message: `Mesa ${table.table_number} recebida e liberada com sucesso!` });
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 500, { error: e.message });
     }
     return;
   }
@@ -4513,24 +4325,21 @@ const server = http.createServer(async (req, res) => {
     try {
       const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
       if (!table) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Mesa não encontrada.' }));
+        sendJson(res, 404, { error: 'Mesa não encontrada.' });
         return;
       }
 
       const data = await parseJsonBody(req);
       const tableNumber = data.table_number !== undefined ? parseInt(data.table_number, 10) : table.table_number;
       if (!tableNumber || tableNumber < 1) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Número da mesa inválido.' }));
+        sendJson(res, 400, { error: 'Número da mesa inválido.' });
         return;
       }
 
       if (tableNumber !== table.table_number) {
         const conflict = db.prepare('SELECT id FROM dining_tables WHERE tenant_slug = ? AND table_number = ? AND id != ?').get(slug, tableNumber, tableId);
         if (conflict) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: `Já existe outra mesa com o número ${tableNumber}.` }));
+          sendJson(res, 400, { error: `Já existe outra mesa com o número ${tableNumber}.` });
           return;
         }
       }
@@ -4547,11 +4356,9 @@ const server = http.createServer(async (req, res) => {
       const updated = db.prepare('SELECT * FROM dining_tables WHERE id = ?').get(tableId);
       broadcastEvent('tables_updated', { action: 'table_updated', table: updated }, slug);
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, table: updated }));
+      sendJson(res, 200, { success: true, table: updated });
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 500, { error: e.message });
     }
     return;
   }
@@ -4565,24 +4372,20 @@ const server = http.createServer(async (req, res) => {
     try {
       const table = db.prepare('SELECT * FROM dining_tables WHERE id = ? AND tenant_slug = ?').get(tableId, slug);
       if (!table) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Mesa não encontrada.' }));
+        sendJson(res, 404, { error: 'Mesa não encontrada.' });
         return;
       }
       if (table.status !== 'AVAILABLE') {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Não é possível excluir uma mesa ocupada ou em conferência de conta.' }));
+        sendJson(res, 400, { error: 'Não é possível excluir uma mesa ocupada ou em conferência de conta.' });
         return;
       }
 
       db.prepare('DELETE FROM dining_tables WHERE id = ? AND tenant_slug = ?').run(tableId, slug);
       broadcastEvent('tables_updated', { action: 'table_deleted', table_id: tableId }, slug);
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, message: 'Mesa excluída com sucesso.' }));
+      sendJson(res, 200, { success: true, message: 'Mesa excluída com sucesso.' });
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 500, { error: e.message });
     }
     return;
   }
@@ -4599,8 +4402,7 @@ const server = http.createServer(async (req, res) => {
     const shift = db.prepare('SELECT * FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\' ORDER BY opened_at DESC LIMIT 1').get(slug);
 
     if (!shift) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ shift: null, isOpen: false, message: 'Nenhum turno de caixa aberto.' }));
+      sendJson(res, 200, { shift: null, isOpen: false, message: 'Nenhum turno de caixa aberto.' });
       return;
     }
 
@@ -4642,8 +4444,7 @@ const server = http.createServer(async (req, res) => {
       expected_cash: expectedCashInDrawer
     };
 
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ shift, isOpen: true, movements, orders, summary }));
+    sendJson(res, 200, { shift, isOpen: true, movements, orders, summary });
     return;
   }
 
@@ -4657,8 +4458,7 @@ const server = http.createServer(async (req, res) => {
 
       const activeShift = db.prepare('SELECT id, shift_number FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\'').get(slug);
       if (activeShift) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Já existe o Turno #${activeShift.shift_number} aberto. Feche-o antes de abrir um novo.` }));
+        sendJson(res, 400, { error: `Já existe o Turno #${activeShift.shift_number} aberto. Feche-o antes de abrir um novo.` });
         return;
       }
 
@@ -4678,11 +4478,9 @@ const server = http.createServer(async (req, res) => {
 
       broadcastEvent('cash_shift_updated', { action: 'shift_opened', shift_number: nextShiftNum }, slug);
 
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, message: `Turno #${nextShiftNum} aberto com sucesso! Fundo inicial: R$ ${initialBalance.toFixed(2)}` }));
+      sendJson(res, 201, { success: true, message: `Turno #${nextShiftNum} aberto com sucesso! Fundo inicial: R$ ${initialBalance.toFixed(2)}` });
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 500, { error: e.message });
     }
     return;
   }
@@ -4697,22 +4495,19 @@ const server = http.createServer(async (req, res) => {
 
       const activeShift = db.prepare('SELECT * FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\'').get(slug);
       if (!activeShift) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Nenhum turno de caixa aberto para registrar movimentação.' }));
+        sendJson(res, 400, { error: 'Nenhum turno de caixa aberto para registrar movimentação.' });
         return;
       }
 
       const type = (data.type || '').toUpperCase(); // 'SUPPLEMENT' ou 'BLEED'
       if (!['SUPPLEMENT', 'BLEED'].includes(type)) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Tipo de movimentação inválido. Use SUPPLEMENT (Suprimento) ou BLEED (Sangria).' }));
+        sendJson(res, 400, { error: 'Tipo de movimentação inválido. Use SUPPLEMENT (Suprimento) ou BLEED (Sangria).' });
         return;
       }
 
       const amount = parseFloat(data.amount);
       if (!amount || amount <= 0) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Informe um valor maior que zero.' }));
+        sendJson(res, 400, { error: 'Informe um valor maior que zero.' });
         return;
       }
 
@@ -4728,11 +4523,9 @@ const server = http.createServer(async (req, res) => {
       broadcastEvent('cash_shift_updated', { action: 'movement_added', type, amount }, slug);
 
       const typeLabel = type === 'BLEED' ? 'Sangria realizada' : 'Suprimento adicionado';
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, message: `${typeLabel} com sucesso! Valor: R$ ${amount.toFixed(2)}` }));
+      sendJson(res, 201, { success: true, message: `${typeLabel} com sucesso! Valor: R$ ${amount.toFixed(2)}` });
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 500, { error: e.message });
     }
     return;
   }
@@ -4747,8 +4540,7 @@ const server = http.createServer(async (req, res) => {
 
       const activeShift = db.prepare('SELECT * FROM cash_shifts WHERE tenant_slug = ? AND status = \'OPEN\'').get(slug);
       if (!activeShift) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Nenhum turno de caixa aberto para fechar.' }));
+        sendJson(res, 400, { error: 'Nenhum turno de caixa aberto para fechar.' });
         return;
       }
 
@@ -4798,8 +4590,7 @@ const server = http.createServer(async (req, res) => {
         difference_cash: differenceCash
       }));
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 500, { error: e.message });
     }
     return;
   }
@@ -4816,8 +4607,7 @@ const server = http.createServer(async (req, res) => {
       LIMIT 30
     `).all(slug);
 
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(history));
+    sendJson(res, 200, history);
     return;
   }
 
@@ -4834,8 +4624,7 @@ const server = http.createServer(async (req, res) => {
 
       const currentUser = db.prepare('SELECT * FROM store_users WHERE id = ? AND tenant_slug = ?').get(userId, slug);
       if (!currentUser) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Operador não encontrado.' }));
+        sendJson(res, 404, { error: 'Operador não encontrado.' });
         return;
       }
 
@@ -4844,14 +4633,12 @@ const server = http.createServer(async (req, res) => {
       if (data.pin !== undefined && String(data.pin).trim() !== '') {
         const rawPin = String(data.pin).trim();
         if (rawPin.length < 4) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'O PIN deve ter pelo menos 4 dígitos.' }));
+          sendJson(res, 400, { error: 'O PIN deve ter pelo menos 4 dígitos.' });
           return;
         }
         const otherUsers = db.prepare('SELECT id, pin FROM store_users WHERE tenant_slug = ? AND id != ?').all(slug, userId);
         if (otherUsers.some(u => verifyPassword(rawPin, u.pin))) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Este PIN já está sendo usado por outro operador desta loja.' }));
+          sendJson(res, 400, { error: 'Este PIN já está sendo usado por outro operador desta loja.' });
           return;
         }
         nextPinHash = hashPassword(rawPin);
@@ -4867,11 +4654,9 @@ const server = http.createServer(async (req, res) => {
       `).run(name, nextPinHash, role, isActive, userId, slug);
 
       const updated = db.prepare('SELECT id, tenant_slug, name, role, is_active, created_at FROM store_users WHERE id = ?').get(userId);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, user: updated }));
+      sendJson(res, 200, { success: true, user: updated });
     } catch (e) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 400, { error: e.message });
     }
     return;
   }
@@ -4886,14 +4671,12 @@ const server = http.createServer(async (req, res) => {
     const userToDelete = db.prepare('SELECT * FROM store_users WHERE id = ? AND tenant_slug = ?').get(userId, slug);
 
     if (userToDelete && userToDelete.role === 'ADMIN' && adminCount <= 1) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Não é possível excluir o único Administrador da loja.' }));
+      sendJson(res, 400, { error: 'Não é possível excluir o único Administrador da loja.' });
       return;
     }
 
     db.prepare('DELETE FROM store_users WHERE id = ? AND tenant_slug = ?').run(userId, slug);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, message: 'Operador excluído com sucesso.' }));
+    sendJson(res, 200, { success: true, message: 'Operador excluído com sucesso.' });
     return;
   }
 
@@ -4926,15 +4709,12 @@ const server = http.createServer(async (req, res) => {
           role: matched.role,
           is_active: matched.is_active
         };
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: true, token: sess.token, user: safeUser }));
+        sendJson(res, 200, { success: true, token: sess.token, user: safeUser });
       } else {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, error: 'PIN incorreto ou operador inativo.' }));
+        sendJson(res, 401, { success: false, error: 'PIN incorreto ou operador inativo.' });
       }
     } catch (e) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, 400, { error: e.message });
     }
     return;
   }
@@ -4946,12 +4726,10 @@ const server = http.createServer(async (req, res) => {
   // Endpoint Mock Receiver para testes locais de Webhook (desabilitado em produção)
   if (pathname === '/api/mock-webhook' && method === 'POST') {
     if (IS_PROD) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Mock webhook indisponível em produção.' }));
+      sendJson(res, 403, { error: 'Mock webhook indisponível em produção.' });
       return;
     }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ received: true, timestamp: Date.now() }));
+    sendJson(res, 200, { received: true, timestamp: Date.now() });
     return;
   }
 
@@ -4962,8 +4740,7 @@ const server = http.createServer(async (req, res) => {
     if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
     const tenant = db.prepare('SELECT api_key, webhook_url, webhook_events, webhook_secret FROM tenants WHERE slug = ?').get(slug);
     if (!tenant) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+      sendJson(res, 404, { error: 'Loja não encontrada' });
       return;
     }
 
@@ -4992,13 +4769,11 @@ const server = http.createServer(async (req, res) => {
         try {
           parsedWh = new URL(webhookUrl);
         } catch {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'URL de Webhook inválida.' }));
+          sendJson(res, 400, { error: 'URL de Webhook inválida.' });
           return;
         }
         if (!['http:', 'https:'].includes(parsedWh.protocol)) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'A URL de Webhook deve usar http:// ou https://.' }));
+          sendJson(res, 400, { error: 'A URL de Webhook deve usar http:// ou https://.' });
           return;
         }
         const host = parsedWh.hostname.toLowerCase();
@@ -5006,8 +4781,7 @@ const server = http.createServer(async (req, res) => {
           || /^127\./.test(host) || /^10\./.test(host) || /^169\.254\./.test(host)
           || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host);
         if (IS_PROD && isPrivateOrLocal) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Endereços locais ou privados não são permitidos como Webhook em produção.' }));
+          sendJson(res, 400, { error: 'Endereços locais ou privados não são permitidos como Webhook em produção.' });
           return;
         }
       }
@@ -5015,11 +4789,9 @@ const server = http.createServer(async (req, res) => {
       db.prepare('UPDATE tenants SET webhook_url = ?, webhook_events = ? WHERE slug = ?')
         .run(webhookUrl, data.webhook_events || 'order.created,order.status_updated', slug);
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, message: 'Configurações de Webhook salvas!' }));
+      sendJson(res, 200, { success: true, message: 'Configurações de Webhook salvas!' });
     } catch (e) {
-      res.writeHead(e.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      sendJson(res, e.statusCode || 400, { error: e.message });
     }
     return;
   }
@@ -5032,8 +4804,7 @@ const server = http.createServer(async (req, res) => {
     const newKey = 'sk_live_' + crypto.randomBytes(16).toString('hex');
     db.prepare('UPDATE tenants SET api_key = ? WHERE slug = ?').run(newKey, slug);
 
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ success: true, api_key: newKey }));
+    sendJson(res, 200, { success: true, api_key: newKey });
     return;
   }
 
@@ -5044,8 +4815,7 @@ const server = http.createServer(async (req, res) => {
     if (!requireTenantAuth(req, res, slug, ['ADMIN'])) return;
     const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
     if (!tenant || !tenant.webhook_url) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Configure uma URL de Webhook válida antes de testar.' }));
+      sendJson(res, 400, { error: 'Configure uma URL de Webhook válida antes de testar.' });
       return;
     }
 
@@ -5082,15 +4852,13 @@ const server = http.createServer(async (req, res) => {
     const apiKey = authHeader.replace(/^Bearer\s+/i, '').trim() || req.headers['x-api-key'];
 
     if (!apiKey) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Não autorizado. Envie a chave de API via Authorization: Bearer <api_key> ou cabeçalho x-api-key.' }));
+      sendJson(res, 401, { error: 'Não autorizado. Envie a chave de API via Authorization: Bearer <api_key> ou cabeçalho x-api-key.' });
       return;
     }
 
     const tenant = db.prepare('SELECT * FROM tenants WHERE api_key = ?').get(apiKey);
     if (!tenant) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Chave de API inválida.' }));
+      sendJson(res, 401, { error: 'Chave de API inválida.' });
       return;
     }
 
@@ -5131,8 +4899,7 @@ const server = http.createServer(async (req, res) => {
         items: JSON.parse(r.items_json || '[]')
       }));
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, count: orders.length, orders }));
+      sendJson(res, 200, { success: true, count: orders.length, orders });
       return;
     }
 
@@ -5142,12 +4909,10 @@ const server = http.createServer(async (req, res) => {
       const orderId = singleOrderMatch[1];
       const ord = db.prepare('SELECT * FROM orders WHERE (id = ? OR order_number = ?) AND tenant_slug = ?').get(orderId, orderId, tenant.slug);
       if (!ord) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Pedido não encontrado.' }));
+        sendJson(res, 404, { error: 'Pedido não encontrado.' });
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, order: { ...ord, items: JSON.parse(ord.items_json || '[]') } }));
+      sendJson(res, 200, { success: true, order: { ...ord, items: JSON.parse(ord.items_json || '[]') } });
       return;
     }
 
@@ -5159,8 +4924,7 @@ const server = http.createServer(async (req, res) => {
 
       const validStatuses = ['CONFIRMED', 'PREPARING', 'READY', 'IN_TRANSIT', 'DELIVERED', 'CANCELLED'];
       if (!validStatuses.includes(newStatus)) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: `Status inválido. Use um de: ${validStatuses.join(', ')}` }));
+        sendJson(res, 400, { error: `Status inválido. Use um de: ${validStatuses.join(', ')}` });
         return;
       }
 
@@ -5169,15 +4933,13 @@ const server = http.createServer(async (req, res) => {
 
       const updated = db.prepare('SELECT * FROM orders WHERE (id = ? OR order_number = ?) AND tenant_slug = ?').get(orderId, orderId, tenant.slug);
       if (!updated) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Pedido não encontrado.' }));
+        sendJson(res, 404, { error: 'Pedido não encontrado.' });
         return;
       }
       broadcastEvent('ORDER_STATUS_CHANGED', { orderId: updated.id, status: newStatus }, tenant.slug);
       dispatchWebhook(tenant.slug, 'order.status_updated', { orderId: updated.id, order_number: updated.order_number, status: newStatus });
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, order: { ...updated, items: JSON.parse(updated.items_json || '[]') } }));
+      sendJson(res, 200, { success: true, order: { ...updated, items: JSON.parse(updated.items_json || '[]') } });
       return;
     }
 
@@ -5188,8 +4950,7 @@ const server = http.createServer(async (req, res) => {
         ...p,
         options: p.options_json ? JSON.parse(p.options_json) : []
       }));
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, count: parsedProds.length, menu: parsedProds }));
+      sendJson(res, 200, { success: true, count: parsedProds.length, menu: parsedProds });
       return;
     }
 
@@ -5203,8 +4964,7 @@ const server = http.createServer(async (req, res) => {
       db.prepare('UPDATE products SET is_paused = ? WHERE id = ? AND tenant_slug = ?').run(isPaused, prodId, tenant.slug);
       broadcastEvent('PRODUCT_PAUSED_CHANGED', { id: prodId, is_paused: isPaused }, tenant.slug);
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, id: prodId, is_paused: isPaused }));
+      sendJson(res, 200, { success: true, id: prodId, is_paused: isPaused });
       return;
     }
   }
@@ -5217,15 +4977,13 @@ const server = http.createServer(async (req, res) => {
     try {
       const tenant = db.prepare('SELECT * FROM tenants WHERE slug = ?').get(slug);
       if (!tenant) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Loja não encontrada' }));
+        sendJson(res, 404, { error: 'Loja não encontrada' });
         return;
       }
 
       const data = await parseJsonBody(req);
       if (!data.items || !Array.isArray(data.items) || data.items.length === 0) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Adicione pelo menos 1 item ao pedido no PDV.' }));
+        sendJson(res, 400, { error: 'Adicione pelo menos 1 item ao pedido no PDV.' });
         return;
       }
 
@@ -5302,12 +5060,10 @@ const server = http.createServer(async (req, res) => {
       broadcastEvent('NEW_ORDER', createdOrder, slug);
       dispatchWebhook(slug, 'order.created', createdOrder);
 
-      res.writeHead(201, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, order: createdOrder }));
+      sendJson(res, 201, { success: true, order: createdOrder });
     } catch (err) {
       console.error('Erro no PDV:', err);
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -5316,15 +5072,13 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/webhooks/asaas' && method === 'POST') {
     const expectedWhToken = process.env.ASAAS_WEBHOOK_TOKEN || '';
     if (IS_PROD && !expectedWhToken) {
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'ASAAS_WEBHOOK_TOKEN não configurado em produção.' }));
+      sendJson(res, 503, { error: 'ASAAS_WEBHOOK_TOKEN não configurado em produção.' });
       return;
     }
     if (expectedWhToken) {
       const providedToken = req.headers['asaas-access-token'] || req.headers['x-webhook-token'] || '';
       if (!safeCompareSecret(providedToken, expectedWhToken)) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Token de webhook Asaas inválido.' }));
+        sendJson(res, 401, { error: 'Token de webhook Asaas inválido.' });
         return;
       }
     }
@@ -5396,11 +5150,9 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ received: true }));
+      sendJson(res, 200, { received: true });
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -5412,8 +5164,7 @@ const server = http.createServer(async (req, res) => {
   // SIMULADOR DE WEBHOOK DO ASAAS (Bloqueado em produção quando Asaas está live)
   if (pathname === '/api/asaas/simulate-webhook' && method === 'POST') {
     if (IS_PROD && asaas.IS_ASAAS_PROD) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Simulador de pagamento desabilitado em ambiente de produção Asaas.' }));
+      sendJson(res, 403, { error: 'Simulador de pagamento desabilitado em ambiente de produção Asaas.' });
       return;
     }
     try {
@@ -5426,8 +5177,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (!order) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Pedido ou cobrança PIX não encontrada' }));
+        sendJson(res, 404, { error: 'Pedido ou cobrança PIX não encontrada' });
         return;
       }
 
@@ -5453,8 +5203,7 @@ const server = http.createServer(async (req, res) => {
         order: formatted
       }));
     } catch (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, 400, { error: err.message });
     }
     return;
   }
@@ -5487,20 +5236,17 @@ const server = http.createServer(async (req, res) => {
     const urlSlug = (parts[1] === 'api' && parts[3] === 'orders') ? parts[2] : null;
     if (!requireTenantAuth(req, res, urlSlug, ['ADMIN', 'CASHIER', 'KITCHEN'])) return;
     if (!orderId) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'ID do pedido não informado.' }));
+      sendJson(res, 400, { error: 'ID do pedido não informado.' });
       return;
     }
     try {
       const existing = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
       if (!existing) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Pedido não encontrado.' }));
+        sendJson(res, 404, { error: 'Pedido não encontrado.' });
         return;
       }
       if (urlSlug && urlSlug !== existing.tenant_slug) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Pedido não pertence a esta loja.' }));
+        sendJson(res, 403, { error: 'Pedido não pertence a esta loja.' });
         return;
       }
       if (!requireTenantAuth(req, res, existing.tenant_slug, ['ADMIN', 'CASHIER', 'KITCHEN'])) return;
@@ -5508,8 +5254,7 @@ const server = http.createServer(async (req, res) => {
       const body = await parseJsonBody(req);
       const status = body.status;
       if (!status) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Campo status é obrigatório.' }));
+        sendJson(res, 400, { error: 'Campo status é obrigatório.' });
         return;
       }
       let normalizedStatus = status;
@@ -5518,11 +5263,9 @@ const server = http.createServer(async (req, res) => {
 
       db.prepare('UPDATE orders SET status = ? WHERE id = ? AND tenant_slug = ?').run(normalizedStatus, orderId, existing.tenant_slug);
       broadcastEvent('ORDER_STATUS_CHANGED', { orderId, status: normalizedStatus }, existing.tenant_slug);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, orderId, status: normalizedStatus }));
+      sendJson(res, 200, { success: true, orderId, status: normalizedStatus });
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -5542,20 +5285,17 @@ const server = http.createServer(async (req, res) => {
       const order_ids = body.order_ids || body.orderIds;
 
       if (!driver_id || !Array.isArray(order_ids) || order_ids.length === 0) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Motoboy e pedidos são obrigatórios' }));
+        sendJson(res, 400, { error: 'Motoboy e pedidos são obrigatórios' });
         return;
       }
 
       const driver = db.prepare('SELECT id, tenant_slug, name, phone, vehicle, fee_per_delivery, status, lat, lng FROM drivers WHERE id = ?').get(driver_id);
       if (!driver) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Motoboy não encontrado' }));
+        sendJson(res, 404, { error: 'Motoboy não encontrado' });
         return;
       }
       if (urlSlug && urlSlug !== driver.tenant_slug) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Motoboy não pertence a esta loja.' }));
+        sendJson(res, 403, { error: 'Motoboy não pertence a esta loja.' });
         return;
       }
       if (!requireTenantAuth(req, res, driver.tenant_slug, ['ADMIN', 'CASHIER'])) return;
@@ -5591,11 +5331,9 @@ const server = http.createServer(async (req, res) => {
         }).catch(() => {});
       });
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, driver, orders: dispatchedOrders }));
+      sendJson(res, 200, { success: true, driver, orders: dispatchedOrders });
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -5614,23 +5352,20 @@ const server = http.createServer(async (req, res) => {
     try {
       const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
       if (!order) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Pedido não encontrado' }));
+        sendJson(res, 404, { error: 'Pedido não encontrado' });
         return;
       }
 
       const sess = requireDriverOrTenantAuth(req, res, order.tenant_slug);
       if (!sess) return;
       if (sess.type === 'DRIVER' && order.driver_id !== sess.subject) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Este pedido não está atribuído a você.' }));
+        sendJson(res, 403, { error: 'Este pedido não está atribuído a você.' });
         return;
       }
 
       const { pin } = await parseJsonBody(req);
       if (!safeCompareSecret(order.pin_code, String(pin || '').trim())) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, error: 'Código PIN incorreto' }));
+        sendJson(res, 400, { success: false, error: 'Código PIN incorreto' });
         return;
       }
 
@@ -5649,11 +5384,9 @@ const server = http.createServer(async (req, res) => {
         broadcastEvent('WHATSAPP_SENT', log, order.tenant_slug);
       }).catch(() => {});
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true, message: 'Entrega finalizada com sucesso!' }));
+      sendJson(res, 200, { success: true, message: 'Entrega finalizada com sucesso!' });
     } catch (err) {
-      res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      sendJson(res, err.statusCode || 400, { error: err.message });
     }
     return;
   }
@@ -5668,8 +5401,7 @@ const server = http.createServer(async (req, res) => {
     const sess = requireTenantAuth(req, res, slug, ['ADMIN', 'CASHIER']);
     if (!sess) return;
     const logs = whatsapp.getLogs().filter(l => l.tenantSlug === slug || (sess.type === 'SUPERADMIN' && l.tenantSlug === 'global'));
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(logs));
+    sendJson(res, 200, logs);
     return;
   }
 
@@ -5839,8 +5571,7 @@ const server = http.createServer(async (req, res) => {
   } else if (pathname === '/cardapio') {
     serveHtml(path.join(ROOT_DIR, 'restaurant-admin', 'cardapio.html'));
   } else {
-    res.writeHead(404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: 'Rota não encontrada' }));
+    sendJson(res, 404, { error: 'Rota não encontrada' });
   }
 });
 

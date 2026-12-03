@@ -177,6 +177,10 @@
       AnimatePresence: ({ children }) => children
     };
 
+    function formatBRL(val) {
+      return formatBRL(val || 0);
+    }
+
     function getTenantSlug() {
       const parts = window.location.pathname.split('/').filter(Boolean);
       if (parts[0] === 'loja' && parts[1]) return parts[1];
@@ -2005,23 +2009,23 @@
               <div style={{ borderBottom: '1px dashed #000', paddingBottom: '4px', marginBottom: '6px', fontSize: printWidth === '58mm' ? '10px' : '11px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span>Subtotal:</span>
-                  <span>R$ {printOrder.subtotal?.toFixed(2).replace('.', ',')}</span>
+                  <span>R$ {formatBRL(printOrder.subtotal)}</span>
                 </div>
                 {printOrder.delivery_mode !== 'PICKUP' && (
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span>Taxa de Entrega:</span>
-                    <span>R$ {printOrder.delivery_fee?.toFixed(2).replace('.', ',')}</span>
+                    <span>R$ {formatBRL(printOrder.delivery_fee)}</span>
                   </div>
                 )}
                 {printOrder.discount > 0 && (
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 'bold' }}>
                     <span>Desconto ({printOrder.coupon_code || 'Cupom'}):</span>
-                    <span>- R$ {printOrder.discount.toFixed(2).replace('.', ',')}</span>
+                    <span>- R$ {formatBRL(printOrder.discount)}</span>
                   </div>
                 )}
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: printWidth === '58mm' ? '13px' : '15px', fontWeight: '900', marginTop: '4px', borderTop: '1px solid #000', paddingTop: '2px' }}>
                   <span>TOTAL:</span>
-                  <span>R$ {printOrder.total?.toFixed(2).replace('.', ',')}</span>
+                  <span>R$ {formatBRL(printOrder.total)}</span>
                 </div>
                 <div style={{ margin: '4px 0 0', fontSize: '10px' }}>
                   <strong>PAGAMENTO:</strong> {printOrder.payment_method} ({printOrder.payment_status === 'PAID' ? 'PAGO ONLINE' : 'RECEBER NA ENTREGA'})
@@ -2150,7 +2154,7 @@
                     <div className="text-[11px]">
                       <div className="flex justify-between font-black text-sm border-t border-black pt-1">
                         <span>TOTAL:</span>
-                        <span>R$ {previewOrder.total?.toFixed(2).replace('.', ',')}</span>
+                        <span>R$ {formatBRL(previewOrder.total)}</span>
                       </div>
                       <div className="text-[10px] mt-1">PAGAMENTO: {previewOrder.payment_method}</div>
                     </div>
@@ -2416,7 +2420,7 @@
                     <div className="text-slate-300 pt-1">
                       <strong>Pagamento:</strong> {detailOrder.payment_method} ({detailOrder.payment_status === 'PAID' ? 'Pago Online' : 'Receber na Entrega'})
                       {Number(detailOrder.change_for) > 0 && (
-                        <span className="ml-2 text-amber-300 font-bold">• Troco p/ R$ {Number(detailOrder.change_for).toFixed(2).replace('.', ',')}</span>
+                        <span className="ml-2 text-amber-300 font-bold">• Troco p/ R$ {formatBRL(detailOrder.change_for)}</span>
                       )}
                     </div>
                     {detailOrder.notes && (
@@ -2451,14 +2455,14 @@
                   </div>
 
                   <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3.5 space-y-1">
-                    <div className="flex justify-between text-slate-400"><span>Subtotal</span><span>R$ {Number(detailOrder.subtotal || 0).toFixed(2).replace('.', ',')}</span></div>
-                    <div className="flex justify-between text-slate-400"><span>Taxa de Entrega</span><span>R$ {Number(detailOrder.delivery_fee || 0).toFixed(2).replace('.', ',')}</span></div>
+                    <div className="flex justify-between text-slate-400"><span>Subtotal</span><span>R$ {formatBRL(detailOrder.subtotal || 0)}</span></div>
+                    <div className="flex justify-between text-slate-400"><span>Taxa de Entrega</span><span>R$ {formatBRL(detailOrder.delivery_fee || 0)}</span></div>
                     {Number(detailOrder.discount) > 0 && (
-                      <div className="flex justify-between text-emerald-400 font-bold"><span>Desconto</span><span>- R$ {Number(detailOrder.discount).toFixed(2).replace('.', ',')}</span></div>
+                      <div className="flex justify-between text-emerald-400 font-bold"><span>Desconto</span><span>- R$ {formatBRL(detailOrder.discount)}</span></div>
                     )}
                     <div className="flex justify-between text-sm font-black text-white pt-1.5 border-t border-slate-800">
                       <span>Total</span>
-                      <span className="text-emerald-400">R$ {Number(detailOrder.total || 0).toFixed(2).replace('.', ',')}</span>
+                      <span className="text-emerald-400">R$ {formatBRL(detailOrder.total || 0)}</span>
                     </div>
                   </div>
 
@@ -3402,7 +3406,7 @@
           estimated_time: estTime,
           radius_km: parseFloat(radiusKm) || Math.ceil(nb.distance_km || 3)
         });
-        if (ok && showToast) showToast(`Bairro "${nb.name}" adicionado (R$ ${chosenFee.toFixed(2).replace('.', ',')})`, 'success');
+        if (ok && showToast) showToast(`Bairro "${nb.name}" adicionado (R$ ${formatBRL(chosenFee)})`, 'success');
       };
 
       const handleSelectAllNearby = async () => {
@@ -3488,7 +3492,7 @@
           }
 
           const statusTxt = isSelected
-            ? `✓ Ativo (R$ ${Number(matched.fee).toFixed(2).replace('.', ',')}) • Clique para pausar`
+            ? `✓ Ativo (R$ ${formatBRL(matched.fee)}) • Clique para pausar`
             : isPaused
             ? `⏸️ Pausado • Clique para reativar`
             : `+ Clique para selecionar (${nb.distance_km} km)`;
@@ -3997,7 +4001,7 @@
                         <span>{isSelected ? '✓' : isPaused ? '⏸' : '+'}</span>
                         <span>{nb.name}</span>
                         <span className="text-[10px] opacity-75 font-mono">
-                          {nb.distance_km}km {matched ? `• R$${Number(matched.fee).toFixed(2).replace('.', ',')}` : ''}
+                          {nb.distance_km}km {matched ? `• R$${formatBRL(matched.fee)}` : ''}
                         </span>
                       </button>
                     );
@@ -4124,7 +4128,7 @@
                           </span>
                         </div>
                         <p className="text-xs text-slate-400 mt-0.5">
-                          Pedido Mínimo: <span className="font-mono text-slate-300">R$ {Number(zone.min_order || 0).toFixed(2).replace('.', ',')}</span>
+                          Pedido Mínimo: <span className="font-mono text-slate-300">R$ {formatBRL(zone.min_order || 0)}</span>
                         </p>
                       </div>
                     </div>
@@ -4180,7 +4184,7 @@
                         <>
                           <div className="text-right">
                             <span className="text-sm font-black text-emerald-400 font-mono block">
-                              R$ {Number(zone.fee).toFixed(2).replace('.', ',')}
+                              R$ {formatBRL(zone.fee)}
                             </span>
                             <span className="text-[10px] text-slate-500 uppercase tracking-wider">Taxa de Entrega</span>
                           </div>
@@ -4849,7 +4853,7 @@
                   {/* Rodapé do Card com Preço e Ações */}
                   <div className="flex items-center justify-between border-t border-slate-700/50 pt-3 mt-3">
                     <div className="text-base font-black text-emerald-400">
-                      R$ {prod.price.toFixed(2).replace('.', ',')}
+                      R$ {formatBRL(prod.price)}
                     </div>
 
                     <div className="flex items-center gap-1.5">
@@ -5714,7 +5718,7 @@
                   ) : (
                     <>
                       <i className="fa-solid fa-lock"></i>
-                      <span>Assinar Plano {activePlan.name} por R$ {planPrice.toFixed(2).replace('.', ',')} {cycle === 'YEARLY' ? '/ano' : '/mês'}</span>
+                      <span>Assinar Plano {activePlan.name} por R$ {formatBRL(planPrice)} {cycle === 'YEARLY' ? '/ano' : '/mês'}</span>
                     </>
                   )}
                 </button>
@@ -5755,7 +5759,7 @@
                 </div>
 
                 <div className="text-xs font-bold text-amber-400 mb-4">
-                  Plano {activePlan.name} • Valor: R$ {subData.value ? subData.value.toFixed(2).replace('.', ',') : planPrice.toFixed(2).replace('.', ',')} • Liberação Imediata
+                  Plano {activePlan.name} • Valor: R$ {subData.value ? formatBRL(subData.value) : formatBRL(planPrice)} • Liberação Imediata
                 </div>
 
                 <div className="flex gap-2 mb-4">
@@ -6259,7 +6263,7 @@
                 </span>
               </div>
               <div className="text-2xl font-black text-emerald-400 mt-2">
-                R$ {stats.totalSales.toFixed(2).replace('.', ',')}
+                R$ {formatBRL(stats.totalSales)}
               </div>
               <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1 font-medium">
                 <i className="fa-solid fa-check text-emerald-400 text-[10px]"></i>
@@ -6276,7 +6280,7 @@
                 </span>
               </div>
               <div className="text-2xl font-black text-indigo-300 mt-2">
-                R$ {stats.ifoodFee20.toFixed(2).replace('.', ',')}
+                R$ {formatBRL(stats.ifoodFee20)}
               </div>
               <p className="text-[11px] text-indigo-200/80 mt-1 font-semibold">
                 R$ 0,00 de taxas pagas para aplicativos terceiros!
@@ -6308,7 +6312,7 @@
                 </span>
               </div>
               <div className="text-2xl font-black text-blue-400 mt-2">
-                R$ {stats.avgTicket.toFixed(2).replace('.', ',')}
+                R$ {formatBRL(stats.avgTicket)}
               </div>
               <p className="text-[11px] text-slate-400 mt-1">
                 Média por compra dos seus clientes
@@ -6346,7 +6350,7 @@
                         </div>
                       </div>
                       <div className="text-right">
-                        <span className="text-xs font-black text-emerald-400">R$ {p.total.toFixed(2).replace('.', ',')}</span>
+                        <span className="text-xs font-black text-emerald-400">R$ {formatBRL(p.total)}</span>
                       </div>
                     </div>
                   ))}
@@ -6378,7 +6382,7 @@
                             <span className="text-[10px] text-slate-500 ml-2">({data.count} pedidos)</span>
                           </div>
                           <div className="text-right">
-                            <span className="font-black text-emerald-400">R$ {data.total.toFixed(2).replace('.', ',')}</span>
+                            <span className="font-black text-emerald-400">R$ {formatBRL(data.total)}</span>
                             <span className="text-[11px] text-slate-400 ml-2 font-bold">{pct}%</span>
                           </div>
                         </div>
@@ -7021,7 +7025,7 @@
                                     <div key={idx} className="text-[10px] text-amber-400 font-medium flex items-center justify-between">
                                       <span>• {add.name}</span>
                                       {Number(add.price) > 0 && (
-                                        <span className="font-mono text-[9px]">+R$ {Number(add.price).toFixed(2).replace('.', ',')}</span>
+                                        <span className="font-mono text-[9px]">+R$ {formatBRL(add.price)}</span>
                                       )}
                                     </div>
                                   ))}
@@ -7065,7 +7069,7 @@
                             </div>
 
                             <span className="font-black text-xs text-emerald-400 font-mono">
-                              R$ {lineTotal.toFixed(2).replace('.', ',')}
+                              R$ {formatBRL(lineTotal)}
                             </span>
                           </div>
                         </div>
@@ -7133,7 +7137,7 @@
                           <div className="text-right">
                             <span className="text-[10px] text-slate-400 block">Devolver Troco:</span>
                             <span className="font-black text-amber-400 font-mono">
-                              R$ {changeAmount.toFixed(2).replace('.', ',')}
+                              R$ {formatBRL(changeAmount)}
                             </span>
                           </div>
                         )}
@@ -7145,18 +7149,18 @@
                   <div className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80 space-y-1 text-xs font-medium">
                     <div className="flex justify-between text-slate-400">
                       <span>Subtotal dos Itens:</span>
-                      <span className="font-mono text-slate-200">R$ {subtotal.toFixed(2).replace('.', ',')}</span>
+                      <span className="font-mono text-slate-200">R$ {formatBRL(subtotal)}</span>
                     </div>
                     {deliveryMode === 'DELIVERY' && (
                       <div className="flex justify-between text-slate-400">
                         <span>Taxa de Entrega ({selectedZone}):</span>
-                        <span className="font-mono text-slate-200">R$ {deliveryFee.toFixed(2).replace('.', ',')}</span>
+                        <span className="font-mono text-slate-200">R$ {formatBRL(deliveryFee)}</span>
                       </div>
                     )}
                     <div className="flex justify-between items-center pt-1 border-t border-slate-800 text-sm font-black">
                       <span className="text-white">Total a Receber:</span>
                       <span className="text-emerald-400 font-mono text-base">
-                        R$ {total.toFixed(2).replace('.', ',')}
+                        R$ {formatBRL(total)}
                       </span>
                     </div>
                   </div>
@@ -7203,7 +7207,7 @@
                     ) : (
                       <>
                         <i className="fa-solid fa-paper-plane"></i>
-                        <span>Lançar Pedido na Cozinha (R$ {total.toFixed(2).replace('.', ',')})</span>
+                        <span>Lançar Pedido na Cozinha (R$ {formatBRL(total)})</span>
                       </>
                     )}
                   </button>
@@ -7288,7 +7292,7 @@
                                 </div>
                                 {Number(opt.price) > 0 && (
                                   <span className="text-emerald-400 font-mono font-bold">
-                                    +R$ {Number(opt.price).toFixed(2).replace('.', ',')}
+                                    +R$ {formatBRL(opt.price)}
                                   </span>
                                 )}
                               </label>
@@ -9406,7 +9410,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                           <div className="min-w-0">
                             <div className="font-bold text-xs text-white truncate">{p.name}</div>
                             <div className="text-[11px] text-emerald-400 font-extrabold mt-0.5">
-                              R$ {Number(p.price).toFixed(2).replace('.', ',')}
+                              R$ {formatBRL(p.price)}
                             </div>
                           </div>
                           <button
@@ -9479,7 +9483,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                       <div className="flex items-center justify-between mb-3">
                         <span className="text-xs font-bold text-slate-400">Subtotal Rodada:</span>
                         <span className="text-base font-black text-emerald-400">
-                          R$ {orderCartSubtotal.toFixed(2).replace('.', ',')}
+                          R$ {formatBRL(orderCartSubtotal)}
                         </span>
                       </div>
                       <button
@@ -9581,7 +9585,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                     <div className="flex items-center justify-between text-xs text-slate-300">
                       <span>Subtotal Consumido:</span>
                       <span className="font-mono font-bold text-white">
-                        R$ {activeRawSubtotal.toFixed(2).replace('.', ',')}
+                        R$ {formatBRL(activeRawSubtotal)}
                       </span>
                     </div>
 
@@ -9596,7 +9600,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                         <span className="font-medium">Taxa de Serviço 10% (Gorjeta opcional)</span>
                       </label>
                       <span className="font-mono font-bold text-purple-400">
-                        + R$ {activeServiceFee.toFixed(2).replace('.', ',')}
+                        + R$ {formatBRL(activeServiceFee)}
                       </span>
                     </div>
 
@@ -9616,7 +9620,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                     <div className="flex items-center justify-between pt-3 border-t border-slate-800 text-sm font-black">
                       <span className="text-white uppercase tracking-wider">Total a Pagar:</span>
                       <span className="text-xl text-emerald-400 font-mono">
-                        R$ {activeFinalTotal.toFixed(2).replace('.', ',')}
+                        R$ {formatBRL(activeFinalTotal)}
                       </span>
                     </div>
                   </div>
@@ -10022,7 +10026,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                     <span>
                       Aberto por <strong className="text-white">{data.shift.opened_by}</strong> às{' '}
                       {new Date(data.shift.opened_at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })} • Fundo inicial:{' '}
-                      <strong className="text-emerald-400">R$ {Number(data.shift.initial_balance).toFixed(2).replace('.', ',')}</strong>
+                      <strong className="text-emerald-400">R$ {formatBRL(data.shift.initial_balance)}</strong>
                     </span>
                   ) : (
                     'Nenhum turno em andamento. Abra o caixa para iniciar os lançamentos do dia.'
@@ -10140,24 +10144,24 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                       </div>
                     </div>
                     <div className="text-2xl font-black text-emerald-400">
-                      R$ {expectedCash.toFixed(2).replace('.', ',')}
+                      R$ {formatBRL(expectedCash)}
                     </div>
                     <div className="mt-3 pt-3 border-t border-slate-800 text-[11px] text-slate-400 space-y-1">
                       <div className="flex justify-between">
                         <span>Fundo inicial:</span>
-                        <strong className="text-slate-300">R$ {Number(summary.initial_balance || 0).toFixed(2).replace('.', ',')}</strong>
+                        <strong className="text-slate-300">R$ {formatBRL(summary.initial_balance || 0)}</strong>
                       </div>
                       <div className="flex justify-between text-emerald-400">
                         <span>+ Suprimentos:</span>
-                        <strong>+ R$ {Number(summary.total_supplements || 0).toFixed(2).replace('.', ',')}</strong>
+                        <strong>+ R$ {formatBRL(summary.total_supplements || 0)}</strong>
                       </div>
                       <div className="flex justify-between text-red-400">
                         <span>- Sangrias:</span>
-                        <strong>- R$ {Number(summary.total_bleeds || 0).toFixed(2).replace('.', ',')}</strong>
+                        <strong>- R$ {formatBRL(summary.total_bleeds || 0)}</strong>
                       </div>
                       <div className="flex justify-between">
                         <span>+ Vendas em dinheiro:</span>
-                        <strong className="text-white">+ R$ {Number(summary.cash_sales || 0).toFixed(2).replace('.', ',')}</strong>
+                        <strong className="text-white">+ R$ {formatBRL(summary.cash_sales || 0)}</strong>
                       </div>
                     </div>
                   </div>
@@ -10176,11 +10180,11 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                     <div className="mt-3 pt-3 border-t border-slate-800 text-[11px] text-slate-400 space-y-1">
                       <div className="flex justify-between">
                         <span>Crédito:</span>
-                        <strong className="text-slate-300">R$ {Number(summary.credit_sales || 0).toFixed(2).replace('.', ',')}</strong>
+                        <strong className="text-slate-300">R$ {formatBRL(summary.credit_sales || 0)}</strong>
                       </div>
                       <div className="flex justify-between">
                         <span>Débito:</span>
-                        <strong className="text-slate-300">R$ {Number(summary.debit_sales || 0).toFixed(2).replace('.', ',')}</strong>
+                        <strong className="text-slate-300">R$ {formatBRL(summary.debit_sales || 0)}</strong>
                       </div>
                     </div>
                   </div>
@@ -10194,7 +10198,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                       </div>
                     </div>
                     <div className="text-2xl font-black text-teal-400">
-                      R$ {Number(summary.pix_sales || 0).toFixed(2).replace('.', ',')}
+                      R$ {formatBRL(summary.pix_sales || 0)}
                     </div>
                     <div className="mt-3 pt-3 border-t border-slate-800 text-[11px] text-slate-400 space-y-1">
                       <div className="flex justify-between">
@@ -10213,7 +10217,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                       </div>
                     </div>
                     <div className="text-2xl font-black text-purple-400">
-                      R$ {Number(summary.total_sales || 0).toFixed(2).replace('.', ',')}
+                      R$ {formatBRL(summary.total_sales || 0)}
                     </div>
                     <div className="mt-3 pt-3 border-t border-slate-800 text-[11px] text-slate-400 space-y-1">
                       <div className="flex justify-between">
@@ -10273,7 +10277,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                               <td className={`py-3 px-6 text-right font-mono font-bold text-sm ${
                                 m.type === 'SUPPLEMENT' ? 'text-emerald-400' : 'text-red-400'
                               }`}>
-                                {m.type === 'SUPPLEMENT' ? '+' : '-'} R$ {Number(m.amount).toFixed(2).replace('.', ',')}
+                                {m.type === 'SUPPLEMENT' ? '+' : '-'} R$ {formatBRL(m.amount)}
                               </td>
                             </tr>
                           ))
@@ -10354,10 +10358,10 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                               {h.closed_by && <div className="text-slate-500 text-[11px]">Fechou: {h.closed_by}</div>}
                             </td>
                             <td className="py-4 px-6 font-mono text-slate-300">
-                              R$ {Number(h.expected_cash || 0).toFixed(2).replace('.', ',')}
+                              R$ {formatBRL(h.expected_cash || 0)}
                             </td>
                             <td className="py-4 px-6 font-mono font-bold text-white">
-                              R$ {Number(h.final_cash_counted || 0).toFixed(2).replace('.', ',')}
+                              R$ {formatBRL(h.final_cash_counted || 0)}
                             </td>
                             <td className="py-4 px-6">
                               <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold ${
@@ -10681,7 +10685,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                     <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-xs">
                       <div>
                         <span className="text-slate-400">Esperado pelo sistema: </span>
-                        <strong className="text-white font-mono">R$ {expectedCash.toFixed(2).replace('.', ',')}</strong>
+                        <strong className="text-white font-mono">R$ {formatBRL(expectedCash)}</strong>
                       </div>
                       <div className={`font-extrabold px-2.5 py-0.5 rounded-full text-xs font-mono ${
                         diffCash === 0
@@ -11575,7 +11579,7 @@ PATCH /api/v1/store/menu/p1/toggle-pause
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-sm font-black text-white">Plano & Assinatura da Loja</h3>
                   <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                    Plano {planMeta.name} — R$ {Number(store?.plan_price || planMeta.monthly).toFixed(2).replace('.', ',')}/mês
+                    Plano {planMeta.name} — R$ {formatBRL(store?.plan_price || planMeta.monthly)}/mês
                   </span>
                   <span className={`text-[10px] font-black uppercase tracking-wider px-2.5 py-0.5 rounded-full border ${
                     subStatus === 'ACTIVE'
